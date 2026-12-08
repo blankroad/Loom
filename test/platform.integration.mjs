@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { get } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -71,6 +72,22 @@ async function loom(context, extraEnv = {}) {
     // The server emits credentials at boot. Report only that it produced diagnostics.
     throw new Error(error.message + (output() ? ' (server produced diagnostics)' : ' (server emitted no output)'));
   }
+  const page = await fetch(url + '/');
+  assert.equal(page.status, 200, 'Loom serves the application from this checkout');
+  await page.body?.cancel();
+  const authenticated = { Authorization: 'Bearer ' + tokens.human };
+  for (const headers of [{}, { ...authenticated, Origin: 'https://example.invalid' }]) {
+    const response = await fetch(url + '/api/panes', { headers });
+    assert.ok(!response.ok, 'Loom must reject unauthenticated and nonlocal requests');
+    await response.body?.cancel();
+  }
+  const foreignHost = await new Promise((resolve, reject) => {
+    get(url + '/api/panes', { headers: { ...authenticated, Host: 'example.invalid' } }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on('error', reject);
+  });
+  assert.ok(foreignHost >= 400, 'Loom must reject a foreign Host with a valid token');
   return api;
 }
 
@@ -81,8 +98,14 @@ async function open(api, body) {
 
 const take = (api, id, role = 'agent') => api('/panes/' + id + '/control',
   { method: 'POST', role, body: { action: 'take' } });
-const write = (api, id, data, role = 'agent') => api('/panes/' + id + '/input',
-  { method: 'POST', role, body: { data } });
+const paneState = async (api, id) => (await api('/panes')).panes.find(pane => pane.id === id);
+async function release(api, id, role, ready = false) {
+  const { generation, inputRevision } = await paneState(api, id);
+  return api('/panes/' + id + '/control', { method: 'POST', role,
+    body: { action: 'release', generation, ...(ready ? { ready, inputRevision } : {}) } });
+}
+const write = async (api, id, data, role = 'agent') => api('/panes/' + id + '/input',
+  { method: 'POST', role, body: { data, generation: (await paneState(api, id)).generation } });
 const outputOf = async (api, id) => (await api('/panes/' + id + '/output?cursor=0')).data;
 
 test('native PTY, multiple observers, and independent human input', async context => {
@@ -91,7 +114,7 @@ test('native PTY, multiple observers, and independent human input', async contex
   const second = await open(api, { kind: 'shell' });
   await api('/watch', { method: 'PUT', role: 'agent', body: { ids: [first, second] } });
   assert.deepEqual((await api('/panes')).panes.filter(pane => pane.watched).map(pane => pane.id), [first, second]);
-  await take(api, first);
+  const originalLease = (await take(api, first)).pane.generation;
   const command = process.platform === 'win32'
     ? "Write-Output ('LOOM_' + 'PTY_OK')\r"
     : "printf 'LOOM_%s\\n' PTY_OK\r";
@@ -99,31 +122,48 @@ test('native PTY, multiple observers, and independent human input', async contex
   await until(async () => (await outputOf(api, first)).includes('LOOM_PTY_OK'), 'native shell output');
   await take(api, first, 'human');
   const denied = await api('/panes/' + first + '/input',
-    { method: 'POST', role: 'agent', body: { data: 'ignored' }, status: 409 });
+    { method: 'POST', role: 'agent', body: { data: 'ignored', generation: originalLease }, status: 409 });
   assert.ok(denied.error);
   await write(api, first, command.replace('PTY_OK', 'HUMAN_OK'), 'human');
   await until(async () => (await outputOf(api, first)).includes('LOOM_HUMAN_OK'), 'human PTY output');
   assert.ok(!(await outputOf(api, second)).includes('LOOM_HUMAN_OK'));
+  const beforeDraft = await paneState(api, first);
+  await write(api, first, 'UNFINISHED_TEXT', 'human');
+  await api('/panes/' + first + '/control', { method: 'POST', role: 'human', status: 409,
+    body: { action: 'release', ready: true, generation: beforeDraft.generation, inputRevision: beforeDraft.inputRevision } });
+  assert.equal((await paneState(api, first)).owner, 'human');
+  assert.equal((await paneState(api, first)).dirty, true);
+  await release(api, first, 'human');
+  await api('/panes/' + first + '/control', { method: 'POST', role: 'agent', body: { action: 'take' }, status: 409 });
+  await take(api, first, 'human');
+  await write(api, first, '\x03', 'human');
+  await release(api, first, 'human', true);
+  const freshLease = (await take(api, first)).pane.generation;
+  assert.ok(freshLease > originalLease);
+  await api('/panes/' + first + '/input', { method: 'POST', role: 'agent', body: { data: 'stale', generation: originalLease }, status: 409 });
 });
 
 const linuxFixtures = process.env.LOOM_LINUX_FIXTURES === '1' && process.platform === 'linux';
+const serialFixture = linuxFixtures || (process.env.LOOM_UART_FIXTURE === '1' && process.platform !== 'win32');
 
-test('UART reads and writes through a real linked PTY device', { skip: !linuxFixtures }, async context => {
+test('UART reads and writes through a real external PTY device', { skip: !serialFixture }, async context => {
   const directory = mkdtempSync(join(tmpdir(), 'loom-uart-'));
-  const local = join(directory, 'device');
-  const remote = join(directory, 'peer');
-  processOutput(context, 'socat', ['pty,raw,echo=0,link=' + local, 'pty,raw,echo=0,link=' + remote]);
+  const deviceFile = join(directory, 'tty');
+  const transcript = join(directory, 'rx.log');
+  // Reuse the previous Loom desktop smoke fixture. The fixture runs outside the
+  // server and records the bytes it receives from the serial transport.
+  processOutput(context, 'python3', ['-I', 'test/fixtures/uart_fixture.py', '--state', directory, '--banner-every', '.35']);
   context.after(() => rmSync(directory, { recursive: true, force: true }));
-  await until(() => existsSync(local) && existsSync(remote), 'serial fixture');
+  await until(() => existsSync(deviceFile) && existsSync(transcript), 'serial fixture');
+  const device = readFileSync(deviceFile, 'utf8').trim();
   const api = await loom(context);
-  const id = await open(api, { kind: 'uart', target: local, baudRate: 115200 });
+  const id = await open(api, { kind: 'uart', target: device, baudRate: 115200 });
   await until(async () => (await api('/panes')).panes.some(pane => pane.id === id && pane.status === 'running'), 'serial backend');
-  const peer = processOutput(context, 'cat', [remote]);
   await take(api, id);
-  writeFileSync(remote, 'BOARD_RX\r\n');
-  await until(async () => (await outputOf(api, id)).includes('BOARD_RX'), 'UART receive');
-  await write(api, id, 'BOARD_TX\r\n');
-  await until(() => peer.output().includes('BOARD_TX'), 'UART transmit');
+  const marker = 'BOARD_TX_' + randomBytes(5).toString('hex');
+  await write(api, id, marker + '\r');
+  await until(() => readFileSync(transcript, 'utf8').includes(marker + '\r'), 'UART transmit');
+  await until(async () => (await outputOf(api, id)).includes('ack:' + marker), 'UART receive');
 });
 
 test('real OpenSSH shell survives agent input release', { skip: !linuxFixtures }, async context => {
@@ -157,12 +197,13 @@ test('real OpenSSH shell survives agent input release', { skip: !linuxFixtures }
   writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nexec /usr/bin/ssh -F "' + clientConfig + '" "$@"\n', { mode: 0o755 });
   const api = await loom(context, { PATH: bin + ':' + process.env.PATH });
   const id = await open(api, { kind: 'ssh', target: 'loom-fixture' });
+  await until(async () => (await outputOf(api, id)).includes('loomfixture@'), 'SSH login prompt');
   await take(api, id);
   const continuity = randomBytes(12).toString('hex');
   await write(api, id, "loom_session=" + continuity + "; printf 'LOOM_%s %s %s\\n' SSH_OK \"$(id -un)\" \"$SSH_CONNECTION\"\r");
   await until(async () => /LOOM_SSH_OK loomfixture 127\.0\.0\.1 \d+ 127\.0\.0\.1 \d+/.test(await outputOf(api, id)),
     'verified remote SSH output');
-  await api('/panes/' + id + '/control', { method: 'POST', role: 'agent', body: { action: 'release' } });
+  await release(api, id, 'agent');
   await take(api, id, 'human');
   await write(api, id, "printf 'LOOM_%s %s\\n' SSH_REUSED \"$loom_session\"\r", 'human');
   await until(async () => (await outputOf(api, id)).includes('LOOM_SSH_REUSED ' + continuity),

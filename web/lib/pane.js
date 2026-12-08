@@ -1,0 +1,358 @@
+// One pane: the same component for local shells, OpenSSH and UART. A thin header carries the
+// stable backend ID, kind, status, input owner, agent markers and a few controls; the body holds
+// the xterm screen and, on demand, the full retained log in the same frame.
+
+import { epochStillValid, leaseEpoch } from './gesture.js';
+import { LogStore } from './logstore.js';
+import { LogView } from './logview.js';
+import { InputQueue, OutputPoller } from './streams.js';
+import { TermView } from './termview.js';
+
+const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart' };
+const OWNER_LABEL = { human: 'you', agent: 'agent' };
+
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+
+export class PaneView {
+  /**
+   * @param {object} info backend pane record
+   * @param {object} ws workspace callbacks: api, notify, focus, swapWith, close, reopen,
+   *   toggleInput, paneOptions, shortcut, onReset, authFailed, refresh
+   */
+  constructor(info, ws) {
+    this.id = info.id;
+    this.ws = ws;
+    this.info = { ...info };
+    this.spec = null;
+    this.sentSize = '';
+    this.resizeTimer = 0;
+    this.fitFrame = 0;
+    this.noticeAt = new Map();
+    this.disposed = false;
+
+    this.buildDom();
+    this.store = new LogStore();
+    this.logView = new LogView(this.store, {
+      label: this.label(),
+      fileName: () => `loom-pane-${this.id}-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+    });
+    this.body.append(this.logView.root);
+
+    this.term = new TermView({
+      kind: info.kind,
+      onUserInput: (data, epoch) => this.userInput(data, epoch),
+      epoch: () => leaseEpoch(this.info),
+      onDroppedInput: ({ reason }) => (reason === 'replay'
+        ? this.throttledNotice('replay', `Pane #${this.id}: keys pressed while retained output was redrawing were not sent.`)
+        : this.staleNotice()),
+      onTitle: title => { this.termTitle = title; this.renderHeader(); },
+      onLargePaste: text => window.confirm(`Paste ${text.length.toLocaleString()} characters into pane #${this.id}?`),
+    });
+    this.term.open(this.screen);
+
+    this.input = new InputQueue({
+      send: (data, generation) => this.sendInput(data, generation),
+      onDrop: ({ chars, error }) => this.inputDropped(chars, error),
+    });
+    this.poller = new OutputPoller({
+      read: (cursor, signal) => ws.api.output(this.id, cursor, signal),
+      onData: (data, meta) => this.output(data, meta),
+      onError: (error, attempt) => this.readError(error, attempt),
+      isHidden: () => document.hidden,
+    });
+
+    this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
+    this.resizeObserver.observe(this.screen);
+    this.update(info);
+    this.poller.start();
+  }
+
+  label() {
+    return `#${this.id} ${this.info.title || this.info.kind}`;
+  }
+
+  buildDom() {
+    this.grip = el('span', { className: 'grip', draggable: true, tabIndex: -1 });
+    this.grip.title = 'Drag onto another pane: centre swaps, an edge docks beside it';
+    this.number = el('b', { className: 'num' });
+    this.kind = el('span', { className: 'kind' });
+    this.grip.append(this.number, this.kind);
+    this.titleEl = el('span', { className: 'ptitle' });
+    this.statusEl = el('span', { className: 'pstatus' });
+    this.agentMade = el('span', { className: 'tag tag-agent', textContent: 'A', hidden: true });
+    this.agentMade.title = 'Opened by the agent';
+    this.dirtyEl = el('span', { className: 'tag tag-dirty', textContent: 'draft', hidden: true });
+    this.dirtyEl.title = 'You typed here and have not marked the terminal ready. The agent cannot take input until you release it as ready.';
+    this.watchEl = el('span', { className: 'tag tag-watch', textContent: 'watched', hidden: true });
+    this.watchEl.title = 'The agent is observing this pane (observation does not take input)';
+    this.ownerBtn = el('button', { type: 'button', className: 'owner' });
+    this.logBtn = el('button', { type: 'button', className: 'icon', textContent: 'log' });
+    this.logBtn.setAttribute('aria-pressed', 'false');
+    this.logBtn.title = 'Full log view (Ctrl+Shift+L)';
+    this.moveSel = el('select', { className: 'move' });
+    this.moveSel.title = 'Swap position with another pane (keyboard: Ctrl+Shift+Alt+Arrow)';
+    this.closeBtn = el('button', { type: 'button', className: 'icon close', textContent: '×' });
+    this.head = el('header', { className: 'phead' },
+      this.grip, this.titleEl, this.statusEl, this.agentMade, this.dirtyEl, this.watchEl,
+      el('span', { className: 'spacer' }), this.ownerBtn, this.logBtn, this.moveSel, this.closeBtn);
+
+    this.screen = el('div', { className: 'screen' });
+    this.endedText = el('span');
+    this.reopenBtn = el('button', { type: 'button', textContent: 'Reopen' });
+    this.endedSave = el('button', { type: 'button', textContent: 'Save log' });
+    this.endedClose = el('button', { type: 'button', textContent: 'Close' });
+    this.ended = el('div', { className: 'ended', hidden: true }, this.endedText, this.reopenBtn, this.endedSave, this.endedClose);
+    this.ended.setAttribute('role', 'status');
+    this.body = el('div', { className: 'pbody' }, this.screen);
+    this.node = el('section', { className: 'pane', tabIndex: -1 }, this.head, this.body, this.ended);
+    this.node.dataset.pane = String(this.id);
+
+    this.node.addEventListener('focusin', () => this.ws.focus(this.id, { fromDom: true }));
+    this.node.addEventListener('pointerdown', () => this.ws.focus(this.id, { fromDom: true }), true);
+    this.head.addEventListener('pointerdown', event => {
+      if (event.target.closest('button,select')) return;
+      queueMicrotask(() => this.focusContent());
+    });
+    this.ownerBtn.addEventListener('click', () => this.ws.toggleInput(this.id));
+    this.logBtn.addEventListener('click', () => this.toggleLog());
+    this.moveSel.addEventListener('change', () => {
+      const other = Number(this.moveSel.value);
+      this.moveSel.value = '';
+      if (other) this.ws.swapWith(this.id, other);
+    });
+    this.closeBtn.addEventListener('click', () => this.ws.close(this.id));
+    this.endedClose.addEventListener('click', () => this.ws.close(this.id));
+    this.reopenBtn.addEventListener('click', () => this.ws.reopen(this.id));
+    this.endedSave.addEventListener('click', () => this.logView.saveText.click());
+  }
+
+  /** Apply a backend record. */
+  update(info) {
+    const before = this.info;
+    this.info = { ...this.info, ...info };
+    const status = this.info.status;
+    const ended = status === 'exited' || status === 'error';
+    if (ended && !(before.status === 'exited' || before.status === 'error')) this.poller.finish();
+    // Unsent keys typed under an older lease are dropped, never carried into the new one.
+    if (this.info.generation !== before.generation || this.info.owner !== 'human') this.input.expire(this.info.generation);
+    this.renderHeader();
+    this.ended.hidden = !ended;
+    if (ended) {
+      const code = this.info.exitCode;
+      this.endedText.textContent = status === 'error'
+        ? 'Session failed to run' + (code != null ? ` (code ${code})` : '')
+        : 'Session ended' + (code != null ? ` · exit ${code}` : '');
+      this.reopenBtn.hidden = !this.ws.canReopen(this.id);
+    }
+  }
+
+  renderHeader() {
+    const { kind, title, owner, createdBy, watched, status, dirty } = this.info;
+    this.node.dataset.kind = kind;
+    this.node.dataset.owner = owner ?? 'none';
+    this.node.dataset.status = status;
+    this.node.toggleAttribute('data-watched', !!watched);
+    this.number.textContent = '#' + this.id;
+    this.kind.textContent = KIND_LABEL[kind] ?? kind;
+    this.titleEl.textContent = title || kind;
+    this.titleEl.title = (title || kind) + (this.termTitle ? ` — ${this.termTitle}` : '');
+    this.statusEl.dataset.status = status;
+    this.statusEl.textContent = status === 'running' ? '' : status;
+    this.statusEl.title = status;
+    this.agentMade.hidden = createdBy !== 'agent';
+    this.dirtyEl.hidden = !dirty;
+    this.watchEl.hidden = !watched;
+    const label = owner ? OWNER_LABEL[owner] : 'free';
+    this.ownerBtn.textContent = '⌨ ' + label;
+    this.ownerBtn.dataset.owner = owner ?? 'none';
+    this.ownerBtn.title = owner === 'human'
+      ? 'You have keyboard input. Click to release (Ctrl+Shift+X).'
+      : owner === 'agent'
+        ? 'The agent has keyboard input. Click to take over (Ctrl+Shift+X).'
+        : 'Nobody has input. Keys are not sent until you take it: click or press Ctrl+Shift+X.';
+    this.ownerBtn.setAttribute('aria-label', `Pane ${this.id} input: ${label}`);
+    this.ownerBtn.disabled = status === 'exited' || status === 'error';
+    this.term.setInputEnabled(owner === 'human');
+    this.node.setAttribute('aria-label', `Pane ${this.id}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}, input ${label}${watched ? ', watched by agent' : ''}`);
+    this.closeBtn.title = createdBy === 'agent' ? `Close agent pane #${this.id}` : `Close pane #${this.id}`;
+    this.closeBtn.setAttribute('aria-label', this.closeBtn.title);
+  }
+
+  /** Swap list for the accessible move fallback. */
+  setPeers(peers) {
+    const options = [el('option', { value: '', textContent: '⇄' })];
+    for (const peer of peers) {
+      if (peer.id !== this.id) options.push(el('option', { value: String(peer.id), textContent: `swap with #${peer.id} ${peer.info.title || peer.info.kind}` }));
+    }
+    this.moveSel.replaceChildren(...options);
+    this.moveSel.disabled = options.length < 2;
+    this.moveSel.setAttribute('aria-label', `Swap pane ${this.id} with`);
+  }
+
+  setFocused(on) {
+    this.node.toggleAttribute('data-focused', on);
+  }
+
+  focusContent() {
+    if (this.logView.visible) this.logView.focus();
+    else this.term.focus();
+  }
+
+  toggleLog(force) {
+    const on = force ?? !this.logView.visible;
+    this.logView.show(on);
+    this.screen.hidden = on;
+    this.logBtn.setAttribute('aria-pressed', String(on));
+    if (!on) this.scheduleFit();
+    this.focusContent();
+  }
+
+  // ---- output ----
+
+  output(data, { reset, first }) {
+    if (this.disposed) return;
+    if (reset && !first) {
+      this.term.reset();
+      this.store.gap('output skipped: the server no longer retained part of this stream');
+    } else if (reset && first) {
+      this.store.gap('earlier output was not retained by the server');
+    }
+    if (data) {
+      // Retained output (first read, or after a reset) is replayed display-only.
+      if (first || reset) this.term.replay(data);
+      else this.term.write(data);
+      this.store.append(data);
+    }
+    this.logView.changed();
+  }
+
+  readError(error, attempt) {
+    if (this.disposed) return false;
+    if (error?.status === 401) { this.ws.authFailed(); return false; }
+    if (error?.status === 404) { this.ws.refresh(); return false; }
+    if (attempt === 3) this.ws.notify(`Pane #${this.id}: output reads failing, retrying (${error?.message ?? error})`, 'warn');
+    return true;
+  }
+
+  // ---- input ----
+
+  /** Final check of a user gesture: it sends only under the lease it began in. */
+  userInput(data, epoch) {
+    const { owner, status } = this.info;
+    if (status !== 'running') {
+      this.throttledNotice('status', `Pane #${this.id} is ${status}; keys were not sent.`);
+      return;
+    }
+    if (owner !== 'human') {
+      const who = owner === 'agent' ? 'The agent has input' : 'Nobody has input';
+      this.throttledNotice('owner', `Pane #${this.id}: ${who}. Keys are not sent until you take input.`,
+        { action: 'Take input', run: () => this.ws.toggleInput(this.id) });
+      return;
+    }
+    if (!epochStillValid(epoch, this.info)) return this.staleNotice();
+    this.input.push(data, epoch);
+  }
+
+  staleNotice() {
+    this.throttledNotice('lease', `Pane #${this.id}: a paste or IME entry started under an earlier input lease was discarded.`);
+  }
+
+  throttledNotice(key, text, action) {
+    const now = Date.now();
+    if (now - (this.noticeAt.get(key) ?? 0) < 4000) return;
+    this.noticeAt.set(key, now);
+    this.ws.notify(text, 'warn', action);
+  }
+
+  async sendInput(data, generation) {
+    await this.ws.api.input(this.id, data, generation);
+    // The backend marks a pane dirty on every accepted human write; mirror it at once so a
+    // release right after typing asks the ready question without waiting for the next list.
+    if (!this.info.dirty && this.info.generation === generation) {
+      this.info.dirty = true;
+      this.renderHeader();
+    }
+    this.poller.poke();
+  }
+
+  /** Ask how to release a pane the user typed in. Resolves 'ready', 'plain' or null. */
+  askRelease() {
+    this.releaseAsk?.remove();
+    return new Promise(resolve => {
+      const ready = el('button', { type: 'button', textContent: 'Ready · release' });
+      const plain = el('button', { type: 'button', textContent: 'Release, keep protected' });
+      const cancel = el('button', { type: 'button', textContent: 'Cancel' });
+      const box = el('div', { className: 'release-ask' },
+        el('p', { textContent: `You typed in pane #${this.id}. Is the program back at a clean prompt, with nothing half-typed, so the agent can use it?` }),
+        el('div', {}, ready, plain, cancel));
+      box.setAttribute('role', 'alertdialog');
+      box.setAttribute('aria-label', `Release input for pane ${this.id}`);
+      const done = answer => {
+        box.remove();
+        this.releaseAsk = null;
+        resolve(answer);
+        this.focusContent();
+      };
+      ready.addEventListener('click', () => done('ready'));
+      plain.addEventListener('click', () => done('plain'));
+      cancel.addEventListener('click', () => done(null));
+      box.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); done(null); } });
+      this.releaseAsk = box;
+      this.body.append(box);
+      plain.focus();
+    });
+  }
+
+  inputDropped(chars, error) {
+    if (error?.status === 401) return this.ws.authFailed();
+    const why = error?.stale ? 'input lease changed'
+      : error?.status === 409 ? `refused: ${error.message}` : error?.message ?? 'send failed';
+    this.ws.notify(`Pane #${this.id}: ${chars} typed characters not sent (${why}). Nothing is resent automatically.`, 'warn');
+    if (error?.status === 409 || error?.status === 404) this.ws.refresh();
+  }
+
+  // ---- size ----
+
+  scheduleFit() {
+    if (this.fitFrame || this.disposed) return;
+    this.fitFrame = requestAnimationFrame(() => {
+      this.fitFrame = 0;
+      if (this.screen.hidden) return;
+      this.term.fit();
+      this.pushSize();
+    });
+  }
+
+  /** Tell the backend the display size; debounced, independent of input ownership. */
+  pushSize() {
+    const { cols, rows } = this.term.size;
+    const key = `${cols}x${rows}`;
+    if (key === this.sentSize || cols < 2 || rows < 1) return;
+    const status = this.info.status;
+    if (status === 'exited' || status === 'error') return;
+    clearTimeout(this.resizeTimer);
+    this.resizeTimer = setTimeout(() => {
+      this.sentSize = key;
+      this.ws.api.resize(this.id, cols, rows).catch(error => {
+        this.sentSize = '';
+        if (error?.status === 401) this.ws.authFailed();
+      });
+    }, 120);
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.poller.stop();
+    this.input.close();
+    clearTimeout(this.resizeTimer);
+    if (this.fitFrame) cancelAnimationFrame(this.fitFrame);
+    this.resizeObserver.disconnect();
+    this.logView.dispose();
+    this.term.dispose();
+    this.node.remove();
+  }
+}

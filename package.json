@@ -1,0 +1,23 @@
+{
+  "name": "loom-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local terminal workspace: native shell, OpenSSH and UART panes shared between a human browser and an agent CLI.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "loom": "src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test --test-concurrency=1 \"test/backend*.test.mjs\" \"web/test/*.test.mjs\""
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "node-pty": "1.1.0",
+    "serialport": "^13.0.0"
+  }
+}

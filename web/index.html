@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Loom</title>
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand" aria-hidden="true">∥</span>
+    <h1>Loom</h1>
+    <span id="conn" class="conn" role="status" hidden></span>
+    <span id="watching" class="watching" role="status" hidden></span>
+    <span id="agent-input" class="agent-input" role="status" hidden></span>
+    <span class="grow"></span>
+    <div class="newpane" role="group" aria-label="New pane">
+      <select id="kind" aria-label="Pane type">
+        <option value="shell">Shell</option>
+        <option value="ssh">SSH</option>
+        <option value="uart">UART</option>
+      </select>
+      <input id="target" autocomplete="off" spellcheck="false" hidden>
+      <select id="baud" aria-label="Baud rate" hidden>
+        <option>9600</option><option>19200</option><option>38400</option><option>57600</option>
+        <option selected>115200</option><option>230400</option><option>460800</option><option>921600</option>
+        <option>1000000</option><option>1500000</option><option>2000000</option><option>3000000</option>
+      </select>
+      <button id="split-right" type="button" title="Open beside the focused pane">Split →</button>
+      <button id="split-down" type="button" title="Open below the focused pane">Split ↓</button>
+    </div>
+    <button id="help" type="button" aria-expanded="false" aria-controls="help-panel">Keys</button>
+  </header>
+  <div id="help-panel" class="help-panel" hidden></div>
+  <main id="layout" class="layout" aria-label="Terminal panes"></main>
+  <div id="notices" class="notices" role="status" aria-live="polite"></div>
+  <div id="auth" class="auth" hidden>
+    <div>
+      <h2>Loom</h2>
+      <p id="auth-message"></p>
+    </div>
+  </div>
+</body>
+</html>

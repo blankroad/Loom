@@ -1,0 +1,38 @@
+// Workspace shortcuts. They use Ctrl+Shift (plus Alt) so ordinary terminal keys reach the shell.
+//   Ctrl+Shift+Arrow        focus the neighbouring pane
+//   Ctrl+Shift+Alt+Arrow    swap the focused pane with its neighbour
+//   Alt+Shift+Arrow         move the nearest divider of the focused pane
+//   Ctrl+Shift+Enter        new pane (toolbar profile) split from the focused pane
+//   Ctrl+Shift+L            toggle the pane's full log view
+//   Ctrl+Shift+X            take or release keyboard input for the focused pane
+
+const ARROWS = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
+
+export const SHORTCUT_HELP = [
+  ['Ctrl+Shift+Arrow', 'focus neighbouring pane'],
+  ['Ctrl+Shift+Alt+Arrow', 'swap with neighbouring pane'],
+  ['Alt+Shift+Arrow', 'resize (move nearest divider)'],
+  ['Ctrl+Shift+Enter', 'new pane from toolbar profile'],
+  ['Ctrl+Shift+L', 'toggle full log view'],
+  ['Ctrl+Shift+X', 'take / release input'],
+  ['Ctrl+Shift+C / V', 'copy / paste in terminal'],
+];
+
+/** Map a keydown to a workspace action, or null to let the terminal have it. */
+export function shortcut(event) {
+  if (event.type && event.type !== 'keydown') return null;
+  if (event.metaKey || !event.shiftKey) return null;
+  const dir = ARROWS[event.key];
+  if (dir) {
+    if (event.ctrlKey && event.altKey) return { type: 'swap', dir };
+    if (event.ctrlKey) return { type: 'focus', dir };
+    if (event.altKey) return { type: 'resize', dir };
+    return null;
+  }
+  if (!event.ctrlKey || event.altKey) return null;
+  if (event.key === 'Enter') return { type: 'new' };
+  const code = event.code || '';
+  if (code === 'KeyL' || event.key === 'L' || event.key === 'l') return { type: 'log' };
+  if (code === 'KeyX' || event.key === 'X' || event.key === 'x') return { type: 'input' };
+  return null;
+}

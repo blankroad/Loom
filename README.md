@@ -1,7 +1,5 @@
 # Loom
 
-This branch contains the rebuild bootstrap. The server, CLI, and web client are pending, so the run commands below describe the intended integrated workspace.
-
 Loom is a local terminal workspace for embedded development. Native shells, UART consoles, and OpenSSH sessions use the same numbered panes. You can watch agent work, arrange terminals yourself, and take over a shared console without closing its connection.
 
 ## Run locally
@@ -13,13 +11,25 @@ npm ci
 npm start
 ```
 
-Open the loopback URL printed by the server. Its fragment authorizes the browser and should stay local. The browser and agent have separate capabilities. Supply the agent token and, if needed, `LOOM_URL` in the CLI environment. Run `node src/cli.mjs --help` for arguments.
+Open the loopback URL printed by the server. Its fragment authorizes the browser and should stay local. The browser and agent have separate capabilities. By default, the server saves the local agent capability in `~/.loom/session.json` and the CLI reads it automatically. Set `LOOM_SESSION_FILE` on both sides to isolate a workspace. The server can also use a caller-provided `LOOM_AGENT_TOKEN`.
+
+```sh
+node src/cli.mjs list
+node src/cli.mjs watch 1
+node src/cli.mjs read 1
+node src/cli.mjs take 1
+node src/cli.mjs run 1 "printf 'LOOM_%s\\n' DONE" --expect LOOM_DONE
+node src/cli.mjs release 1
+```
+
+Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The example command uses a POSIX shell. On PowerShell, use `Write-Output ('LOOM_' + 'DONE')`. Run `node src/cli.mjs --help` for available commands.
 
 ### Use the workspace
 
 - Open a shell, SSH alias, or UART port. Connect to SSH through the host OpenSSH config with its usual known-hosts and authentication rules. For UART enter the OS device path or COM port and baud rate.
-- Resize by dragging the divider or selecting it and using arrow keys. Panes retain their numbers when moved. Agent-created panes appear when the view discovers them.
-- An agent can open a pane, read its output, and observe multiple IDs. Watching and input ownership are separate. Take over the keyboard with the pane's input control. Agent actions cannot displace the user's input ownership.
+- Resize by dragging the divider or selecting it and using arrow keys. Drag a pane's title bar to swap or dock it, or use its swap control. Panes retain their numbers when moved. Agent-created panes appear when the view discovers them.
+- An agent can open a pane, read its output, and observe multiple IDs. Watching and input ownership are separate. Take over the keyboard with the pane's input control. Agent actions cannot displace the user's input ownership. After typing, use the ready handoff once you have checked the prompt or device state.
+- A stalled shell or SSH process may still have accepted input waiting to drain. In that case Loom pauses ownership changes until the pending input clears. A serial reconnect clears ownership so someone can take input again on the reopened device.
 - Keep the Loom server running to retain local processes and connections across browser reloads and agent turns. A lost SSH transport ends the local session. Reopen through your configured SSH target and use a remote terminal multiplexer if you need to reattach to a surviving remote workload.
 
 Build, flash, and device-test output appears in the same foreground terminal that executes the command.
@@ -43,4 +53,4 @@ docker build -t loom-verification .
 docker run --rm loom-verification
 ```
 
-The Ubuntu image provides disposable OpenSSH and paired-PTY UART fixtures. The host test exercises native shell and shared input. Real serial-adapter or target-hardware behavior needs a hardware run.
+The Ubuntu image provides disposable OpenSSH and external-PTY UART fixtures. The host test exercises native shell and shared input. On macOS or Linux, set `LOOM_UART_FIXTURE=1` to also run the UART fixture with Python 3. Real serial-adapter or target-hardware behavior needs a hardware run.

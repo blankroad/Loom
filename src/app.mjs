@@ -1,0 +1,242 @@
+// HTTP surface: static web client, vendored xterm assets and the pane API.
+//
+// Only loopback Host names are served, foreign Origins are refused, no CORS headers are
+// ever sent, and every API call needs a bearer token. The browser token acts as the
+// human, the agent token as the agent. Request bodies never reach a command line except
+// as a validated SSH destination or UART path.
+
+import { timingSafeEqual } from 'node:crypto';
+import { createReadStream, statSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { dirname, extname, normalize, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { httpError } from './workspace.mjs';
+
+const require = createRequire(import.meta.url);
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'web');
+const MAX_BODY = 1 << 20;
+const MAX_WAIT_MS = 30_000;
+const MAX_READ = 1 << 20;
+
+const TYPES = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.map': 'application/json; charset=utf-8',
+};
+
+function vendorFile(specifier) {
+  try { return require.resolve(specifier); } catch { return null; }
+}
+
+const VENDOR = {
+  '/vendor/xterm.js': () => vendorFile('@xterm/xterm/lib/xterm.js'),
+  '/vendor/xterm.css': () => vendorFile('@xterm/xterm/css/xterm.css'),
+  '/vendor/addon-fit.js': () => vendorFile('@xterm/addon-fit/lib/addon-fit.js'),
+};
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+};
+const PAGE_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+  + "connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+
+function send(res, status, body, headers = {}) {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(text), ...headers,
+  });
+  res.end(text);
+}
+
+function sameSecret(given, expected) {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+const LOOPBACK_NAMES = ['127.0.0.1', 'localhost', '[::1]'];
+
+export function createApp({ workspace, tokens, port: configuredPort }) {
+  if (!tokens?.human || !tokens?.agent || tokens.human === tokens.agent) throw new Error('Distinct browser and agent tokens are required');
+  let port = configuredPort;
+
+  function allowedHost(host) {
+    if (!host) return false;
+    return LOOPBACK_NAMES.some(name => host === name + ':' + port || (port === 80 && host === name));
+  }
+
+  function role(req) {
+    const header = req.headers.authorization || '';
+    const match = /^Bearer ([\x21-\x7e]+)$/.exec(header);
+    if (!match) return null;
+    if (sameSecret(match[1], tokens.human)) return 'human';
+    if (sameSecret(match[1], tokens.agent)) return 'agent';
+    return null;
+  }
+
+  async function body(req) {
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) throw httpError(415, 'Send JSON with Content-Type application/json');
+    const tooLarge = () => Object.assign(httpError(413, 'Request body is too large'), { closeConnection: true });
+    if (Number(req.headers['content-length']) > MAX_BODY) throw tooLarge();
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of req) {
+      length += chunk.length;
+      if (length > MAX_BODY) throw tooLarge();
+      chunks.push(chunk);
+    }
+    try {
+      const value = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null');
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+      return value;
+    } catch {
+      throw httpError(400, 'Body must be a JSON object');
+    }
+  }
+
+  function paneId(text) {
+    if (!/^[1-9][0-9]{0,15}$/.test(text)) throw httpError(404, 'No pane ' + text);
+    return Number(text);
+  }
+
+  async function api(req, res, url) {
+    const who = role(req);
+    if (!who) return send(res, 401, { error: 'Missing or invalid bearer token' }, { 'WWW-Authenticate': 'Bearer' });
+    const parts = url.pathname.split('/').slice(2); // after /api
+    const method = req.method;
+
+    if (parts.length === 1 && parts[0] === 'panes') {
+      if (method === 'GET') return send(res, 200, { panes: workspace.list() });
+      if (method === 'POST') {
+        const pane = workspace.open(await body(req), who);
+        return send(res, 201, { pane: workspace.view(pane) });
+      }
+      throw httpError(405, 'Use GET or POST');
+    }
+    if (parts.length === 1 && parts[0] === 'watch') {
+      if (method !== 'PUT') throw httpError(405, 'Use PUT');
+      if (who !== 'agent') throw httpError(403, 'Only the agent sets its observation list');
+      workspace.watch((await body(req)).ids);
+      return send(res, 200, { panes: workspace.list() });
+    }
+    if (parts[0] !== 'panes' || parts.length < 2 || parts.length > 3) throw httpError(404, 'Not found');
+    const id = paneId(parts[1]);
+    const action = parts[2];
+
+    if (action === undefined) {
+      if (method !== 'DELETE') throw httpError(405, 'Use DELETE');
+      const pane = workspace.get(id);
+      if (who === 'agent' && pane.createdBy !== 'agent') throw httpError(403, 'The agent closes only panes it opened');
+      workspace.close(id);
+      return send(res, 200, { ok: true });
+    }
+    if (action === 'output') {
+      if (method !== 'GET') throw httpError(405, 'Use GET');
+      const pane = workspace.get(id);
+      const given = url.searchParams.get('cursor');
+      // "end" positions a new reader after everything already retained.
+      const cursor = given === 'end' ? pane.output.end : given === null ? 0 : Number(given);
+      const wait = Math.min(MAX_WAIT_MS, Math.max(0, Number(url.searchParams.get('wait')) || 0));
+      if (wait && pane.status !== 'exited') {
+        const abort = new AbortController();
+        res.once('close', () => abort.abort());
+        await pane.output.wait(cursor, wait, abort.signal);
+        if (abort.signal.aborted) return;
+        workspace.get(id); // closed meanwhile: 404
+      }
+      return send(res, 200, pane.output.read(cursor, MAX_READ));
+    }
+    if (method !== 'POST') throw httpError(405, 'Use POST');
+    workspace.get(id); // 404 before reading the body
+    const request = await body(req);
+    if (action === 'control') {
+      if (request.action === 'take') return send(res, 200, { pane: workspace.view(workspace.take(id, who)) });
+      if (request.action === 'release') {
+        if (request.ready !== undefined && typeof request.ready !== 'boolean') throw httpError(400, 'ready must be a boolean');
+        const options = { generation: request.generation, ready: request.ready === true, inputRevision: request.inputRevision };
+        return send(res, 200, { pane: workspace.view(workspace.release(id, who, options)) });
+      }
+      throw httpError(400, "action must be 'take' or 'release'");
+    }
+    if (action === 'input') {
+      if (typeof request.data !== 'string') throw httpError(400, 'data must be a string');
+      await workspace.input(id, who, request.data, request.generation);
+      return send(res, 200, { ok: true });
+    }
+    if (action === 'resize') {
+      if (who !== 'human') throw httpError(403, 'Only the user resizes the display');
+      workspace.resize(id, request.cols, request.rows);
+      return send(res, 200, { ok: true });
+    }
+    throw httpError(404, 'Not found');
+  }
+
+  function serveFile(req, res, file, type) {
+    let info;
+    try { info = statSync(file); } catch { info = null; }
+    if (!info?.isFile()) return send(res, 404, { error: 'Not found' });
+    const headers = { ...SECURITY_HEADERS, 'Content-Type': type, 'Content-Length': info.size, 'Cache-Control': 'no-cache' };
+    if (type.startsWith('text/html')) headers['Content-Security-Policy'] = PAGE_POLICY;
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') return res.end();
+    createReadStream(file).pipe(res);
+  }
+
+  function staticFile(req, res, url) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'Use GET' });
+    const vendor = VENDOR[url.pathname];
+    if (vendor) {
+      const file = vendor();
+      if (!file) return send(res, 404, { error: 'Run npm ci to install the terminal assets' });
+      return serveFile(req, res, file, TYPES[extname(file)] || 'application/octet-stream');
+    }
+    let path;
+    try { path = decodeURIComponent(url.pathname); } catch { return send(res, 400, { error: 'Bad path' }); }
+    if (path.includes('\0')) return send(res, 400, { error: 'Bad path' });
+    if (path.endsWith('/')) path += 'index.html';
+    const file = resolve(WEB_ROOT, '.' + normalize('/' + path));
+    if (file !== WEB_ROOT && !file.startsWith(WEB_ROOT + sep)) return send(res, 404, { error: 'Not found' });
+    if (file.slice(WEB_ROOT.length + 1).split(sep).some(part => part.startsWith('.'))) return send(res, 404, { error: 'Not found' });
+    return serveFile(req, res, file, TYPES[extname(file)] || 'application/octet-stream');
+  }
+
+  async function handle(req, res) {
+    if (!allowedHost(req.headers.host)) return send(res, 403, { error: 'Host must be a loopback address' });
+    const origin = req.headers.origin;
+    if (origin !== undefined && !LOOPBACK_NAMES.some(name => origin === 'http://' + name + ':' + port)) {
+      return send(res, 403, { error: 'Cross-origin requests are refused' });
+    }
+    if (req.method === 'OPTIONS') return send(res, 403, { error: 'Cross-origin requests are refused' });
+    let url;
+    try { url = new URL(req.url, 'http://loopback'); } catch { return send(res, 400, { error: 'Bad request' }); }
+    try {
+      if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+        const site = req.headers['sec-fetch-site'];
+        if (site && site !== 'same-origin' && site !== 'none') return send(res, 403, { error: 'Cross-site requests are refused' });
+        return await api(req, res, url);
+      }
+      return staticFile(req, res, url);
+    } catch (error) {
+      if (res.headersSent) return res.destroy();
+      const status = Number.isInteger(error.status) ? error.status : 500;
+      const message = status === 500 ? 'Internal error' : error.message;
+      if (status === 500) console.error('loom: request failed:', error.message);
+      // Refuse the rest of an oversized body instead of reading it.
+      if (error.closeConnection) res.once('finish', () => req.socket.destroy());
+      return send(res, status, { error: message }, error.closeConnection ? { Connection: 'close' } : {});
+    }
+  }
+
+  const server = createServer((req, res) => { handle(req, res); });
+  server.on('listening', () => { port = server.address().port; });
+  server.headersTimeout = 10_000;
+  server.requestTimeout = MAX_WAIT_MS + 15_000;
+  return server;
+}

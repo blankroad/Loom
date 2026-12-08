@@ -1,0 +1,99 @@
+// Same-origin client for the Loom backend. The browser credential arrives in the URL fragment
+// (never sent to the server as part of a request line), moves to sessionStorage, and is removed
+// from the address bar. Every request carries it as a Bearer token.
+
+import { releaseBody } from './gesture.js';
+
+const TOKEN_KEY = 'loom.browserToken';
+
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Extract the browser token from the fragment. The server writes "#token=" followed by the
+ * percent-encoded token. Decoding is exact: "+" stays "+" (no form decoding).
+ */
+export function tokenFromFragment(hash) {
+  const body = String(hash || '').replace(/^#/, '');
+  if (!body) return null;
+  for (const part of body.split('&')) {
+    const eq = part.indexOf('=');
+    if (eq < 0 || part.slice(0, eq) !== 'token') continue;
+    const raw = part.slice(eq + 1);
+    if (!raw) return null;
+    try { return decodeURIComponent(raw); } catch { return null; }
+  }
+  return null;
+}
+
+/** Read the fragment once, store it, and strip it from history. */
+export function loadToken(win = globalThis) {
+  const fromHash = tokenFromFragment(win.location?.hash);
+  if (fromHash) {
+    try { win.sessionStorage.setItem(TOKEN_KEY, fromHash); } catch { /* storage disabled */ }
+    try { win.history.replaceState(null, '', win.location.pathname + win.location.search); } catch { /* ignore */ }
+    return fromHash;
+  }
+  try { return win.sessionStorage.getItem(TOKEN_KEY); } catch { return null; }
+}
+
+export function forgetToken(win = globalThis) {
+  try { win.sessionStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ }
+}
+
+export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis), base = '/api' } = {}) {
+  async function request(path, { method = 'GET', body, signal } = {}) {
+    const headers = { Accept: 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const reply = await fetchImpl(base + path, {
+      method, headers, signal, cache: 'no-store', credentials: 'omit',
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let payload = null;
+    try { payload = await reply.json(); } catch { /* non-JSON error page */ }
+    if (!reply.ok) {
+      const message = payload && typeof payload.error === 'string' ? payload.error : `HTTP ${reply.status}`;
+      throw new ApiError(reply.status, message);
+    }
+    return payload ?? {};
+  }
+
+  const pane = id => '/panes/' + encodeURIComponent(String(id));
+  return {
+    list: signal => request('/panes', { signal }).then(r => (Array.isArray(r.panes) ? r.panes : [])),
+    open: spec => request('/panes', { method: 'POST', body: spec }).then(r => r.pane),
+    output: (id, cursor, signal) => request(pane(id) + '/output?cursor=' + encodeURIComponent(String(cursor)), { signal }),
+    take: id => request(pane(id) + '/control', { method: 'POST', body: { action: 'take' } }).then(r => r.pane),
+    /**
+     * Release the lease captured when the release action began ({generation, inputRevision}).
+     * ready:true only after the user confirmed the terminal is ready; the server refuses (409)
+     * if the lease or the input revision moved since the capture.
+     */
+    release: (id, captured, { ready = false } = {}) => request(pane(id) + '/control',
+      { method: 'POST', body: releaseBody(captured, { ready }) }).then(r => r.pane),
+    /** Input is bound to the lease generation it was typed under; the server rejects stale input. */
+    input: (id, data, generation) => request(pane(id) + '/input', { method: 'POST', body: { data, generation } }),
+    resize: (id, cols, rows) => request(pane(id) + '/resize', { method: 'POST', body: { cols, rows } }),
+    close: id => request(pane(id), { method: 'DELETE' }),
+  };
+}
+
+/** Client-side check before asking the backend; the backend validates again. */
+export function validateSpec(spec) {
+  if (spec.kind === 'shell') return null;
+  const target = String(spec.target ?? '').trim();
+  if (!target) return spec.kind === 'ssh' ? 'Enter an SSH host or config alias.' : 'Enter a serial port.';
+  if (spec.kind === 'ssh') {
+    if (target.startsWith('-')) return 'An SSH target cannot start with "-".';
+    if (/[\s\0]/.test(target)) return 'An SSH target cannot contain spaces.';
+  }
+  if (spec.kind === 'uart') {
+    if (!Number.isSafeInteger(spec.baudRate) || spec.baudRate <= 0) return 'Choose a baud rate.';
+  }
+  return null;
+}
