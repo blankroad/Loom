@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "node \"$(git rev-parse --show-toplevel)/scripts/visible-guard.mjs\"", "timeout": 5}]
+      }
+    ]
+  }
+}
