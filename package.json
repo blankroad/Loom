@@ -12,6 +12,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "team": "node scripts/loom-team.mjs",
     "test": "node --test --test-concurrency=1 \"test/backend*.test.mjs\" \"web/test/*.test.mjs\""
   },
   "dependencies": {

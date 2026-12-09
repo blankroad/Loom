@@ -169,10 +169,15 @@ export function nudge(tree, id, direction, delta = 0.05) {
   return { tree, path: null };
 }
 
-/** Largest pane by unit area, with the axis that best halves it. */
-export function roomiest(tree, aspect = 1) {
+/**
+ * Largest pane by unit area, with the axis that best halves it. `exclude` (the active pane)
+ * is chosen only when it is the only pane.
+ */
+export function roomiest(tree, aspect = 1, exclude = null) {
   let best = null;
-  for (const [id, r] of rects(tree)) {
+  const all = rects(tree);
+  for (const [id, r] of all) {
+    if (id === exclude && all.size > 1) continue;
     const area = r.w * r.h;
     if (!best || area > best.area + EPS) best = { id, area, dir: r.w * aspect >= r.h ? 'right' : 'down' };
   }

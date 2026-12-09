@@ -6,10 +6,10 @@ import { epochStillValid, leaseEpoch } from './gesture.js';
 import { LogStore } from './logstore.js';
 import { LogView } from './logview.js';
 import { InputQueue, OutputPoller } from './streams.js';
+import { creatorName, ownerName, watchersOf } from './tabs.js';
 import { TermView } from './termview.js';
 
 const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart' };
-const OWNER_LABEL = { human: 'you', agent: 'agent' };
 
 const el = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
@@ -94,7 +94,7 @@ export class PaneView {
     this.logBtn.setAttribute('aria-pressed', 'false');
     this.logBtn.title = 'Full log view (Ctrl+Shift+L)';
     this.moveSel = el('select', { className: 'move' });
-    this.moveSel.title = 'Swap position with another pane (keyboard: Ctrl+Shift+Alt+Arrow)';
+    this.moveSel.title = 'Swap with another pane (Ctrl+Shift+Alt+Arrow) or move to another tab';
     this.closeBtn = el('button', { type: 'button', className: 'icon close', textContent: '×' });
     this.head = el('header', { className: 'phead' },
       this.grip, this.titleEl, this.statusEl, this.agentMade, this.dirtyEl, this.watchEl,
@@ -120,9 +120,10 @@ export class PaneView {
     this.ownerBtn.addEventListener('click', () => this.ws.toggleInput(this.id));
     this.logBtn.addEventListener('click', () => this.toggleLog());
     this.moveSel.addEventListener('change', () => {
-      const other = Number(this.moveSel.value);
+      const value = this.moveSel.value;
       this.moveSel.value = '';
-      if (other) this.ws.swapWith(this.id, other);
+      if (value.startsWith('tab:')) this.ws.moveToTab(this.id, value.slice(4));
+      else if (Number(value)) this.ws.swapWith(this.id, Number(value));
     });
     this.closeBtn.addEventListener('click', () => this.ws.close(this.id));
     this.endedClose.addEventListener('click', () => this.ws.close(this.id));
@@ -151,11 +152,13 @@ export class PaneView {
   }
 
   renderHeader() {
-    const { kind, title, owner, createdBy, watched, status, dirty } = this.info;
+    const { kind, title, owner, status, dirty } = this.info;
+    const watchers = watchersOf(this.info);
+    const creator = creatorName(this.info);
     this.node.dataset.kind = kind;
     this.node.dataset.owner = owner ?? 'none';
     this.node.dataset.status = status;
-    this.node.toggleAttribute('data-watched', !!watched);
+    this.node.toggleAttribute('data-watched', watchers.length > 0);
     this.number.textContent = '#' + this.id;
     this.kind.textContent = KIND_LABEL[kind] ?? kind;
     this.titleEl.textContent = title || kind;
@@ -163,34 +166,45 @@ export class PaneView {
     this.statusEl.dataset.status = status;
     this.statusEl.textContent = status === 'running' ? '' : status;
     this.statusEl.title = status;
-    this.agentMade.hidden = createdBy !== 'agent';
+    this.agentMade.hidden = !creator;
+    this.agentMade.title = creator === 'agent' || !creator ? 'Opened by the agent' : `Opened by agent ${creator}`;
     this.dirtyEl.hidden = !dirty;
-    this.watchEl.hidden = !watched;
-    const label = owner ? OWNER_LABEL[owner] : 'free';
+    this.watchEl.hidden = !watchers.length;
+    // Legacy servers report only a boolean: keep the old wording for it.
+    this.watchEl.textContent = watchers.length === 1 && watchers[0] === 'agent' ? 'watched' : '◉ ' + watchers.join(' ');
+    this.watchEl.title = watchers.length
+      ? `Observed by ${watchers.join(', ')} (observation does not take input)` : '';
+    const label = ownerName(this.info) ?? 'free';
     this.ownerBtn.textContent = '⌨ ' + label;
     this.ownerBtn.dataset.owner = owner ?? 'none';
     this.ownerBtn.title = owner === 'human'
       ? 'You have keyboard input. Click to release (Ctrl+Shift+X).'
       : owner === 'agent'
-        ? 'The agent has keyboard input. Click to take over (Ctrl+Shift+X).'
+        ? `${label === 'agent' ? 'The agent' : 'Agent ' + label} has keyboard input. Click to take over (Ctrl+Shift+X).`
         : 'Nobody has input. Keys are not sent until you take it: click or press Ctrl+Shift+X.';
     this.ownerBtn.setAttribute('aria-label', `Pane ${this.id} input: ${label}`);
     this.ownerBtn.disabled = status === 'exited' || status === 'error';
     this.term.setInputEnabled(owner === 'human');
-    this.node.setAttribute('aria-label', `Pane ${this.id}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}, input ${label}${watched ? ', watched by agent' : ''}`);
-    this.closeBtn.title = createdBy === 'agent' ? `Close agent pane #${this.id}` : `Close pane #${this.id}`;
+    this.node.setAttribute('aria-label', `Pane ${this.id}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}, input ${label}`
+      + (watchers.length ? `, watched by ${watchers.join(' ')}` : ''));
+    this.closeBtn.title = creator ? `Close agent pane #${this.id}` : `Close pane #${this.id}`;
     this.closeBtn.setAttribute('aria-label', this.closeBtn.title);
   }
 
-  /** Swap list for the accessible move fallback. */
-  setPeers(peers) {
+  /** Swap list for the accessible move fallback, plus the other tabs this pane can move to. */
+  setPeers(peers, tabs = []) {
     const options = [el('option', { value: '', textContent: '⇄' })];
     for (const peer of peers) {
       if (peer.id !== this.id) options.push(el('option', { value: String(peer.id), textContent: `swap with #${peer.id} ${peer.info.title || peer.info.kind}` }));
     }
+    if (tabs.length) {
+      const group = el('optgroup', { label: 'Move to tab' });
+      for (const tab of tabs) group.append(el('option', { value: 'tab:' + tab.key, textContent: `move to ${tab.label}` }));
+      options.push(group);
+    }
     this.moveSel.replaceChildren(...options);
     this.moveSel.disabled = options.length < 2;
-    this.moveSel.setAttribute('aria-label', `Swap pane ${this.id} with`);
+    this.moveSel.setAttribute('aria-label', `Swap or move pane ${this.id}`);
   }
 
   setFocused(on) {
@@ -323,6 +337,8 @@ export class PaneView {
       this.fitFrame = 0;
       if (this.screen.hidden) return;
       this.term.fit();
+      // A pane in a hidden tab has no size yet: never report xterm's default to the backend.
+      if (!this.screen.clientWidth || !this.screen.clientHeight) return;
       this.pushSize();
     });
   }

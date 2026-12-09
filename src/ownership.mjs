@@ -21,6 +21,10 @@
 // - A transport may veto a lease change while accepted input is still draining (the
 //   `beforeChange` barrier); the request fails with 409 and nothing changes.
 // - Ownership belongs to the pane, not to a browser connection or an agent turn.
+// - Principals are 'human' or an agent ID ('agent' is the legacy root-token agent).
+//   Agents are distinct: one agent never takes, writes or releases under another
+//   agent's lease. `owner` keeps the legacy role view (null | 'human' | 'agent') and
+//   `ownerAgent` names the agent holding it.
 
 export class OwnershipError extends Error {
   constructor(message, reason, status = 409) {
@@ -37,47 +41,65 @@ export const reason = Object.freeze({
   STALE: 'stale_generation',
   STALE_INPUT: 'stale_input_revision',
   READY_IS_HUMAN: 'ready_is_human',
+  AGENT_OWNS: 'agent_owns',
 });
 
+const roleOf = principal => principal === null ? null : principal === 'human' ? 'human' : 'agent';
+
 export class Ownership {
-  owner = null; // null | 'human' | 'agent'
+  holder = null; // null | 'human' | agent ID
   generation = 0; // increments on every lease change
   dirty = false; // the human typed since the last ready release
   inputRevision = 0; // increments on every accepted human write
 
-  #bump(owner) {
-    this.owner = owner;
+  get owner() { return roleOf(this.holder); } // null | 'human' | 'agent'
+  get ownerAgent() { return this.owner === 'agent' ? this.holder : null; }
+
+  #bump(holder) {
+    this.holder = holder;
     this.generation += 1;
   }
 
-  take(role, { beforeChange } = {}) {
-    if (role === 'human') {
-      if (this.owner !== 'human') {
+  #refuse(principal) {
+    if (this.holder === 'human') return new OwnershipError('The user owns input on this pane', reason.HUMAN_OWNS);
+    if (this.owner === 'agent' && principal !== 'human') {
+      return new OwnershipError('Agent ' + this.holder + ' owns input on this pane', reason.AGENT_OWNS);
+    }
+    return null;
+  }
+
+  take(principal, { beforeChange } = {}) {
+    if (principal === 'human') {
+      if (this.holder !== 'human') {
         beforeChange?.();
         this.#bump('human');
       }
       return;
     }
-    if (this.owner === 'human') throw new OwnershipError('The user owns input on this pane', reason.HUMAN_OWNS);
-    if (this.owner === 'agent') return;
+    if (this.holder === principal) return;
+    const refused = this.#refuse(principal);
+    if (refused) throw refused;
     if (this.dirty) {
       throw new OwnershipError('The user typed in this pane and has not marked it ready; ask the user to release it as ready',
         reason.DIRTY);
     }
     beforeChange?.();
-    this.#bump('agent');
+    this.#bump(principal);
   }
 
-  release(role, { generation, ready = false, inputRevision, beforeChange } = {}) {
+  release(principal, { generation, ready = false, inputRevision, beforeChange } = {}) {
     if (!Number.isSafeInteger(generation)) throw new OwnershipError('generation must be the pane generation this release was decided under', reason.STALE, 400);
-    if (ready && role !== 'human') throw new OwnershipError('Only the user can mark a pane ready', reason.READY_IS_HUMAN, 403);
+    if (ready && principal !== 'human') throw new OwnershipError('Only the user can mark a pane ready', reason.READY_IS_HUMAN, 403);
     if (ready && !Number.isSafeInteger(inputRevision)) throw new OwnershipError('A ready release needs the inputRevision the user confirmed', reason.STALE_INPUT, 400);
     if (generation !== this.generation) throw new OwnershipError('Input lease changed since this release was decided', reason.STALE);
     if (this.owner === null) {
       if (ready) throw new OwnershipError('Take input before releasing it as ready', reason.NOT_OWNER);
       return;
     }
-    if (this.owner !== role) throw new OwnershipError('Only the ' + this.owner + ' can release input', reason.NOT_OWNER);
+    if (this.holder !== principal) {
+      throw new OwnershipError('Only the ' + (this.owner === 'human' ? 'user' : 'agent ' + this.holder) + ' can release input',
+        this.owner === 'agent' && principal !== 'human' ? reason.AGENT_OWNS : reason.NOT_OWNER);
+    }
     if (ready && inputRevision !== this.inputRevision) {
       throw new OwnershipError('The user typed after this ready confirmation began; confirm again', reason.STALE_INPUT);
     }
@@ -92,19 +114,16 @@ export class Ownership {
     this.#bump(null);
   }
 
-  // Throws unless `role` may write now under `generation`. Changes nothing.
-  check(role, generation) {
+  // Throws unless `principal` may write now under `generation`. Changes nothing.
+  check(principal, generation) {
     if (!Number.isSafeInteger(generation)) throw new OwnershipError('generation must be the pane generation the input was composed under', reason.STALE, 400);
-    if (this.owner !== role) {
-      if (this.owner === 'human') throw new OwnershipError('The user owns input on this pane', reason.HUMAN_OWNS);
-      throw new OwnershipError('Take input before writing', reason.NOT_OWNER);
-    }
+    if (this.holder !== principal) throw this.#refuse(principal) ?? new OwnershipError('Take input before writing', reason.NOT_OWNER);
     if (generation !== this.generation) throw new OwnershipError('Input lease changed since this input was composed', reason.STALE);
   }
 
   // Record an accepted write. Call after check() succeeded.
-  wrote(role) {
-    if (role === 'human') {
+  wrote(principal) {
+    if (principal === 'human') {
       this.dirty = true;
       this.inputRevision += 1;
     }

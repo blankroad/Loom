@@ -28,6 +28,7 @@ Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The ex
 
 - Open a shell, SSH alias, or UART port. Connect to SSH through the host OpenSSH config with its usual known-hosts and authentication rules. For UART enter the OS device path or COM port and baud rate.
 - Resize by dragging the divider or selecting it and using arrow keys. Drag a pane's title bar to swap or dock it, or use its swap control. Panes retain their numbers when moved. Agent-created panes appear when the view discovers them.
+- Use the workspace tabs to switch between terminal groups and leave their shells, SSH sessions and UART connections running. Each agent's observation list and input lease are shown by its name. Terminal groups are optional for standalone use.
 - An agent can open a pane, read its output, and observe multiple IDs. Watching and input ownership are separate. Take over the keyboard with the pane's input control. Agent actions cannot displace the user's input ownership. After typing, use the ready handoff once you have checked the prompt or device state.
 - A stalled shell or SSH process may still have accepted input waiting to drain. In that case Loom pauses ownership changes until the pending input clears. A serial reconnect clears ownership so someone can take input again on the reopened device.
 - Keep the Loom server running to retain local processes and connections across browser reloads and agent turns. A lost SSH transport ends the local session. Reopen through your configured SSH target and use a remote terminal multiplexer if you need to reattach to a surviving remote workload.
@@ -56,6 +57,39 @@ The command's output stays in the job pane. The dispatcher reads the recorded ex
 The runner and dispatcher share `.loom/jobs` by default. Set `LOOM_JOBS_DIR` to the same absolute path for the runner, dispatcher, and receiving agent if their working directories differ. Use the executable name followed by its arguments. For pipelines, shell built-ins, or Windows `.cmd` files, pass the appropriate shell explicitly. Use a local SSH command or serial test runner that returns an exit status to track remote or hardware work. Existing interactive SSH and UART panes stay open for logs and manual input.
 
 Keep the assigned agent name and pane reserved while it has outstanding jobs. Herdr exposes a session ID for some agent kinds. When the ID is unavailable, the dispatcher identifies the recipient through its named terminal.
+
+### Allocate work from outside Herdr
+
+Run the Loom server and the allocator under your own login or user service manager. The allocator connects to a named Herdr workspace. Its process has no Herdr pane. Each agent and any build, flash, or device-test command still runs in its own visible foreground terminal.
+
+For example, place `.loom-team.json` at the project root. Substitute the session and workspace returned by `herdr session list --json` and `herdr --session loom workspace list`. Add a `sessionFile` path if Loom was started with a custom `LOOM_SESSION_FILE`.
+
+```json
+{
+  "session": "loom",
+  "workspace": "w1",
+  "profiles": {
+    "build": { "kind": "claude", "args": ["--model", "opus"] },
+    "review": { "kind": "claude", "args": ["--model", "sonnet"] },
+    "test": { "kind": "codex" }
+  },
+  "agentsPerTab": 2
+}
+```
+
+```sh
+node scripts/loom-team.mjs --config .loom-team.json serve
+node scripts/loom-team.mjs --config .loom-team.json submit firmware-verify build task.md
+node scripts/loom-team.mjs --config .loom-team.json status
+```
+
+`serve` assigns queued work and forwards completion events from the same job directory. Use it as the command for a background service, or run it from an external terminal during setup. Run a separate `dispatch --watch` only when you operate without the allocator.
+
+The first assignment for a task and role starts a worker. Follow-ups reuse its original worker when ready. The allocator groups up to two workers from the same task per tab, then opens an additional tab. It uses existing allocator-owned space where possible and preserves the focused tab. `status` reports the returned Herdr locations. A worker reads the task and acknowledges it with the commands in its prompt. An uncertain allocation or delivery stays visible for inspection. After inspecting Herdr, use `cancel ID` to retire an unresolved allocation and free the role for later work.
+
+Each worker receives a scoped Loom session file and task group. Set `LOOM_SESSION_FILE` to that file when operating Loom from the worker's own shell. Scoped credentials distinguish watchers, writers and pane creators, while the legacy token remains available to existing clients. This separation operates at the Loom API; OS accounts still control filesystem access.
+
+After handoff and normal worker exits, `node scripts/loom-team.mjs --config .loom-team.json collect` checks allocator-owned tabs and closes those that contain only their original shell panes. Live agents, focused tabs and mixed tabs remain available. Run collection after handing back those tabs, since Herdr's inspect and close commands are separate operations.
 
 ## Agent skills
 

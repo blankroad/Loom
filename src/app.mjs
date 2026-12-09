@@ -2,16 +2,19 @@
 //
 // Only loopback Host names are served, foreign Origins are refused, no CORS headers are
 // ever sent, and every API call needs a bearer token. The browser token acts as the
-// human, the agent token as the agent. Request bodies never reach a command line except
-// as a validated SSH destination or UART path.
+// human (the only privileged principal), the configured agent token as the legacy agent
+// 'agent', and a token from issueAgentToken as that named agent (src/agent-token.mjs).
+// Every agent can list panes and observe output; input, watch lists and closing are
+// scoped to the agent's own ID. Request bodies never reach a command line except as a
+// validated SSH destination or UART path.
 
-import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, extname, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { authenticate } from './agent-token.mjs';
 import { httpError } from './workspace.mjs';
 
 const require = createRequire(import.meta.url);
@@ -55,12 +58,6 @@ function send(res, status, body, headers = {}) {
   res.end(text);
 }
 
-function sameSecret(given, expected) {
-  const a = Buffer.from(given);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 const LOOPBACK_NAMES = ['127.0.0.1', 'localhost', '[::1]'];
 
 export function createApp({ workspace, tokens, port: configuredPort }) {
@@ -72,13 +69,11 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     return LOOPBACK_NAMES.some(name => host === name + ':' + port || (port === 80 && host === name));
   }
 
-  function role(req) {
+  // 'human', an agent ID ('agent' for the root token), or null.
+  function principal(req) {
     const header = req.headers.authorization || '';
     const match = /^Bearer ([\x21-\x7e]+)$/.exec(header);
-    if (!match) return null;
-    if (sameSecret(match[1], tokens.human)) return 'human';
-    if (sameSecret(match[1], tokens.agent)) return 'agent';
-    return null;
+    return match ? authenticate(match[1], tokens) : null;
   }
 
   async function body(req) {
@@ -107,11 +102,15 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
   }
 
   async function api(req, res, url) {
-    const who = role(req);
+    const who = principal(req);
     if (!who) return send(res, 401, { error: 'Missing or invalid bearer token' }, { 'WWW-Authenticate': 'Bearer' });
     const parts = url.pathname.split('/').slice(2); // after /api
     const method = req.method;
 
+    if (parts.length === 1 && parts[0] === 'whoami') {
+      if (method !== 'GET') throw httpError(405, 'Use GET');
+      return send(res, 200, { principal: who === 'human' ? 'human' : 'agent', agent: who === 'human' ? null : who });
+    }
     if (parts.length === 1 && parts[0] === 'panes') {
       if (method === 'GET') return send(res, 200, { panes: workspace.list() });
       if (method === 'POST') {
@@ -122,9 +121,9 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     }
     if (parts.length === 1 && parts[0] === 'watch') {
       if (method !== 'PUT') throw httpError(405, 'Use PUT');
-      if (who !== 'agent') throw httpError(403, 'Only the agent sets its observation list');
-      workspace.watch((await body(req)).ids);
-      return send(res, 200, { panes: workspace.list() });
+      if (who === 'human') throw httpError(403, 'Only an agent sets its observation list');
+      workspace.watch((await body(req)).ids, who);
+      return send(res, 200, { panes: workspace.list(), watching: workspace.watchedBy(who) });
     }
     if (parts[0] !== 'panes' || parts.length < 2 || parts.length > 3) throw httpError(404, 'Not found');
     const id = paneId(parts[1]);
@@ -132,9 +131,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
 
     if (action === undefined) {
       if (method !== 'DELETE') throw httpError(405, 'Use DELETE');
-      const pane = workspace.get(id);
-      if (who === 'agent' && pane.createdBy !== 'agent') throw httpError(403, 'The agent closes only panes it opened');
-      workspace.close(id);
+      workspace.close(id, who);
       return send(res, 200, { ok: true });
     }
     if (action === 'output') {
@@ -230,7 +227,8 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       if (status === 500) console.error('loom: request failed:', error.message);
       // Refuse the rest of an oversized body instead of reading it.
       if (error.closeConnection) res.once('finish', () => req.socket.destroy());
-      return send(res, status, { error: message }, error.closeConnection ? { Connection: 'close' } : {});
+      const reply = status !== 500 && typeof error.reason === 'string' ? { error: message, reason: error.reason } : { error: message };
+      return send(res, status, reply, error.closeConnection ? { Connection: 'close' } : {});
     }
   }
 

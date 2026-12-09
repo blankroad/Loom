@@ -36,13 +36,15 @@ function pty() {
   return ptyModule;
 }
 
-const DROP_ENV = new Set(['LOOM_BROWSER_TOKEN', 'LOOM_AGENT_TOKEN']);
+// Every Loom credential variable: LOOM_BROWSER_TOKEN, LOOM_AGENT_TOKEN, a broker's root
+// or per-agent token variables, and anything else named LOOM_*TOKEN*.
+const credential = name => { const upper = name.toUpperCase(); return upper.startsWith('LOOM_') && upper.includes('TOKEN'); };
 
 // Windows environment names are case-insensitive, so credentials are dropped whatever
 // their spelling.
 export function childEnvironment(extra = {}, base = process.env) {
   const env = { ...base, ...extra };
-  for (const name of Object.keys(env)) if (DROP_ENV.has(name.toUpperCase())) delete env[name];
+  for (const name of Object.keys(env)) if (credential(name)) delete env[name];
   if (process.platform !== 'win32') {
     env.TERM = 'xterm-256color';
     env.COLORTERM = env.COLORTERM || 'truecolor';

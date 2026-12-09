@@ -61,18 +61,29 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .grow { flex: 1; }
 .newpane { display: flex; align-items: center; gap: 4px; }
 .newpane input { width: 190px; font-family: var(--mono); }
-.watching, .agent-input, .conn { font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
-.watching { color: var(--agent); background: #16263a; }
-.agent-input { color: #0b0f14; background: var(--agent); }
+.conn { font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
 .conn { color: #0b0f14; background: var(--warn); }
 .help-panel { position: absolute; right: 8px; top: 32px; z-index: 20; background: var(--head); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
 .help-panel dl { display: grid; grid-template-columns: auto auto; gap: 2px 12px; margin: 0; }
 .help-panel dt { font-family: var(--mono); color: var(--human); }
 .help-panel dd { margin: 0; color: var(--muted); }
 
-/* split tree */
+/* workspace tabs: inline in the top bar, no extra row */
+.tabs { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 0 1 auto; overflow-x: auto; scrollbar-width: none; }
+.tab { display: inline-flex; align-items: center; gap: 5px; height: 22px; max-width: 220px; padding: 0 7px; border-color: transparent; background: transparent; color: var(--muted); white-space: nowrap; flex: none; }
+.tab[data-active] { color: var(--text); background: var(--head); border-color: var(--line); box-shadow: inset 0 -2px 0 var(--human); }
+.tab[data-drop] { border-color: var(--agent); background: #16263a; }
+.tlabel { overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
+.tcount { font: 10px var(--mono); color: var(--muted); }
+.towner { font-size: 10px; color: #0b0f14; background: var(--agent); padding: 0 4px; border-radius: 3px; overflow: hidden; text-overflow: ellipsis; max-width: 90px; }
+.twatch { font-size: 10px; color: var(--agent); overflow: hidden; text-overflow: ellipsis; max-width: 90px; }
+.new-tab { min-height: 20px; height: 20px; padding: 0 6px; border-color: transparent; background: transparent; color: var(--muted); flex: none; }
+.new-tab-name { width: 130px; height: 20px; }
+
+/* split tree, one page per tab; hidden pages keep their terminals */
 .layout { flex: 1; min-height: 0; display: flex; padding: 3px; }
-.layout > * { flex: 1; min-width: 0; min-height: 0; }
+.layout > .page { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.page > * { flex: 1; min-width: 0; min-height: 0; }
 .layout[data-resizing] { user-select: none; }
 .layout[data-resizing="x"] { cursor: col-resize; }
 .layout[data-resizing="y"] { cursor: row-resize; }
@@ -165,7 +176,7 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 
 @media (max-width: 720px) {
   .newpane input { width: 120px; }
-  .watching, .agent-input { display: none; }
+  .tab .towner, .tab .twatch { display: none; }
 }
 
 /* lease markers and the release question */

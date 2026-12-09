@@ -36,8 +36,9 @@ test('a generated agent token goes to a 0600 session file that is removed on shu
   const { panes } = await loom.api('/panes', { role: session.agentToken });
   assert.equal(panes.length, 1, 'the default shell opened once');
   assert.deepEqual({ ...panes[0], generation: 0 }, {
-    id: 1, kind: 'shell', title: 'shell', owner: null, generation: 0, dirty: false, inputRevision: 0,
-    createdBy: 'human', watched: false, status: 'running', exitCode: null,
+    id: 1, kind: 'shell', title: 'shell', group: null, owner: null, ownerAgent: null,
+    generation: 0, dirty: false, inputRevision: 0, createdBy: 'human', createdByAgent: null,
+    watched: false, watchingAgents: [], status: 'running', exitCode: null,
   });
   if (windows) return; // no SIGTERM delivery to a Node child on Windows
   loom.server.proc.kill('SIGTERM');

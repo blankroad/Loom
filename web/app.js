@@ -1,13 +1,20 @@
-// Loom workspace: discovers backend panes, keeps them in a user-arranged split tree keyed by
-// stable pane IDs, and wires each pane's terminal to the backend contract.
+// Loom workspace: discovers backend panes and keeps them in user-arranged split trees keyed by
+// stable pane IDs, one tree per workspace tab, wiring each pane's terminal to the backend.
+//
+// Tabs: the main tab holds the user's panes and anything without a group label; each backend
+// `group` label gets its own tab, overflowing into further tabs when it has more live
+// agent-created panes than fit (lib/tabs.js). Every tab keeps its own page in the DOM; inactive
+// pages are only hidden, so terminals keep their sessions, output polling and scrollback.
 
 import { createApi, forgetToken, loadToken, validateSpec } from './lib/api.js';
 import * as L from './lib/layout.js';
 import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
 import { PaneView } from './lib/pane.js';
+import * as T from './lib/tabs.js';
 import { loadTerminalFont } from './lib/termview.js';
 
 const LAYOUT_KEY = 'loom.layout.v1';
+const TABS_KEY = 'loom.layout.v2';
 const LIST_INTERVAL_MS = 1000;
 const DIVIDER_PX = 4;
 const MIN_PANE_W = 140;
@@ -37,8 +44,10 @@ class Workspace {
     this.views = new Map();
     this.closed = new Set();
     this.specs = new Map();
-    this.tree = null;
-    this.focusedId = null;
+    this.tabs = [];
+    this.activeKey = T.MAIN;
+    this.tabSeq = 0;
+    this.dragging = null;
     this.creating = 0;
     this.listed = false;
     this.autoOpened = false;
@@ -46,26 +55,132 @@ class Workspace {
     this.listing = null;
     this.online = true;
     this.root = $('#layout');
+    this.tabBar = $('#tabs');
     this.restoreLayout();
     this.bindToolbar();
+    this.bindTabs();
     this.bindKeys();
     new ResizeObserver(() => this.clampAll()).observe(this.root);
+  }
+
+  // ---- tabs ----
+
+  get tab() { return this.tabByKey(this.activeKey); }
+  get focusedId() { return this.tab?.focused ?? null; }
+  tabByKey(key) { return this.tabs.find(tab => tab.key === key) ?? null; }
+  tabOf(id) { return this.tabs.find(tab => L.contains(tab.tree, id)) ?? null; }
+
+  addTab({ key, group, index = 1, tree = null, focused = null, draft = false }, at = this.tabs.length) {
+    const dom = 'loom-tab-' + ++this.tabSeq;
+    const page = el('div', { className: 'page', id: dom + '-page', hidden: key !== this.activeKey });
+    page.setAttribute('role', 'tabpanel');
+    page.setAttribute('aria-labelledby', dom);
+    const tab = { key, group, index, tree, focused, draft, dom, page, button: null };
+    this.tabs.splice(at, 0, tab);
+    this.root.append(page);
+    return tab;
+  }
+
+  removeTab(tab) {
+    const at = this.tabs.indexOf(tab);
+    if (tab.key === T.MAIN || at < 0) return;
+    this.tabs.splice(at, 1);
+    tab.page.remove();
+    tab.button?.remove();
+    if (this.activeKey === tab.key) {
+      this.activeKey = null;
+      this.activate(this.tabs[Math.max(0, at - 1)].key, { content: true });
+    }
+    this.refreshPeers();
+    this.renderTabs();
+    this.persist();
+  }
+
+  /** Show a tab. Hidden tabs keep their terminals, connections and output polling. */
+  activate(key, { content = true } = {}) {
+    const tab = this.tabByKey(key);
+    if (!tab) return;
+    if (key !== this.activeKey) {
+      const previous = this.activeKey ? this.tabByKey(this.activeKey) : null;
+      if (previous) previous.viewports = this.saveViewports(previous);
+      this.activeKey = key;
+      for (const each of this.tabs) each.page.hidden = each !== tab;
+      // An empty tab the user named but never used goes away once they leave it.
+      if (previous?.draft && !previous.tree) this.removeTab(previous);
+      for (const view of this.members(tab)) view.scheduleFit();
+      this.restoreViewports(tab);
+      this.clampAll();
+      this.persist();
+    }
+    if (content && tab.focused != null) this.views.get(tab.focused)?.focusContent();
+    this.renderTabs();
+  }
+
+  members(tab) {
+    return L.ids(tab?.tree).map(id => this.views.get(id)).filter(Boolean);
+  }
+
+  saveViewports(tab) {
+    return new Map(this.members(tab).map(view => [view.id, view.term.saveViewport()]));
+  }
+
+  restoreViewports(tab) {
+    if (!tab.viewports) return;
+    for (const [id, state] of tab.viewports) this.views.get(id)?.term.restoreViewport(state);
+    tab.viewports = null;
+  }
+
+  /** Put a discovered pane in its tab: existing placement wins, otherwise by group label. */
+  assign(info) {
+    const box = this.root.getBoundingClientRect();
+    const choice = T.chooseTab(this.tabs, info, {
+      capacity: T.capacityFor(box.width, box.height),
+      infoOf: id => this.views.get(id)?.info,
+    });
+    const tab = this.tabByKey(choice.key)
+      ?? this.addTab({ key: choice.key, group: choice.group, index: choice.index }, T.insertAt(this.tabs, choice.group));
+    tab.draft = false;
+    tab.tree = this.placeAside(tab, info.id);
+    if (tab.focused == null) tab.focused = info.id;
+    return tab;
+  }
+
+  moveToTab(id, key) {
+    const from = this.tabOf(id);
+    const to = this.tabByKey(key);
+    const view = this.views.get(id);
+    if (!from || !to || from === to || !view) return;
+    const viewport = view.term.saveViewport();
+    from.tree = L.remove(from.tree, id);
+    if (from.focused === id) from.focused = L.ids(from.tree)[0] ?? null;
+    to.tree = this.placeAside(to, id);
+    to.draft = false;
+    this.render(to);
+    if (!from.tree && from.key !== T.MAIN) this.removeTab(from);
+    else this.render(from);
+    this.focus(id, { content: true });
+    view.term.restoreViewport(viewport);
   }
 
   // ---- persistence ----
 
   restoreLayout() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) || 'null');
-      this.savedTree = L.parse(saved?.tree);
-      this.savedFocus = Number.isSafeInteger(saved?.focused) ? saved.focused : null;
-    } catch {
-      this.savedTree = null;
-    }
+    const read = key => {
+      try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; }
+    };
+    // v2 holds every tab; v1 (one tree) is the layout saved before tabs and seeds the main tab.
+    const { tabs, active } = T.parseTabs(read(TABS_KEY), read(LAYOUT_KEY));
+    this.savedTabs = tabs;
+    this.savedActive = active;
   }
 
   persist() {
-    try { localStorage.setItem(LAYOUT_KEY, JSON.stringify({ tree: this.tree, focused: this.focusedId })); } catch { /* full */ }
+    if (!this.listed) return;
+    try {
+      localStorage.setItem(TABS_KEY, JSON.stringify(T.serializeTabs(this.tabs, this.activeKey)));
+      const main = this.tabByKey(T.MAIN);
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify({ tree: main?.tree ?? null, focused: main?.focused ?? null }));
+    } catch { /* full */ }
   }
 
   // ---- discovery ----
@@ -99,10 +214,10 @@ class Workspace {
     this.listed = true;
     const live = panes.filter(p => Number.isSafeInteger(p?.id) && !this.closed.has(p.id));
     const liveIds = new Set(live.map(p => p.id));
-    let changed = false;
+    const touched = new Set();
 
-    for (const [id, view] of this.views) {
-      if (!liveIds.has(id)) { this.drop(id); changed = true; }
+    for (const id of [...this.views.keys()]) {
+      if (!liveIds.has(id)) touched.add(this.drop(id));
     }
 
     const fresh = [];
@@ -115,39 +230,59 @@ class Workspace {
     }
 
     if (firstList) {
-      for (const info of fresh) this.views.set(info.id, new PaneView(info, this));
-      const ids = fresh.map(p => p.id);
-      this.tree = L.reconcile(this.savedTree, ids, (tree, id) => this.placeAside(tree, id));
-      const focus = this.views.has(this.savedFocus) ? this.savedFocus : L.ids(this.tree)[0] ?? null;
-      this.render();
-      if (focus != null) this.focus(focus, { content: true });
+      this.restoreTabs(fresh);
       if (!live.length && !this.autoOpened) {
         this.autoOpened = true;
         this.openPane({ kind: 'shell' }, { dir: 'right' });
       }
-    } else if (fresh.length) {
+    } else {
+      // New panes go to their tab without moving the active pane or switching tabs.
       for (const info of fresh) {
         this.views.set(info.id, new PaneView(info, this));
-        this.tree = this.placeAside(this.tree, info.id);
+        const tab = this.assign(info);
+        touched.add(tab);
         if (info.createdBy === 'agent') {
-          this.notify(`Agent opened pane #${info.id} (${info.title || info.kind}).`, 'info', {
+          const where = tab === this.tab ? '' : ` in tab ${T.tabLabel(tab)}`;
+          this.notify(`${T.creatorName(info) === 'agent' ? 'Agent' : 'Agent ' + T.creatorName(info)} opened pane #${info.id} (${info.title || info.kind})${where}.`, 'info', {
             action: 'Show', run: () => this.focus(info.id, { content: true }),
           });
         }
       }
-      changed = true;
     }
-    if (changed) this.render();
-    this.renderChrome();
+    for (const tab of touched) if (tab && this.tabs.includes(tab)) this.render(tab);
+    this.renderTabs();
   }
 
-  /** Place a pane the user didn't ask for: split the roomiest pane, keep focus where it is. */
-  placeAside(tree, id) {
-    if (!tree) return L.leaf(id);
+  /** First listing: rebuild saved tabs with live panes, then place the rest by group label. */
+  restoreTabs(fresh) {
+    for (const info of fresh) this.views.set(info.id, new PaneView(info, this));
+    const live = new Set(fresh.map(info => info.id));
+    this.activeKey = this.savedActive;
+    for (const saved of this.savedTabs) {
+      let tree = saved.tree;
+      for (const id of L.ids(tree)) if (!live.has(id)) tree = L.remove(tree, id);
+      if (!tree && saved.key !== T.MAIN) continue;
+      this.addTab({ ...saved, tree, focused: L.contains(tree, saved.focused) ? saved.focused : null });
+    }
+    if (!this.tabByKey(T.MAIN)) this.addTab({ key: T.MAIN, group: null }, 0);
+    for (const info of fresh) if (!this.tabOf(info.id)) this.assign(info);
+    if (!this.tabByKey(this.activeKey)) this.activeKey = T.MAIN;
+    for (const tab of this.tabs) {
+      tab.page.hidden = tab.key !== this.activeKey;
+      if (tab.focused == null) tab.focused = L.ids(tab.tree)[0] ?? null;
+      this.render(tab);
+    }
+    const focus = this.tab.focused;
+    if (focus != null) this.views.get(focus)?.focusContent();
+  }
+
+  /** Place a pane the user didn't ask for: split the roomiest pane other than the active one. */
+  placeAside(tab, id) {
+    if (!tab.tree) return L.leaf(id);
     const box = this.root.getBoundingClientRect();
     const aspect = box.height > 0 ? box.width / box.height : 1.6;
-    const roomy = L.roomiest(tree, aspect);
-    return L.split(tree, roomy.id, id, roomy.dir);
+    const roomy = L.roomiest(tab.tree, aspect, tab.focused);
+    return L.split(tab.tree, roomy.id, id, roomy.dir);
   }
 
   setOnline(on, error) {
@@ -179,21 +314,30 @@ class Workspace {
   }
 
   /**
-   * Open a pane. `takeInput` is set only when the user expressly asked for a terminal (toolbar,
-   * shortcut, reopen): that click is the human's explicit take. Auto-opened panes stay free.
+   * Open a pane in the active tab (or, for a reopen, in the replaced pane's tab). In a group
+   * tab the request carries that tab's group label. `takeInput` is set only when the user
+   * expressly asked for a terminal (toolbar, shortcut, reopen): that click is the human's
+   * explicit take. Auto-opened panes stay free.
    */
-  async openPane(spec, { base = this.focusedId, dir = 'right', replace = null, takeInput = false } = {}) {
+  async openPane(spec, { base, dir = 'right', replace = null, takeInput = false } = {}) {
     const problem = validateSpec(spec);
     if (problem) {
       this.notify(problem, 'warn');
       $('#target').focus();
       return null;
     }
+    let tab = (replace != null ? this.tabOf(replace) : null) ?? this.tab;
+    if (!tab) {
+      this.notify('Still connecting to the Loom server; try again in a moment.', 'warn');
+      return null;
+    }
+    if (base === undefined) base = tab.focused;
+    const group = replace != null ? T.normalizeGroup(this.views.get(replace)?.info.group) ?? tab.group : tab.group;
     const size = this.estimateSize(base, replace ? null : dir);
     this.creating++;
     let info;
     try {
-      info = await this.api.open({ ...spec, ...size });
+      info = await this.api.open({ ...spec, ...(group ? { group } : {}), ...size });
     } catch (error) {
       if (error?.status === 401) return this.authFailed();
       this.notify(`Could not open ${spec.kind}${spec.target ? ' ' + spec.target : ''}: ${error.message}`, 'error');
@@ -202,19 +346,36 @@ class Workspace {
       this.creating--;
     }
     if (!info || !Number.isSafeInteger(info.id) || this.views.has(info.id)) return info;
+    if (!this.tabs.includes(tab)) {
+      // The tab went away while the request was out (an unused named tab the user left).
+      tab = this.tabByKey(tab.key) ?? this.addTab({ key: tab.key, group: tab.group, index: tab.index }, T.insertAt(this.tabs, tab.group));
+    }
+    this.adoptServerGroup(tab, info);
+    tab.draft = false;
     this.specs.set(info.id, spec);
     this.views.set(info.id, new PaneView(info, this));
-    if (replace != null && L.contains(this.tree, replace)) {
-      this.tree = L.split(this.tree, replace, info.id, 'right');
-      this.tree = L.swap(this.tree, replace, info.id);
+    if (replace != null && L.contains(tab.tree, replace)) {
+      tab.tree = L.split(tab.tree, replace, info.id, 'right');
+      tab.tree = L.swap(tab.tree, replace, info.id);
       await this.close(replace, { confirmRunning: false });
     } else {
-      this.tree = this.tree && L.contains(this.tree, base) ? L.split(this.tree, base, info.id, dir) : this.placeAside(this.tree, info.id);
+      tab.tree = tab.tree && L.contains(tab.tree, base) ? L.split(tab.tree, base, info.id, dir) : this.placeAside(tab, info.id);
     }
-    this.render();
+    this.render(tab);
     this.focus(info.id, { content: true });
     if (takeInput) this.takeWhenRunning(info.id);
     return info;
+  }
+
+  /** A tab the user just named takes the server's normalized spelling of its label. */
+  adoptServerGroup(tab, info) {
+    const served = T.normalizeGroup(info.group);
+    if (!tab.draft || !served || served === tab.group) return;
+    const key = T.tabKey(served, tab.index);
+    if (this.tabByKey(key)) return;
+    if (this.activeKey === tab.key) this.activeKey = key;
+    tab.group = served;
+    tab.key = key;
   }
 
   /** Take input for a pane the user just opened, once the backend reports it running. */
@@ -227,7 +388,7 @@ class Workspace {
         try {
           const pane = await this.api.take(id);
           if (pane) view.update(pane);
-          this.renderChrome();
+          this.renderTabs();
         } catch (error) {
           if (error?.status === 401) this.authFailed();
         }
@@ -282,24 +443,33 @@ class Workspace {
       }
     }
     this.closed.add(id);
-    this.drop(id);
-    this.render();
+    const tab = this.drop(id);
+    if (tab) this.render(tab);
   }
 
+  /** Forget a pane. Returns its tab, or null when the tab went away with it. */
   drop(id) {
     const view = this.views.get(id);
-    const hadFocus = this.focusedId === id;
-    const next = hadFocus ? L.neighbor(this.tree, id, 'left') ?? L.neighbor(this.tree, id, 'up')
-      ?? L.neighbor(this.tree, id, 'right') ?? L.neighbor(this.tree, id, 'down') : null;
-    this.tree = L.remove(this.tree, id);
+    const tab = this.tabOf(id);
+    if (tab) {
+      const hadFocus = tab.focused === id;
+      const next = hadFocus ? L.neighbor(tab.tree, id, 'left') ?? L.neighbor(tab.tree, id, 'up')
+        ?? L.neighbor(tab.tree, id, 'right') ?? L.neighbor(tab.tree, id, 'down') : null;
+      tab.tree = L.remove(tab.tree, id);
+      if (hadFocus) {
+        tab.focused = next ?? L.ids(tab.tree)[0] ?? null;
+        const target = tab.focused;
+        if (target != null && tab.key === this.activeKey) queueMicrotask(() => this.focus(target, { content: true }));
+      }
+    }
     this.views.delete(id);
     this.specs.delete(id);
     view?.dispose();
-    if (hadFocus) {
-      this.focusedId = null;
-      const target = next ?? L.ids(this.tree)[0];
-      if (target != null) queueMicrotask(() => this.focus(target, { content: true }));
+    if (tab && !tab.tree && tab.key !== T.MAIN && !tab.draft) {
+      this.removeTab(tab);
+      return null;
     }
+    return tab;
   }
 
   /**
@@ -318,7 +488,7 @@ class Workspace {
         const pane = await this.api.take(id);
         if (pane) view.update(pane);
         view.focusContent();
-        this.renderChrome();
+        this.renderTabs();
         return;
       }
       // Deliver keys already typed under this lease, then capture the lease as the release begins.
@@ -338,7 +508,7 @@ class Workspace {
       }
       const pane = await this.api.release(id, captured, { ready });
       if (pane) view.update(pane);
-      this.renderChrome();
+      this.renderTabs();
     } catch (error) {
       if (error?.status === 401) return this.authFailed();
       this.notify(`Pane #${id}: could not ${releasing ? 'release' : 'take'} input (${error.message})`, 'warn');
@@ -356,12 +526,15 @@ class Workspace {
 
   // ---- focus and arrangement ----
 
+  /** Focus a pane, switching to its tab if needed. Each tab remembers its own focused pane. */
   focus(id, { content = false, fromDom = false } = {}) {
     const view = this.views.get(id);
-    if (!view) return;
-    if (this.focusedId !== id) {
-      this.views.get(this.focusedId)?.setFocused(false);
-      this.focusedId = id;
+    const tab = this.tabOf(id);
+    if (!view || !tab) return;
+    if (tab.key !== this.activeKey) this.activate(tab.key, { content: false });
+    if (tab.focused !== id) {
+      this.views.get(tab.focused)?.setFocused(false);
+      tab.focused = id;
       view.setFocused(true);
       this.persist();
     }
@@ -369,50 +542,70 @@ class Workspace {
   }
 
   swapWith(a, b) {
-    this.tree = L.swap(this.tree, a, b);
-    this.render();
+    const tab = this.tabOf(a);
+    if (!tab || !L.contains(tab.tree, b)) return;
+    tab.tree = L.swap(tab.tree, a, b);
+    this.render(tab);
   }
 
   moveTo(id, targetId, side) {
-    const next = L.move(this.tree, id, targetId, side);
-    if (next === this.tree) return;
-    this.tree = next;
-    this.render();
+    const tab = this.tabOf(id);
+    if (!tab) return;
+    const next = L.move(tab.tree, id, targetId, side);
+    if (next === tab.tree) return;
+    tab.tree = next;
+    this.render(tab);
   }
 
   // ---- rendering ----
 
-  render() {
+  render(tab = this.tab) {
+    if (!tab) return;
     const active = document.activeElement;
-    const viewports = new Map([...this.views].map(([id, view]) => [id, view.term.saveViewport()]));
-    for (const view of this.views.values()) view.node.style.flex = '';
+    const members = this.members(tab);
+    const viewports = new Map(members.map(view => [view.id, view.term.saveViewport()]));
+    for (const view of members) view.node.style.flex = '';
     const build = (node, path) => {
-      if (!node) return el('div', { className: 'empty', textContent: 'No panes. Open one from the toolbar.' });
+      if (!node) {
+        return el('div', {
+          className: 'empty',
+          textContent: tab.group == null ? 'No panes. Open one from the toolbar.'
+            : `No panes in ${T.tabLabel(tab)}. A pane opened from the toolbar here joins group “${tab.group}”.`,
+        });
+      }
       if (Object.hasOwn(node, 'pane')) return this.views.get(node.pane)?.node ?? el('div');
       const box = el('div', { className: 'split' });
       box.dataset.dir = node.dir;
       box.dataset.path = path;
-      box.append(build(node.a, path + 'a'), this.divider(box, node, path), build(node.b, path + 'b'));
+      box.append(build(node.a, path + 'a'), this.divider(tab, box, node, path), build(node.b, path + 'b'));
       applyRatio(box, node.ratio);
       return box;
     };
-    this.root.replaceChildren(build(this.tree, ''));
+    tab.page.replaceChildren(build(tab.tree, ''));
     for (const [id, state] of viewports) this.views.get(id)?.term.restoreViewport(state);
     if (active && active !== document.body && active.isConnected && document.activeElement !== active) {
       active.focus({ preventScroll: true });
     }
-    const order = L.ids(this.tree).map(id => this.views.get(id)).filter(Boolean);
-    for (const view of order) {
-      view.setPeers(order);
-      view.setFocused(view.id === this.focusedId);
+    for (const view of members) {
+      view.setFocused(view.id === tab.focused);
       view.scheduleFit();
     }
-    this.clampAll();
+    this.refreshPeers();
+    if (tab.key === this.activeKey) this.clampAll();
     this.persist();
-    this.renderChrome();
+    this.renderTabs();
   }
 
-  divider(box, node, path) {
+  /** Each pane's swap/move menu: peers in its tab, then the other tabs. */
+  refreshPeers() {
+    for (const tab of this.tabs) {
+      const members = this.members(tab);
+      const others = this.tabs.filter(other => other !== tab).map(other => ({ key: other.key, label: T.tabLabel(other) }));
+      for (const view of members) view.setPeers(members, others);
+    }
+  }
+
+  divider(tab, box, node, path) {
     const bar = el('div', { className: 'divider', tabIndex: 0 });
     const across = node.dir === 'right';
     bar.setAttribute('role', 'separator');
@@ -425,7 +618,7 @@ class Workspace {
     const span = () => (across ? box.clientWidth : box.clientHeight) - DIVIDER_PX;
     const apply = ratio => {
       const limited = this.limitRatio(box, across, ratio);
-      this.tree = L.setRatio(this.tree, path, limited);
+      tab.tree = L.setRatio(tab.tree, path, limited);
       applyRatio(box, limited);
       bar.setAttribute('aria-valuenow', String(Math.round(limited * 100)));
     };
@@ -451,7 +644,7 @@ class Workspace {
     bar.addEventListener('keydown', event => {
       const back = across ? 'ArrowLeft' : 'ArrowUp';
       const fwd = across ? 'ArrowRight' : 'ArrowDown';
-      const current = L.nodeAt(this.tree, path)?.ratio ?? 0.5;
+      const current = L.nodeAt(tab.tree, path)?.ratio ?? 0.5;
       const step = event.shiftKey ? 0.1 : 0.02;
       let next;
       if (event.key === back) next = current - step;
@@ -477,27 +670,82 @@ class Workspace {
     return L.clampRatio(Math.min(1 - min, Math.max(min, ratio)));
   }
 
+  /** Apply pixel limits on the visible tab only; hidden tabs keep their stored ratios. */
   clampAll() {
-    for (const box of this.root.querySelectorAll('.split')) {
-      const node = L.nodeAt(this.tree, box.dataset.path);
+    const tab = this.tab;
+    if (!tab) return;
+    for (const box of tab.page.querySelectorAll('.split')) {
+      const node = L.nodeAt(tab.tree, box.dataset.path);
       if (!node || Object.hasOwn(node, 'pane')) continue;
-      const limited = this.limitRatio(box, node.dir === 'right', node.ratio);
-      applyRatio(box, limited);
+      applyRatio(box, this.limitRatio(box, node.dir === 'right', node.ratio));
     }
   }
 
-  renderChrome() {
-    const watched = [...this.views.values()].filter(v => v.info.watched).map(v => '#' + v.id);
-    const badge = $('#watching');
-    badge.textContent = watched.length ? 'agent watching ' + watched.join(' ') : '';
-    badge.hidden = !watched.length;
-    const agentInput = [...this.views.values()].filter(v => v.info.owner === 'agent').map(v => '#' + v.id);
-    const typing = $('#agent-input');
-    typing.textContent = agentInput.length ? 'agent typing in ' + agentInput.join(' ') : '';
-    typing.hidden = !agentInput.length;
+  /** Tab strip: label, pane count, agents holding input and agents watching, per tab. */
+  renderTabs() {
+    const focusedTab = document.activeElement?.closest?.('#tabs .tab');
+    const buttons = this.tabs.map(tab => this.renderTab(tab));
+    const current = [...this.tabBar.children];
+    if (current.length !== buttons.length || current.some((node, i) => node !== buttons[i])) {
+      this.tabBar.replaceChildren(...buttons);
+      if (focusedTab?.isConnected && document.activeElement !== focusedTab) focusedTab.focus();
+    }
   }
 
-  // ---- toolbar and keys ----
+  renderTab(tab) {
+    if (!tab.button) {
+      const button = el('button', { type: 'button', className: 'tab', id: tab.dom });
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-controls', tab.page.id);
+      tab.parts = {
+        label: el('span', { className: 'tlabel' }),
+        count: el('span', { className: 'tcount' }),
+        owner: el('span', { className: 'towner' }),
+        watch: el('span', { className: 'twatch' }),
+      };
+      button.append(tab.parts.label, tab.parts.count, tab.parts.owner, tab.parts.watch);
+      button.addEventListener('click', () => this.activate(tab.key, { content: true }));
+      button.addEventListener('dragover', event => {
+        if (this.dragging == null || this.tabOf(this.dragging) === tab) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        button.dataset.drop = '';
+      });
+      button.addEventListener('dragleave', () => delete button.dataset.drop);
+      button.addEventListener('drop', event => {
+        delete button.dataset.drop;
+        if (this.dragging == null) return;
+        event.preventDefault();
+        const id = this.dragging;
+        this.dragging = null;
+        this.moveToTab(id, tab.key);
+      });
+      tab.button = button;
+    }
+    const active = tab.key === this.activeKey;
+    const label = T.tabLabel(tab);
+    const summary = T.summarize(this.members(tab).map(view => view.info));
+    const { button, parts } = tab;
+    button.setAttribute('aria-selected', String(active));
+    button.tabIndex = active ? 0 : -1;
+    button.toggleAttribute('data-active', active);
+    button.toggleAttribute('data-agent-input', summary.owners.length > 0);
+    parts.label.textContent = label;
+    parts.count.textContent = String(summary.count);
+    parts.owner.textContent = summary.owners.length ? '⌨ ' + summary.owners.join(' ') : '';
+    parts.owner.hidden = !summary.owners.length;
+    parts.watch.textContent = summary.watchers.length ? '◉ ' + summary.watchers.join(' ') : '';
+    parts.watch.hidden = !summary.watchers.length;
+    const details = [`${label}: ${summary.count} pane${summary.count === 1 ? '' : 's'}`];
+    if (tab.group != null) details.push(`group “${tab.group}”`);
+    if (summary.owners.length) details.push(`input held by ${summary.owners.join(', ')}`);
+    if (summary.watchers.length) details.push(`watched by ${summary.watchers.join(', ')}`);
+    button.title = details.join(' · ');
+    button.setAttribute('aria-label', details.join(', '));
+    return button;
+  }
+
+  // ---- toolbar, tabs and keys ----
 
   bindToolbar() {
     const kind = $('#kind');
@@ -527,6 +775,54 @@ class Workspace {
     ])));
   }
 
+  /** Tab strip keys (arrows, Home/End move between tabs; Enter enters the pane) and naming a new tab. */
+  bindTabs() {
+    this.tabBar.addEventListener('keydown', event => {
+      const at = this.tabs.findIndex(tab => tab.button === event.target);
+      if (at < 0) return;
+      let next = null;
+      if (event.key === 'ArrowRight') next = (at + 1) % this.tabs.length;
+      else if (event.key === 'ArrowLeft') next = (at - 1 + this.tabs.length) % this.tabs.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = this.tabs.length - 1;
+      else if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        this.activate(this.tabs[at].key, { content: true });
+        return;
+      } else return;
+      event.preventDefault();
+      const tab = this.tabs[next];
+      this.activate(tab.key, { content: false });
+      tab.button?.focus();
+    });
+    const add = $('#new-tab');
+    const name = $('#new-tab-name');
+    const finish = commit => {
+      const group = commit ? T.normalizeGroup(name.value) : null;
+      name.value = '';
+      name.hidden = true;
+      add.hidden = false;
+      if (!group) { if (commit) add.focus(); return; }
+      let tab = this.tabByKey(T.tabKey(group, 1));
+      if (!tab) {
+        tab = this.addTab({ key: T.tabKey(group, 1), group, index: 1, draft: true }, T.insertAt(this.tabs, group));
+        this.render(tab);
+      }
+      this.activate(tab.key, { content: true });
+      if (tab.focused == null) $('#kind').focus();
+    };
+    add.addEventListener('click', () => {
+      add.hidden = true;
+      name.hidden = false;
+      name.focus();
+    });
+    name.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+      if (event.key === 'Escape') { event.preventDefault(); finish(false); add.focus(); }
+    });
+    name.addEventListener('blur', () => { if (!name.hidden) finish(false); });
+  }
+
   bindKeys() {
     window.addEventListener('keydown', event => {
       const action = shortcut(event);
@@ -539,6 +835,12 @@ class Workspace {
   }
 
   runShortcut(action) {
+    if (action.type === 'tab') {
+      const at = this.tabs.indexOf(this.tab);
+      const next = this.tabs[(at + action.step + this.tabs.length) % this.tabs.length];
+      if (next) this.activate(next.key, { content: true });
+      return;
+    }
     const id = this.focusedId;
     if (action.type === 'new') {
       const view = this.views.get(id);
@@ -547,19 +849,20 @@ class Workspace {
       return;
     }
     if (id == null) return;
+    const tab = this.tab;
     if (action.type === 'focus') {
-      const next = L.neighbor(this.tree, id, action.dir);
+      const next = L.neighbor(tab.tree, id, action.dir);
       if (next != null) this.focus(next, { content: true });
     } else if (action.type === 'swap') {
-      const next = L.neighbor(this.tree, id, action.dir);
+      const next = L.neighbor(tab.tree, id, action.dir);
       if (next != null) { this.swapWith(id, next); this.views.get(id)?.focusContent(); }
     } else if (action.type === 'resize') {
-      const { tree, path } = L.nudge(this.tree, id, action.dir, 0.04);
+      const { tree, path } = L.nudge(tab.tree, id, action.dir, 0.04);
       if (path === null) return;
-      const box = this.root.querySelector(`.split[data-path="${path}"]`);
+      const box = tab.page.querySelector(`.split[data-path="${path}"]`);
       const node = L.nodeAt(tree, path);
       const limited = box ? this.limitRatio(box, node.dir === 'right', node.ratio) : node.ratio;
-      this.tree = L.setRatio(tree, path, limited);
+      tab.tree = L.setRatio(tree, path, limited);
       if (box) applyRatio(box, limited);
       box?.querySelector(':scope > .divider')?.setAttribute('aria-valuenow', String(Math.round(limited * 100)));
       this.persist();
@@ -570,9 +873,11 @@ class Workspace {
     }
   }
 
-  /** Drag a pane by its header grip: drop in the centre swaps, near an edge docks beside. */
+  /**
+   * Drag a pane by its header grip: drop in the centre swaps, near an edge docks beside, and
+   * dropping on another tab moves it there.
+   */
   bindDrag() {
-    let dragged = null;
     const zoneOf = (event, node) => {
       const r = node.getBoundingClientRect();
       const x = (event.clientX - r.left) / r.width;
@@ -583,24 +888,24 @@ class Workspace {
       if (edge === 1 - x) return 'right';
       return edge === y ? 'top' : 'bottom';
     };
-    const clear = () => { for (const n of this.root.querySelectorAll('[data-drop]')) delete n.dataset.drop; };
+    const clear = () => { for (const n of document.querySelectorAll('#layout [data-drop], #tabs [data-drop]')) delete n.dataset.drop; };
     this.root.addEventListener('dragstart', event => {
       const grip = event.target.closest?.('.grip');
       const pane = grip?.closest('.pane');
       if (!pane) return;
-      dragged = Number(pane.dataset.pane);
-      event.dataTransfer.setData('text/x-loom-pane', String(dragged));
+      this.dragging = Number(pane.dataset.pane);
+      event.dataTransfer.setData('text/x-loom-pane', String(this.dragging));
       event.dataTransfer.effectAllowed = 'move';
       pane.dataset.dragging = '';
     });
     this.root.addEventListener('dragend', () => {
       this.root.querySelector('[data-dragging]')?.removeAttribute('data-dragging');
-      dragged = null;
+      this.dragging = null;
       clear();
     });
     this.root.addEventListener('dragover', event => {
       const pane = event.target.closest?.('.pane');
-      if (dragged == null || !pane || Number(pane.dataset.pane) === dragged) { clear(); return; }
+      if (this.dragging == null || !pane || Number(pane.dataset.pane) === this.dragging) { clear(); return; }
       event.preventDefault();
       event.dataTransfer.dropEffect = 'move';
       const zone = zoneOf(event, pane);
@@ -612,12 +917,12 @@ class Workspace {
     });
     this.root.addEventListener('drop', event => {
       const pane = event.target.closest?.('.pane');
-      if (dragged == null || !pane) return;
+      if (this.dragging == null || !pane) return;
       event.preventDefault();
       const target = Number(pane.dataset.pane);
       const zone = zoneOf(event, pane);
-      const id = dragged;
-      dragged = null;
+      const id = this.dragging;
+      this.dragging = null;
       clear();
       if (target !== id) this.moveTo(id, target, zone);
       this.focus(id, { content: true });

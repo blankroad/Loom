@@ -1,5 +1,10 @@
 // Pane registry: independent sessions, stable monotonically assigned IDs, input
-// ownership per pane and the agent's observation set. No HTTP here.
+// ownership per pane and each agent's observation set. No HTTP here.
+//
+// A principal is 'human' or an agent ID ('agent' is the legacy root-token agent). Views
+// keep the legacy role fields (owner, createdBy: 'human' | 'agent'; watched: any agent
+// watches) and add the agent IDs (ownerAgent, createdByAgent, watchingAgents) and the
+// optional group label set when the pane is opened.
 
 import { OutputBuffer } from './output.mjs';
 import { Ownership } from './ownership.mjs';
@@ -8,6 +13,21 @@ import { openUart, validateUart } from './transports/uart.mjs';
 
 export const KINDS = ['shell', 'ssh', 'uart'];
 export const DEFAULT_MAX_PANES = 64;
+export const GROUP_MAX = 64;
+
+const roleOf = principal => principal === 'human' ? 'human' : 'agent';
+
+// Group labels: Unicode NFC, surrounding whitespace trimmed, inner whitespace runs
+// collapsed to one space, case kept. Empty means no group. No control characters.
+export function normalizeGroup(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw httpError(400, 'group must be a string');
+  const text = value.normalize('NFC').replace(/\s+/gu, ' ').trim();
+  if (!text) return null;
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)) throw httpError(400, 'group must not contain control characters');
+  if ([...text].length > GROUP_MAX) throw httpError(400, 'group must be at most ' + GROUP_MAX + ' characters');
+  return text;
+}
 
 export function httpError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -26,7 +46,7 @@ function notice(text) {
 export class Workspace {
   #panes = new Map();
   #nextId = 1;
-  #watched = new Set();
+  #watching = new Map(); // agent ID -> Set of pane IDs
 
   constructor({ retain, maxPanes = DEFAULT_MAX_PANES, transports = {} } = {}) {
     this.retain = retain;
@@ -45,11 +65,22 @@ export class Workspace {
     return [...this.#panes.values()].map(pane => this.view(pane));
   }
 
+  watchers(id) {
+    return [...this.#watching].filter(([, ids]) => ids.has(id)).map(([agent]) => agent).sort();
+  }
+
+  watchedBy(agent) {
+    return [...(this.#watching.get(agent) ?? [])].sort((a, b) => a - b);
+  }
+
   view(pane) {
+    const watchingAgents = this.watchers(pane.id);
     return {
-      id: pane.id, kind: pane.kind, title: pane.title, owner: pane.ownership.owner,
+      id: pane.id, kind: pane.kind, title: pane.title, group: pane.group,
+      owner: pane.ownership.owner, ownerAgent: pane.ownership.ownerAgent,
       generation: pane.ownership.generation, dirty: pane.ownership.dirty, inputRevision: pane.ownership.inputRevision,
-      createdBy: pane.createdBy, watched: this.#watched.has(pane.id), status: pane.status, exitCode: pane.exitCode,
+      createdBy: roleOf(pane.createdBy), createdByAgent: pane.createdBy === 'human' ? null : pane.createdBy,
+      watched: watchingAgents.length > 0, watchingAgents, status: pane.status, exitCode: pane.exitCode,
     };
   }
 
@@ -59,8 +90,9 @@ export class Workspace {
     return pane;
   }
 
-  open({ kind, target, baudRate, cols, rows } = {}, createdBy) {
+  open({ kind, target, baudRate, cols, rows, group } = {}, createdBy) {
     if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh or uart');
+    group = normalizeGroup(group);
     if (this.#panes.size >= this.maxPanes) throw httpError(429, 'At most ' + this.maxPanes + ' panes can be open; close one first');
     cols = size(cols, 80, 'cols');
     rows = size(rows, 24, 'rows');
@@ -76,7 +108,7 @@ export class Workspace {
       title = target + ' @ ' + baudRate;
     }
     const pane = {
-      id: this.#nextId++, kind, title, createdBy, status: 'starting', exitCode: null,
+      id: this.#nextId++, kind, title, group, createdBy, status: 'starting', exitCode: null,
       output: new OutputBuffer(this.retain), ownership: new Ownership(), session: null, cols, rows,
     };
     this.#panes.set(pane.id, pane);
@@ -166,19 +198,31 @@ export class Workspace {
     }
   }
 
-  close(id) {
+  // The user closes any pane. An agent closes only a pane it opened, and only while no
+  // other principal holds its input; the check and the close happen in one step.
+  close(id, principal = 'human') {
     const pane = this.get(id);
+    if (principal !== 'human') {
+      if (pane.createdBy !== principal) throw httpError(403, 'An agent closes only panes it opened');
+      const holder = pane.ownership.holder;
+      if (holder !== null && holder !== principal) {
+        throw Object.assign(httpError(409, (holder === 'human' ? 'The user' : 'Agent ' + holder) + ' owns input on pane ' + id + '; it was not closed'),
+          { reason: holder === 'human' ? 'human_owns' : 'agent_owns' });
+      }
+    }
     this.#panes.delete(id);
-    this.#watched.delete(id);
+    for (const ids of this.#watching.values()) ids.delete(id);
     pane.output.wakeAll();
     pane.session?.close();
   }
 
-  watch(ids) {
+  // Replace one agent's observation set. Other agents' sets are untouched.
+  watch(ids, agent = 'agent') {
     if (!Array.isArray(ids) || !ids.every(Number.isSafeInteger)) throw httpError(400, 'ids must be an array of pane IDs');
     const missing = ids.filter(id => !this.#panes.has(id));
     if (missing.length) throw httpError(404, 'No pane ' + missing.join(', '));
-    this.#watched = new Set(ids);
+    if (ids.length) this.#watching.set(agent, new Set(ids));
+    else this.#watching.delete(agent);
   }
 
   closeAll() {

@@ -16,8 +16,9 @@
     <span class="brand" aria-hidden="true">∥</span>
     <h1>Loom</h1>
     <span id="conn" class="conn" role="status" hidden></span>
-    <span id="watching" class="watching" role="status" hidden></span>
-    <span id="agent-input" class="agent-input" role="status" hidden></span>
+    <nav id="tabs" class="tabs" role="tablist" aria-label="Workspace tabs"></nav>
+    <button id="new-tab" class="new-tab" type="button" title="New tab for a group label: panes opened there join that group" aria-label="New group tab">+</button>
+    <input id="new-tab-name" class="new-tab-name" autocomplete="off" spellcheck="false" placeholder="group label" aria-label="Group label for the new tab" maxlength="64" hidden>
     <span class="grow"></span>
     <div class="newpane" role="group" aria-label="New pane">
       <select id="kind" aria-label="Pane type">
@@ -31,8 +32,8 @@
         <option selected>115200</option><option>230400</option><option>460800</option><option>921600</option>
         <option>1000000</option><option>1500000</option><option>2000000</option><option>3000000</option>
       </select>
-      <button id="split-right" type="button" title="Open beside the focused pane">Split →</button>
-      <button id="split-down" type="button" title="Open below the focused pane">Split ↓</button>
+      <button id="split-right" type="button" title="Open beside the focused pane, in this tab">Split →</button>
+      <button id="split-down" type="button" title="Open below the focused pane, in this tab">Split ↓</button>
     </div>
     <button id="help" type="button" aria-expanded="false" aria-controls="help-panel">Keys</button>
   </header>
