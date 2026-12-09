@@ -87,6 +87,10 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
 export function validateSpec(spec) {
   if (spec.kind === 'shell') return null;
   const target = String(spec.target ?? '').trim();
+  if (spec.kind === 'can') {
+    return !target || (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/.test(target) && target !== 'any')
+      ? null : 'Enter one SocketCAN interface (for example can0) or sim.';
+  }
   if (!target) return spec.kind === 'ssh' ? 'Enter an SSH host or config alias.' : 'Enter a serial port.';
   if (spec.kind === 'ssh') {
     if (target.startsWith('-')) return 'An SSH target cannot start with "-".';

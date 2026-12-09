@@ -309,6 +309,7 @@ class Workspace {
     const kind = $('#kind').value;
     const spec = { kind };
     if (kind !== 'shell') spec.target = $('#target').value.trim();
+    if (kind === 'can' && !spec.target) spec.target = 'sim';
     if (kind === 'uart') spec.baudRate = Number($('#baud').value);
     return spec;
   }
@@ -363,7 +364,7 @@ class Workspace {
     }
     this.render(tab);
     this.focus(info.id, { content: true });
-    if (takeInput) this.takeWhenRunning(info.id);
+    if (takeInput && info.kind !== 'can') this.takeWhenRunning(info.id);
     return info;
   }
 
@@ -479,7 +480,7 @@ class Workspace {
    */
   async toggleInput(id) {
     const view = this.views.get(id);
-    if (!view || this.leaseBusy?.has(id)) return;
+    if (!view || view.info.kind === 'can' || this.leaseBusy?.has(id)) return;
     (this.leaseBusy ??= new Set()).add(id);
     const releasing = view.info.owner === 'human';
     const clickedGeneration = view.info.generation;
@@ -749,12 +750,21 @@ class Workspace {
 
   bindToolbar() {
     const kind = $('#kind');
+    const targets = {
+      ssh: ['ssh host or alias', 'SSH host or config alias'],
+      uart: ['/dev/ttyUSB0 or COM3', 'Serial port'],
+      can: ['sim or can0', 'CAN simulation or SocketCAN interface'],
+    };
+    let previous = kind.value;
     const syncKind = () => {
       const k = kind.value;
-      $('#target').hidden = k === 'shell';
+      const field = $('#target');
+      if (k !== previous && (k === 'can' || previous === 'can')) field.value = '';
+      previous = k;
+      field.hidden = k === 'shell';
       $('#baud').hidden = k !== 'uart';
-      $('#target').placeholder = k === 'ssh' ? 'ssh host or alias' : '/dev/ttyUSB0 or COM3';
-      $('#target').setAttribute('aria-label', k === 'ssh' ? 'SSH host or config alias' : 'Serial port');
+      field.placeholder = targets[k]?.[0] ?? '';
+      field.setAttribute('aria-label', targets[k]?.[1] ?? 'Target');
     };
     kind.addEventListener('change', syncKind);
     syncKind();

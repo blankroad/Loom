@@ -1,6 +1,6 @@
 # Loom
 
-Loom is a local terminal workspace for embedded development. Native shells, UART consoles, and OpenSSH sessions use the same numbered panes. You can watch agent work, arrange terminals yourself, and take over a shared console without closing its connection.
+Loom is a local terminal workspace for embedded development. Native shells, UART consoles, OpenSSH sessions, and read-only CAN captures use the same numbered panes. You can watch agent work, arrange terminals yourself, and take over a shared console without closing its connection.
 
 ## Run locally
 
@@ -36,6 +36,18 @@ Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The ex
 Build, flash, and device-test output appears in the same foreground terminal that executes the command.
 
 Terminal panes bundle [JetBrainsMono Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) for Powerline separators and Nerd Font icons. The fonts are converted to WOFF2 and distributed with the [SIL Open Font License](web/fonts/OFL.txt).
+
+### Observe CAN traffic
+
+Choose **CAN** in the pane picker and leave the target blank for the simulator, or enter a single SocketCAN interface such as `can0`. The simulator works on all supported hosts and uses the synthetic `0x310` status frame from the earlier Loom CAN fixture. Live capture requires Linux, an already configured SocketCAN interface, and `candump` from `can-utils` on the Loom host.
+
+```sh
+node src/cli.mjs open can --group bench
+node src/cli.mjs open can can0 --group bench
+node src/cli.mjs read 2 --follow
+```
+
+Use the pane ID returned by `open`. The existing pane log view can filter and save the retained output. For a longer capture, redirect `read ID --follow` to a file while the reader is running. The CAN pane displays frames and reports capture errors. It does not send CAN frames or change the interface configuration.
 
 ### Notify an agent when a job finishes
 

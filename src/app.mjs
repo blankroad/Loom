@@ -141,14 +141,17 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       // "end" positions a new reader after everything already retained.
       const cursor = given === 'end' ? pane.output.end : given === null ? 0 : Number(given);
       const wait = Math.min(MAX_WAIT_MS, Math.max(0, Number(url.searchParams.get('wait')) || 0));
-      if (wait && pane.status !== 'exited') {
+      const ended = () => pane.status === 'exited' || pane.status === 'error';
+      if (wait && !ended()) {
         const abort = new AbortController();
         res.once('close', () => abort.abort());
         await pane.output.wait(cursor, wait, abort.signal);
         if (abort.signal.aborted) return;
         workspace.get(id); // closed meanwhile: 404
       }
-      return send(res, 200, pane.output.read(cursor, MAX_READ));
+      const output = pane.output.read(cursor, MAX_READ);
+      if (ended() && output.cursor === pane.output.end) output.done = true;
+      return send(res, 200, output);
     }
     if (method !== 'POST') throw httpError(405, 'Use POST');
     workspace.get(id); // 404 before reading the body

@@ -21,6 +21,8 @@ Commands
   open uart <device> [--baud N] [--group LABEL]
                                       Open a serial pane (default 115200 baud). --group sets the
                                       pane's project or task label at creation.
+  open can [interface|sim] [--group LABEL]
+                                      Open read-only SocketCAN capture (default: simulation).
   read <id> [--cursor N|end] [--wait MS] [--follow] [--raw] [--json]
                                       Print retained output, or output after cursor N.
                                       The next cursor goes to stderr as "cursor: N".
@@ -167,6 +169,7 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
   async function lease(pane) {
     const record = (await call('/panes')).panes?.find(entry => entry.id === pane);
     if (!record) throw new CliError('No pane ' + pane);
+    if (record.kind === 'can') throw new CliError('CAN capture is read-only', 3);
     if (record.owner === 'human') throw new CliError('The user owns input on pane ' + pane + '; keep observing', 3);
     if (record.owner !== 'agent') throw new CliError('Take input on pane ' + pane + ' first', 3);
     const agent = await self();
@@ -197,8 +200,8 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
     }
     case 'open': {
       const [kind, target] = rest;
-      if (!['shell', 'ssh', 'uart'].includes(kind)) throw new CliError('open shell | open ssh <host> | open uart <device>', 2);
-      if (kind !== 'shell' && !target) throw new CliError('open ' + kind + ' needs a target', 2);
+      if (!['shell', 'ssh', 'uart', 'can'].includes(kind)) throw new CliError('open shell | ssh <host> | uart <device> | can [interface|sim]', 2);
+      if (['ssh', 'uart'].includes(kind) && !target) throw new CliError('open ' + kind + ' needs a target', 2);
       const body = { kind, target: kind === 'shell' ? undefined : target, baudRate: integer(flags.baud, '--baud'),
         cols: integer(flags.cols, '--cols'), rows: integer(flags.rows, '--rows'),
         // An explicit --group (even empty, for no group) wins over the broker's LOOM_PANE_GROUP.
@@ -219,6 +222,7 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
           show(reply.data);
         }
         cursor = reply.cursor;
+        if (reply.done) break;
       }
       if (!flags.json) stderr.write('cursor: ' + cursor + '\n');
       return 0;

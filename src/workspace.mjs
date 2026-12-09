@@ -10,8 +10,9 @@ import { OutputBuffer } from './output.mjs';
 import { Ownership } from './ownership.mjs';
 import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs';
 import { openUart, validateUart } from './transports/uart.mjs';
+import { openCan, validateCan } from './transports/can.mjs';
 
-export const KINDS = ['shell', 'ssh', 'uart'];
+export const KINDS = ['shell', 'ssh', 'uart', 'can'];
 export const DEFAULT_MAX_PANES = 64;
 export const GROUP_MAX = 64;
 
@@ -58,6 +59,7 @@ export class Workspace {
       sshSpec: transports.sshSpec ?? sshSpec,
       uart: transports.uart ?? openUart,
       uartOptions: transports.uartOptions ?? {},
+      can: transports.can ?? openCan,
     };
   }
 
@@ -81,6 +83,7 @@ export class Workspace {
       generation: pane.ownership.generation, dirty: pane.ownership.dirty, inputRevision: pane.ownership.inputRevision,
       createdBy: roleOf(pane.createdBy), createdByAgent: pane.createdBy === 'human' ? null : pane.createdBy,
       watched: watchingAgents.length > 0, watchingAgents, status: pane.status, exitCode: pane.exitCode,
+      ...(pane.kind === 'can' ? { target: pane.target } : {}),
     };
   }
 
@@ -91,7 +94,7 @@ export class Workspace {
   }
 
   open({ kind, target, baudRate, cols, rows, group } = {}, createdBy) {
-    if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh or uart');
+    if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh, uart or can');
     group = normalizeGroup(group);
     if (this.#panes.size >= this.maxPanes) throw httpError(429, 'At most ' + this.maxPanes + ' panes can be open; close one first');
     cols = size(cols, 80, 'cols');
@@ -103,12 +106,15 @@ export class Workspace {
     } else if (kind === 'ssh') {
       sshArguments(target);
       title = target;
-    } else {
+    } else if (kind === 'uart') {
       ({ target, baudRate } = validateUart({ target, baudRate }, { checkDevice: this.transports.uartOptions.checkDevice ?? true }));
       title = target + ' @ ' + baudRate;
+    } else {
+      target = validateCan(target);
+      title = target === 'sim' ? 'Simulation' : target;
     }
     const pane = {
-      id: this.#nextId++, kind, title, group, createdBy, status: 'starting', exitCode: null,
+      id: this.#nextId++, kind, target, title, group, createdBy, status: 'starting', exitCode: null,
       output: new OutputBuffer(this.retain), ownership: new Ownership(), session: null, cols, rows,
     };
     this.#panes.set(pane.id, pane);
@@ -116,7 +122,11 @@ export class Workspace {
     const events = {
       onData: text => { if (live()) pane.output.append(text); },
       onNotice: text => { if (live()) pane.output.append(notice(text)); },
-      onStatus: status => { if (live() && pane.status !== 'exited') pane.status = status; },
+      onStatus: status => {
+        if (!live() || pane.status === 'exited') return;
+        pane.status = status;
+        if (status === 'error') pane.output.wakeAll();
+      },
       onInvalidate: () => {
         if (!live()) return;
         pane.ownership.invalidate();
@@ -134,6 +144,8 @@ export class Workspace {
     try {
       if (kind === 'uart') {
         pane.session = this.transports.uart({ target, baudRate }, events, this.transports.uartOptions);
+      } else if (kind === 'can') {
+        pane.session = this.transports.can({ target }, events);
       } else {
         const spec = kind === 'shell' ? this.transports.shellSpec({ cols, rows }) : this.transports.sshSpec({ target, cols, rows });
         pane.session = this.transports.pty(spec, events, this.transports.ptyOptions);
@@ -160,6 +172,7 @@ export class Workspace {
 
   take(id, role) {
     const pane = this.get(id);
+    if (pane.kind === 'can') throw httpError(403, 'CAN capture is read-only');
     if (pane.status === 'exited' || pane.status === 'error') throw httpError(409, 'Pane ' + id + ' is ' + pane.status);
     const before = pane.ownership.generation;
     pane.ownership.take(role, { beforeChange: this.#drained(pane) });
@@ -180,6 +193,7 @@ export class Workspace {
   // serial driver).
   async input(id, role, data, generation) {
     const pane = this.get(id);
+    if (pane.kind === 'can') throw httpError(403, 'CAN capture is read-only');
     if (!pane.session || pane.status !== 'running') throw httpError(409, 'Pane ' + id + ' is ' + pane.status + '; input was not sent');
     pane.ownership.check(role, generation);
     if (data.length === 0) return; // nothing to send, nothing typed
