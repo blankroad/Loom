@@ -99,6 +99,17 @@ test('vendored xterm assets expose Terminal and FitAddon.FitAddon', async contex
   }
 });
 
+test('bundled terminal font styles are served as WOFF2', async context => {
+  const loom = await startLoom(context);
+  for (const style of ['Regular', 'Bold', 'Italic', 'BoldItalic']) {
+    const reply = await fetch(loom.url + '/fonts/JetBrainsMonoNerdFontMono-' + style + '.woff2');
+    assert.equal(reply.status, 200, style);
+    assert.equal(reply.headers.get('content-type'), 'font/woff2');
+    const bytes = Buffer.from(await reply.arrayBuffer());
+    assert.equal(bytes.subarray(0, 4).toString('ascii'), 'wOF2', style);
+  }
+});
+
 test('pane IDs are monotonic, never reused, and closed panes stay closed', async context => {
   const loom = await startLoom(context);
   const a = await loom.open({ kind: 'shell' }, 'agent');

@@ -25,6 +25,14 @@ export const MAX_PENDING_WRITE_CHARS = 2 * 1024 * 1024;
 export const LARGE_PASTE_CHARS = 16 * 1024;
 export const SCROLLBACK_LINES = 50_000;
 
+const TERMINAL_FONT = '"Loom Terminal", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", ui-monospace, monospace';
+
+export async function loadTerminalFont() {
+  const fonts = document.fonts;
+  // xterm measures character cells when the first pane opens.
+  await Promise.allSettled(['400', '700', 'italic 400', 'italic 700'].map(style => fonts.load(`${style} 13px "Loom Terminal"`)));
+}
+
 const USER_EVENTS = new Set(['keydown', 'keypress', 'input', 'beforeinput', 'paste', 'textInput']);
 // DEC private modes whose only effect is to make the terminal generate input on its own.
 export const REPORTING_MODES = new Set([9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016]);
@@ -77,7 +85,7 @@ export class TermView {
       cursorBlink: false,
       allowProposedApi: false,
       windowOptions: {},
-      fontFamily: '"SF Mono", Menlo, Consolas, "DejaVu Sans Mono", ui-monospace, monospace',
+      fontFamily: TERMINAL_FONT,
       fontSize: 13,
       lineHeight: 1.1,
       theme: THEME,

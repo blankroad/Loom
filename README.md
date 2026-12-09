@@ -34,6 +34,8 @@ Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The ex
 
 Build, flash, and device-test output appears in the same foreground terminal that executes the command.
 
+Terminal panes bundle [JetBrainsMono Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) for Powerline separators and Nerd Font icons. The fonts are converted to WOFF2 and distributed with the [SIL Open Font License](web/fonts/OFL.txt).
+
 ## Agent skills
 
 | Skill | Use |

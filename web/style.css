@@ -1,3 +1,28 @@
+@font-face {
+  font-family: "Loom Terminal";
+  src: url("/fonts/JetBrainsMonoNerdFontMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+}
+@font-face {
+  font-family: "Loom Terminal";
+  src: url("/fonts/JetBrainsMonoNerdFontMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+}
+@font-face {
+  font-family: "Loom Terminal";
+  src: url("/fonts/JetBrainsMonoNerdFontMono-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+}
+@font-face {
+  font-family: "Loom Terminal";
+  src: url("/fonts/JetBrainsMonoNerdFontMono-BoldItalic.woff2") format("woff2");
+  font-weight: 700;
+  font-style: italic;
+}
+
 :root {
   color-scheme: dark;
   --bg: #080b0f;
@@ -11,7 +36,7 @@
   --warn: #e3c46b;
   --bad: #ff8b84;
   --focus: #5f8f78;
-  --mono: "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
+  --mono: "Loom Terminal", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
   font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--text);
   background: var(--bg);

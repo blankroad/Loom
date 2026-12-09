@@ -5,6 +5,7 @@ import { createApi, forgetToken, loadToken, validateSpec } from './lib/api.js';
 import * as L from './lib/layout.js';
 import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
 import { PaneView } from './lib/pane.js';
+import { loadTerminalFont } from './lib/termview.js';
 
 const LAYOUT_KEY = 'loom.layout.v1';
 const LIST_INTERVAL_MS = 1000;
@@ -650,7 +651,7 @@ function showAuth(message) {
   panel.hidden = false;
 }
 
-function boot() {
+async function boot() {
   if (typeof globalThis.Terminal !== 'function') {
     showAuth('xterm.js did not load from /vendor/xterm.js. Run npm ci and restart the server.');
     return;
@@ -660,6 +661,7 @@ function boot() {
     showAuth('This page needs the access link printed by the Loom server (it ends with #token=…).');
     return;
   }
+  await loadTerminalFont();
   const workspace = new Workspace(createApi({ token }));
   workspace.start();
 }
