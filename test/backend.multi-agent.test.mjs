@@ -139,7 +139,9 @@ test('agents never write, take or release under another agent; the user still pr
   await loom.take(id, 'agent', 409);
   assert.equal((await loom.write(id, 'x', bob, { status: 409 })).reason, 'agent_owns');
   assert.equal((await loom.release(id, bob, { status: 409 })).reason, 'agent_owns');
-  await loom.write(id, 'echo ok', alice);
+  const command = windows ? "Write-Output ('LOOM_' + 'SCOPED_OK')" : "printf 'LOOM_%s\\n' SCOPED_OK";
+  await loom.write(id, command + '\r', alice);
+  await loom.waitFor(id, 'LOOM_SCOPED_OK', 'the scoped agent command ran before the input handoff');
 
   const before = (await loom.pane(id)).generation;
   await loom.take(id, 'human');
