@@ -36,6 +36,27 @@ Build, flash, and device-test output appears in the same foreground terminal tha
 
 Terminal panes bundle [JetBrainsMono Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) for Powerline separators and Nerd Font icons. The fonts are converted to WOFF2 and distributed with the [SIL Open Font License](web/fonts/OFL.txt).
 
+### Notify an agent when a job finishes
+
+Use Herdr to name the agent that should receive the result. In one local terminal, run the dispatcher from the project root. It stays in the foreground until you stop it with Ctrl+C. Omit `--watch` to check the queue once.
+
+```sh
+node scripts/loom-job.mjs dispatch --watch
+```
+
+In a visible Loom shell or Herdr shell, run your build, flash, or device test from the same project root. Replace `loom`, `reviewer`, and `3` with the Herdr session, agent name, and job pane ID. The pane can be a Loom number or a Herdr pane ID.
+
+```sh
+node scripts/loom-job.mjs run --session loom --agent reviewer --pane 3 -- node --test test/backend.api.test.mjs
+node scripts/loom-job.mjs list
+```
+
+The command's output stays in the job pane. The dispatcher reads the recorded exit result and sends the job ID, pane, and outcome to the assigned agent when it is ready. The agent records receipt with `node scripts/loom-job.mjs ack JOB_ID`. The queue waits for that acknowledgement before delivering the next result to the same agent. If delivery is uncertain, inspect the named agent and the job record before acknowledging it. If the agent needs user input, answer it in its Herdr pane so it can become ready again.
+
+The runner and dispatcher share `.loom/jobs` by default. Set `LOOM_JOBS_DIR` to the same absolute path for the runner, dispatcher, and receiving agent if their working directories differ. Use the executable name followed by its arguments. For pipelines, shell built-ins, or Windows `.cmd` files, pass the appropriate shell explicitly. Use a local SSH command or serial test runner that returns an exit status to track remote or hardware work. Existing interactive SSH and UART panes stay open for logs and manual input.
+
+Keep the assigned agent name and pane reserved while it has outstanding jobs. Herdr exposes a session ID for some agent kinds. When the ID is unavailable, the dispatcher identifies the recipient through its named terminal.
+
 ## Agent skills
 
 | Skill | Use |
@@ -45,6 +66,8 @@ Terminal panes bundle [JetBrainsMono Nerd Font Mono](https://github.com/ryanoasi
 | [loom](.agents/skills/loom/SKILL.md) | CLI and terminal sharing, observation and input ownership |
 
 Codex reads the project skills under `.agents/skills/`. Claude Code can discover the corresponding entries under `.claude/skills/`. Project hooks route recognized build, flash, and device-test commands to the visible workflow when enabled and trusted in the host. These checks cover recognizable command forms. Follow the skill for scripted or project-specific commands as well.
+
+At handoff, task-team checks [temporary Herdr tabs](.agents/skills/herdr/SKILL.md#close-unused-task-tabs). It closes finished task tabs whose panes have returned to their shell prompts and preserves shared tabs and live connections.
 
 ## Verify
 
