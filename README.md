@@ -113,6 +113,8 @@ After handoff and normal worker exits, `node scripts/loom-team.mjs --config .loo
 
 Codex reads the project skills under `.agents/skills/`. Claude Code can discover the corresponding entries under `.claude/skills/`. Project hooks route recognized build, flash, and device-test commands to the visible workflow when enabled and trusted in the host. These checks cover recognizable command forms. Follow the skill for scripted or project-specific commands as well.
 
+For implementation with independent work areas, `AGENTS.md` carries the task-team workflow and ownership into follow-ups. Run `node scripts/team-preflight.mjs --session NAME` to check the intended Herdr session and existing workers. Record the Herdr pane IDs and verify each worker receives its assignment. The project prompt hook reinforces explicit task-team and Herdr parallel requests. The tool hook blocks supported built-in worker calls and known headless commands such as `codex exec` and `claude --print`. The host must support and trust the project hooks for these checks to run. The preflight and direct Herdr workflow also work without hooks.
+
 At handoff, task-team checks [temporary Herdr tabs](.agents/skills/herdr/SKILL.md#close-unused-task-tabs). It closes finished task tabs whose panes have returned to their shell prompts and preserves shared tabs and live connections.
 
 ## Verify

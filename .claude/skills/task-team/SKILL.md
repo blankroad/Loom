@@ -1,6 +1,6 @@
 ---
 name: task-team
-description: Assign and verify Loom development or lab-work tasks in a team. Use for requested parallel work, designated implementers or reviewers, and explicit handoffs.
+description: Run Loom team work in visible Herdr panes. Use for parallel work, multi-area implementation and its follow-ups, or a review handoff.
 ---
 
 Read and follow the canonical [project skill](../../../.agents/skills/task-team/SKILL.md). Resolve any referenced files relative to that canonical skill.
