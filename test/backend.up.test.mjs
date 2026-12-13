@@ -1,0 +1,251 @@
+// `loom up`: reuse the running workspace for a session file, otherwise start the desktop app.
+// Integration tests start desktop/main.mjs with a headless window stand-in on a scratch port and
+// session file, and stop only the processes they started.
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as pause } from 'node:timers/promises';
+
+import { customWorkspace, launchPlan } from '../src/cli.mjs';
+import { readSession } from '../src/config.mjs';
+import { ROOT, child, freePort, until, windows } from './backend-support.mjs';
+
+const HEADLESS_WINDOW = `// Headless stand-in for desktop/window.mjs.
+process.on('message', message => { if (message?.type === 'open') process.send({ type: 'shown' }); });
+process.on('disconnect', () => process.exit(0));
+setInterval(() => {}, 1 << 30);
+`;
+
+// ---- launch plan (no process is started) ----------------------------------------------------
+
+test('up: workspace environment decides whether an app bundle can be used', () => {
+  assert.equal(customWorkspace({}), false);
+  assert.equal(customWorkspace({ LOOM_PORT: '4317', LOOM_SESSION_FILE: join(homedir(), '.loom', 'session.json') }), false);
+  assert.equal(customWorkspace({ LOOM_PORT: '4391' }), true);
+  assert.equal(customWorkspace({ LOOM_SESSION_FILE: '/tmp/x/session.json' }), true);
+  assert.equal(customWorkspace({ LOOM_AGENT_TOKEN: 'a'.repeat(32) }), true);
+  assert.equal(customWorkspace({ LOOM_CAPTURE_DIR: '/tmp/caps' }), true);
+});
+
+test('up: launch plan order on macOS, Linux and with LOOM_APP', () => {
+  const root = '/repo';
+  const main = join(root, 'desktop', 'main.mjs');
+  const dist = join(root, 'dist', 'Loom.app');
+  const has = (...paths) => path => paths.includes(path);
+  const plan = (env, platform, exists) => launchPlan({ env, platform, root, execPath: '/bin/node', exists });
+
+  assert.deepEqual(plan({}, 'darwin', has(dist, '/Applications/Loom.app', main)).plan,
+    { label: dist, program: 'open', args: ['-a', dist], tracked: false });
+  assert.deepEqual(plan({}, 'darwin', has('/Applications/Loom.app', main)).plan.args, ['-a', '/Applications/Loom.app']);
+  assert.deepEqual(plan({}, 'darwin', has(main)).plan,
+    { label: 'node desktop/main.mjs', program: '/bin/node', args: [main], tracked: true });
+  // `open` does not pass LOOM_* settings, so a custom workspace starts the node entry point.
+  assert.equal(plan({ LOOM_PORT: '4391' }, 'darwin', has(dist, main)).plan.program, '/bin/node');
+  assert.equal(plan({}, 'linux', has(dist, main)).plan.program, '/bin/node');
+  assert.equal(plan({}, 'win32', has(main)).plan.program, '/bin/node');
+
+  assert.deepEqual(plan({ LOOM_APP: '/x/Foo.app' }, 'darwin', has('/x/Foo.app', dist, main)).plan.args, ['-a', '/x/Foo.app']);
+  const bundleCustom = plan({ LOOM_APP: '/x/Foo.app', LOOM_PORT: '4391' }, 'darwin', has('/x/Foo.app', main));
+  assert.equal(bundleCustom.plan.program, '/bin/node');
+  assert.match(bundleCustom.notes[0], /does not receive this LOOM_\* environment/);
+  assert.deepEqual(plan({ LOOM_APP: '/opt/loom/Loom' }, 'linux', has('/opt/loom/Loom', main)).plan,
+    { label: '/opt/loom/Loom', program: '/opt/loom/Loom', args: [], tracked: true });
+  assert.match(plan({ LOOM_APP: '/missing' }, 'linux', has(main)).error, /LOOM_APP \/missing does not exist/);
+  assert.match(plan({}, 'linux', has()).error, /No Loom app found/);
+});
+
+// ---- integration -----------------------------------------------------------------------------
+
+async function workspaceEnv(context, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-up-'));
+  writeFileSync(join(dir, 'window.mjs'), HEADLESS_WINDOW);
+  const env = {
+    ...process.env, LOOM_PORT: String(await freePort()), LOOM_SESSION_FILE: join(dir, 'session.json'),
+    LOOM_CAPTURE_DIR: join(dir, 'captures'), LOOM_DEFAULT_SHELL: '0', LOOM_DESKTOP_WINDOW: join(dir, 'window.mjs'),
+    LOOM_DESKTOP_DIALOG: '0', LOOM_DESKTOP_LOGIN_PATH: '0', ...extra,
+  };
+  for (const name of ['LOOM_APP', 'LOOM_URL', 'LOOM_AGENT_TOKEN', 'LOOM_BROWSER_TOKEN', 'LOOM_PANE_GROUP']) {
+    if (!(name in extra)) delete env[name];
+  }
+  // Stop what up started for this workspace: the app process recorded in the session file and
+  // every process up reported as started. Nothing else is signalled.
+  const started = new Set();
+  context.after(async () => {
+    const pid = readSession(env.LOOM_SESSION_FILE)?.pid;
+    if (pid) started.add(pid);
+    for (const id of started) stop(id, 'SIGTERM');
+    await until(() => [...started].every(id => !running(id)), 'started processes to exit', 6000).catch(() => {
+      for (const id of started) stop(id, 'SIGKILL');
+    });
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { env, dir, started };
+}
+
+function running(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+
+function stop(pid, signal) {
+  try { process.kill(pid, signal); } catch { /* already gone */ }
+}
+
+function cli(args, env, started) {
+  return new Promise(resolve => {
+    const proc = spawn(process.execPath, ['src/cli.mjs', ...args], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', data => { stdout += data; });
+    proc.stderr.on('data', data => { stderr += data; });
+    proc.on('close', code => {
+      for (const [, pid] of stderr.matchAll(/loom: starting .* \(pid (\d+)\)/g)) started?.add(Number(pid));
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+const skipPosix = windows ? 'POSIX process fixtures' : false;
+
+test('up: reuses a running server and starts nothing', { skip: skipPosix }, async context => {
+  const { env, started } = await workspaceEnv(context);
+  const server = child(context, ['src/server.mjs'], env);
+  await until(() => server.output().includes('Agent credentials'), 'server start');
+  const human = /#token=([0-9a-f]+)/.exec(server.output())[1];
+
+  const result = await cli(['up'], env, started);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, 'Loom running: http://127.0.0.1:' + env.LOOM_PORT + ' (pid ' + server.proc.pid + ')\n');
+  assert.doesNotMatch(result.stderr, /starting/);
+  assert.equal(started.size, 0);
+  assert.ok(!(result.stdout + result.stderr).includes(human), 'the browser token is never printed');
+});
+
+test('up: starts the desktop app when nothing runs, then reuses it', { skip: skipPosix }, async context => {
+  const { env, started } = await workspaceEnv(context);
+  const first = await cli(['up'], env, started);
+  assert.equal(first.code, 0, first.stderr);
+  assert.match(first.stderr, /^loom: starting node desktop\/main\.mjs \(pid \d+\)\n$/);
+  const session = readSession(env.LOOM_SESSION_FILE);
+  assert.equal(first.stdout, 'Loom started: http://127.0.0.1:' + env.LOOM_PORT + ' (pid ' + session.pid + ')\n');
+  assert.deepEqual([...started], [session.pid], 'the app process is the one up started');
+
+  const whoami = await cli(['whoami'], env);
+  assert.equal(whoami.code, 0, whoami.stderr);
+  assert.equal(whoami.stdout, 'agent\n');
+
+  const again = await cli(['up'], env, started);
+  assert.equal(again.code, 0, again.stderr);
+  assert.match(again.stdout, /^Loom running: /);
+  assert.equal(started.size, 1, 'no second app');
+});
+
+test('up: replaces a stale session file but reports a live server that does not answer', { skip: skipPosix }, async context => {
+  const { env, started } = await workspaceEnv(context);
+  const gone = spawn(process.execPath, ['-e', '0']);
+  await new Promise(resolve => gone.once('close', resolve));
+  writeFileSync(env.LOOM_SESSION_FILE, JSON.stringify({
+    url: 'http://127.0.0.1:' + env.LOOM_PORT, agentToken: 'stale-token-0123456789', pid: gone.pid,
+  }));
+  const result = await cli(['up'], env, started);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /^Loom started: /);
+  assert.notEqual(readSession(env.LOOM_SESSION_FILE).agentToken, 'stale-token-0123456789');
+
+  // A live process named in the session file that does not answer: report it, start nothing.
+  const other = await workspaceEnv(context);
+  const hung = child(context, ['-e', 'setInterval(() => {}, 1 << 30)'], other.env);
+  writeFileSync(other.env.LOOM_SESSION_FILE, JSON.stringify({
+    url: 'http://127.0.0.1:' + other.env.LOOM_PORT, agentToken: 'hung-token-0123456789', pid: hung.proc.pid,
+  }));
+  const refused = await cli(['up'], other.env, other.started);
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, new RegExp('Loom \\(pid ' + hung.proc.pid + '\\) wrote .* but does not answer'));
+  assert.doesNotMatch(refused.stderr, /starting/);
+  assert.equal(other.started.size, 0);
+});
+
+test('up: concurrent calls converge on one app', { skip: skipPosix }, async context => {
+  const { env, started } = await workspaceEnv(context);
+  const results = await Promise.all([cli(['up'], env, started), cli(['up'], env, started), cli(['up'], env, started)]);
+  for (const result of results) assert.equal(result.code, 0, result.stderr);
+  const session = readSession(env.LOOM_SESSION_FILE);
+  const line = 'http://127.0.0.1:' + env.LOOM_PORT + ' (pid ' + session.pid + ')\n';
+  for (const result of results) assert.ok(result.stdout.endsWith(line), result.stdout);
+  // Extra launches hand over to the first instance and exit; one app remains.
+  await until(() => [...started].filter(running).length === 1, 'extra app instances to exit', 10_000);
+  assert.deepEqual([...started].filter(running), [session.pid]);
+});
+
+test('up: an app that loses the start-up race still converges on the winner', { skip: skipPosix }, async context => {
+  // The launched app exits 1 at once (as a second instance can while the first claims the
+  // single-instance socket); another process then brings the workspace up.
+  const { env, dir, started } = await workspaceEnv(context);
+  const loser = join(dir, 'losing-app');
+  writeFileSync(loser, '#!/bin/sh\nexit 1\n');
+  chmodSync(loser, 0o755);
+  const pending = cli(['up', '--timeout', '20'], { ...env, LOOM_APP: loser }, started);
+  await pause(300);
+  const server = child(context, ['src/server.mjs'], env);
+  const result = await pending;
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, 'Loom started: http://127.0.0.1:' + env.LOOM_PORT + ' (pid ' + server.proc.pid + ')\n');
+});
+
+test('up: an explicit LOOM_URL is only checked', { skip: skipPosix }, async context => {
+  const { env, started } = await workspaceEnv(context);
+  const missing = await cli(['up'], { ...env, LOOM_URL: 'http://127.0.0.1:' + env.LOOM_PORT, LOOM_AGENT_TOKEN: 'x'.repeat(32) }, started);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /does not answer at .*up starts no app when LOOM_URL is set/);
+  assert.equal(started.size, 0);
+
+  const remote = await cli(['up'], { ...env, LOOM_URL: 'http://example.com' }, started);
+  assert.equal(remote.code, 2);
+
+  const server = child(context, ['src/server.mjs'], env);
+  await until(() => server.output().includes('Agent credentials'), 'server start');
+  const token = readSession(env.LOOM_SESSION_FILE).agentToken;
+  const found = await cli(['up'], { ...env, LOOM_URL: 'http://localhost:' + env.LOOM_PORT, LOOM_AGENT_TOKEN: token }, started);
+  assert.equal(found.code, 0, found.stderr);
+  assert.equal(found.stdout, 'Loom running: http://localhost:' + env.LOOM_PORT + '\n');
+});
+
+test('up: launch failures, timeouts and a foreign port', { skip: skipPosix }, async context => {
+  const { env, dir, started } = await workspaceEnv(context);
+
+  const missing = await cli(['up'], { ...env, LOOM_APP: join(dir, 'no-such-app') }, started);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /LOOM_APP .*no-such-app does not exist/);
+
+  const failing = join(dir, 'failing-app');
+  writeFileSync(failing, '#!/bin/sh\nexit 7\n');
+  chmodSync(failing, 0o755);
+  const failed = await cli(['up', '--timeout', '20'], { ...env, LOOM_APP: failing }, started);
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /failing-app exited with code 7 before Loom answered/);
+
+  const silent = join(dir, 'silent-app');
+  writeFileSync(silent, '#!/bin/sh\nexec sleep 30\n');
+  chmodSync(silent, 0o755);
+  const begun = Date.now();
+  const late = await cli(['up', '--timeout', '1'], { ...env, LOOM_APP: silent }, started);
+  assert.equal(late.code, 4);
+  assert.match(late.stderr, /Loom did not answer within 1 s/);
+  assert.ok(Date.now() - begun < 8000);
+
+  const usage = await cli(['up', '--timeout', '0'], env, started);
+  assert.equal(usage.code, 2);
+
+  const foreign = createServer(socket => socket.destroy());
+  await new Promise(resolve => foreign.listen(Number(env.LOOM_PORT), '127.0.0.1', resolve));
+  context.after(() => foreign.close());
+  const busy = await cli(['up', '--timeout', '5'], env, started);
+  assert.equal(busy.code, 1);
+  assert.match(busy.stderr, /Port \d+ on 127\.0\.0\.1 is in use by a program that is not the Loom/);
+  assert.ok(!existsSync(env.LOOM_SESSION_FILE));
+  assert.equal([...started].filter(running).length, 1, 'only the silent stand-in still runs; the test stops it');
+});

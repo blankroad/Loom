@@ -3,15 +3,21 @@
 // (root) token acts as the legacy agent 'agent'; a scoped token from issueAgentToken
 // acts as that named agent. The token selects the identity; there is no --as flag.
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { createConnection } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { DEFAULT_PORT, HOST, readSession, sessionFile } from './config.mjs';
 
 const HELP = `Usage: loom <command> [arguments]
 
 Commands
+  up [--timeout S]                    Reuse the running Loom app or server for this session file,
+                                      or start the Loom desktop app and wait until it answers
+                                      (default 30 s; exit 4 on timeout). Never starts a second one.
   whoami                              Print the agent ID this token acts as
   list [--json]                       List panes: id, kind, status, input owner, creator,
                                       watching agents, group, title
@@ -73,6 +79,8 @@ Environment
   LOOM_AGENT_TOKEN  Agent token, root or scoped (default: the server's session file)
   LOOM_SESSION_FILE Session file path (default ~/.loom/session.json)
   LOOM_PANE_GROUP   Default group label for open when --group is not given
+  LOOM_APP          App that up starts: a .app bundle (macOS) or an executable (default:
+                    dist/Loom.app, then /Applications/Loom.app on macOS, else desktop/main.mjs)
 
 Exit status: 0 success, 1 error, 2 usage, 3 input owned by the user or another agent, or
 refused, 4 timed out.
@@ -191,6 +199,172 @@ async function eth([sub, source, ...more], flags, capturePath, { stdout }) {
   return 0;
 }
 
+// ---- loom up: reuse the running workspace, otherwise start the desktop app ----------------
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const UP_TIMEOUT_S = 30;
+const UP_POLL_MS = 200;
+const PROBE_MS = 2000;
+const PORT_GRACE_MS = 3000;
+// Server settings that make a workspace other than the default one. A macOS .app started with
+// `open` does not receive them, so up starts desktop/main.mjs with this environment instead.
+const WORKSPACE_VARS = ['LOOM_PORT', 'LOOM_SESSION_FILE', 'LOOM_AGENT_TOKEN', 'LOOM_BROWSER_TOKEN', 'LOOM_CAPTURE_DIR',
+  'LOOM_RETAIN', 'LOOM_MAX_PANES', 'LOOM_DEFAULT_SHELL'];
+
+/** True when the environment names a workspace other than the default one. */
+export function customWorkspace(env) {
+  return WORKSPACE_VARS.some(name => {
+    const value = env[name];
+    if (value === undefined || value === '') return false;
+    if (name === 'LOOM_PORT') return value !== String(DEFAULT_PORT);
+    if (name === 'LOOM_SESSION_FILE') return resolve(value) !== resolve(sessionFile({}));
+    return true;
+  });
+}
+
+/**
+ * What `up` starts: { plan: { label, program, args, tracked } | null, notes: [], error? }.
+ * `tracked`: the process is the app itself, so a non-zero exit means it failed to start.
+ * An `open` launch is tracked only through the exit status of `open`.
+ */
+export function launchPlan({ env = process.env, platform = process.platform, root = ROOT, execPath = process.execPath,
+  exists = existsSync } = {}) {
+  const notes = [];
+  const custom = customWorkspace(env);
+  const bundle = path => platform === 'darwin' && /\.app\/?$/i.test(path);
+  const viaOpen = path => ({ label: path, program: 'open', args: ['-a', path], tracked: false });
+  const app = env.LOOM_APP;
+  if (app) {
+    if (!exists(app)) return { plan: null, notes, error: 'LOOM_APP ' + app + ' does not exist' };
+    if (!bundle(app)) return { plan: { label: app, program: app, args: [], tracked: true }, notes };
+    if (!custom) return { plan: viaOpen(app), notes };
+    notes.push('LOOM_APP ' + app + ' is an app bundle, which does not receive this LOOM_* environment; starting desktop/main.mjs');
+  } else if (platform === 'darwin' && !custom) {
+    for (const candidate of [join(root, 'dist', 'Loom.app'), '/Applications/Loom.app']) {
+      if (exists(candidate)) return { plan: viaOpen(candidate), notes };
+    }
+  }
+  const main = join(root, 'desktop', 'main.mjs');
+  if (!exists(main)) return { plan: null, notes, error: 'No Loom app found: set LOOM_APP, or run up from a Loom checkout' };
+  return { plan: { label: 'node desktop/main.mjs', program: execPath, args: [main], tracked: true }, notes };
+}
+
+function alive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+
+function portBusy(port, ms = 500) {
+  return new Promise(done => {
+    const socket = createConnection({ host: HOST, port });
+    const finish = value => { clearTimeout(timer); socket.destroy(); done(value); };
+    const timer = setTimeout(() => finish(false), ms);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+/** Where up looks and with which token: as `connection`, but never throws. */
+function upTarget(env, port) {
+  const session = readSession(sessionFile(env));
+  const sessionUrl = loopbackOrigin(session?.url ?? '');
+  const url = env.LOOM_URL ? loopbackOrigin(env.LOOM_URL) : sessionUrl ?? 'http://' + HOST + ':' + port;
+  let token = env.LOOM_AGENT_TOKEN || null;
+  if (!token && session?.agentToken && sessionUrl === url) token = session.agentToken;
+  return { session, url, token };
+}
+
+async function probe({ url, token }, ms = PROBE_MS) {
+  if (!url) return { ok: false, reason: 'no loopback URL' };
+  if (!token) return { ok: false, reason: 'no agent token' };
+  try {
+    const reply = await fetch(url + '/api/whoami', { headers: { Authorization: 'Bearer ' + token }, redirect: 'error',
+      signal: AbortSignal.timeout(ms) });
+    if (reply.ok) return { ok: true };
+    return { ok: false, reason: 'HTTP ' + reply.status };
+  } catch (error) {
+    return { ok: false, reason: error.cause?.code || error.name || error.message };
+  }
+}
+
+const runningLine = (verb, { session, url }) =>
+  'Loom ' + verb + ': ' + url + (session?.pid && loopbackOrigin(session.url ?? '') === url ? ' (pid ' + session.pid + ')' : '') + '\n';
+
+async function up(flags, { env, stdout, stderr, launch = spawn }) {
+  const timeout = integer(flags.timeout, '--timeout') ?? UP_TIMEOUT_S;
+  if (timeout < 1) throw new CliError('--timeout must be at least 1', 2);
+  const deadline = Date.now() + timeout * 1000;
+  const portText = env.LOOM_PORT || String(DEFAULT_PORT);
+  if (!/^[0-9]{1,5}$/.test(portText) || Number(portText) > 65535) throw new CliError('LOOM_PORT must be a port number', 2);
+  const port = Number(portText);
+  if (env.LOOM_URL && !loopbackOrigin(env.LOOM_URL)) {
+    throw new CliError('LOOM_URL must be a loopback http origin such as http://127.0.0.1:' + DEFAULT_PORT, 2);
+  }
+
+  // 1. A workspace that answers for this session file (or LOOM_URL) is reused as it is.
+  let target = upTarget(env, port);
+  let answer = await probe(target);
+  if (answer.ok) { stdout.write(runningLine('running', target)); return 0; }
+  if (env.LOOM_URL) {
+    throw new CliError('Loom does not answer at ' + target.url + ' (' + answer.reason + '); up starts no app when LOOM_URL is set');
+  }
+  // 2. A live server that does not answer is reported, not replaced.
+  if (target.session && alive(target.session.pid)) {
+    throw new CliError('Loom (pid ' + target.session.pid + ') wrote ' + sessionFile(env) + ' but does not answer at '
+      + target.url + ' (' + answer.reason + '); check its window or stop it. up does not start a second one');
+  }
+  // 3. Something else holds the port: a starting Loom gets a short grace, anything else is an error.
+  if (await portBusy(port)) {
+    const grace = Math.min(deadline, Date.now() + PORT_GRACE_MS);
+    while (Date.now() < grace) {
+      await pause(UP_POLL_MS);
+      target = upTarget(env, port);
+      if ((await probe(target)).ok) { stdout.write(runningLine('running', target)); return 0; }
+    }
+    throw new CliError('Port ' + port + ' on ' + HOST + ' is in use by a program that is not the Loom for '
+      + sessionFile(env) + '; stop it or set LOOM_PORT');
+  }
+
+  // 4. Start the app, then wait until it answers.
+  const { plan, notes, error } = launchPlan({ env });
+  for (const note of notes) stderr.write('loom: ' + note + '\n');
+  if (!plan) throw new CliError(error);
+  let failure = null;
+  let failedBy = null; // when an early exit becomes final
+  let child;
+  try {
+    child = launch(plan.program, plan.args, { cwd: ROOT, env, detached: true, stdio: 'ignore', windowsHide: true });
+  } catch (cause) {
+    throw new CliError('Cannot start ' + plan.label + ': ' + cause.message);
+  }
+  child.once('error', cause => {
+    failure ??= 'Cannot start ' + plan.label + ': ' + (cause.code || cause.message);
+    failedBy = Date.now(); // the program did not run: nothing to wait for
+  });
+  child.once('exit', (code, signal) => {
+    // A second app instance exits 0 after handing over to the first one, so only failures count.
+    if (code !== 0) failure ??= (plan.tracked ? plan.label : 'open ' + plan.label) + ' exited with '
+      + (signal ? 'signal ' + signal : 'code ' + code) + ' before Loom answered';
+  });
+  child.unref();
+  stderr.write('loom: starting ' + plan.label + (child.pid ? ' (pid ' + child.pid + ')' : '') + '\n');
+
+  // An app that exits early may have lost a start-up race to another instance for this
+  // workspace, so an exit is final only once nothing has answered for a short grace period.
+  while (Date.now() < deadline) {
+    if (failure) {
+      failedBy ??= Date.now() + PORT_GRACE_MS;
+      if (Date.now() >= failedBy) throw new CliError(failure);
+    }
+    target = upTarget(env, port);
+    answer = await probe(target, Math.max(1, Math.min(PROBE_MS, deadline - Date.now())));
+    if (answer.ok) { stdout.write(runningLine('started', target)); return 0; }
+    await pause(UP_POLL_MS);
+  }
+  if (failure) throw new CliError(failure);
+  throw new CliError('Loom did not answer within ' + timeout + ' s (' + answer.reason + ')', 4);
+}
+
 export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin } = {}) {
   const { positional, flags } = parse(argv);
   const [command, ...rest] = positional;
@@ -198,6 +372,7 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
     stdout.write(HELP + '\n');
     return command || flags.help ? 0 : 2;
   }
+  if (command === 'up') return up(flags, { env, stdout, stderr });
   if (command === 'eth' && rest[1] !== undefined && !/^[1-9][0-9]*$/.test(rest[1])) {
     return eth(rest, flags, null, { stdout, stderr }); // a file: no server needed
   }

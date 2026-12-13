@@ -24,6 +24,39 @@ node src/cli.mjs release 1
 
 Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The example command uses a POSIX shell. On PowerShell, use `Write-Output ('LOOM_' + 'DONE')`. Run `node src/cli.mjs --help` for available commands.
 
+### Run as a desktop app
+
+The desktop app runs the same server and shows the workspace in a window. It uses the webview that comes with the operating system and does not bundle a browser: WKWebView on macOS, WebView2 on Windows, and WebKitGTK 4.1 with `libxdo` on Linux. The window comes from the optional `@webviewjs/webview` package. Use `npm ci --omit=optional` to install for server-only use.
+
+```sh
+npm ci
+npm run app
+```
+
+The app writes `~/.loom/session.json` like `npm start`, so the CLI and agents can see the panes in the window as they change. Closing the window or quitting the app (Cmd+Q) stops the workspace. This ends its shells, SSH sessions, and UART connections and removes the session file. Cmd+W does not close the window. If you start the app again for the same session file and port, it brings the existing window to the front. If `LOOM_PORT` (default 4317) is already in use, the app shows an error and exits. It does not connect to the existing process or change its session file. Links to other sites open in the default browser.
+
+Agents start with `node src/cli.mjs up`. If the desktop app or `npm start` is already serving the session file, `up` reuses it and prints `Loom running: URL (pid N)`. Otherwise it starts the desktop app, waits until it answers (default 30 s, `--timeout S`), and prints `Loom started: …`. It never starts a second workspace. Set `LOOM_APP` to choose the app. With a non-default `LOOM_PORT` or `LOOM_SESSION_FILE`, `up` starts `node desktop/main.mjs` with that environment, because an app bundle opened by macOS does not receive it.
+
+A Loom started from Finder or a desktop launcher gets a minimal `PATH`. At startup it reads `PATH` from your login shell (`$SHELL -ilc`), so tools from Homebrew or a version manager, such as `ssh`, `tcpdump`, and `dumpcap`, stay available. Set `LOOM_DESKTOP_LOGIN_PATH=0` to skip this. Set `LOOM_DESKTOP_DEVTOOLS=1` to enable the web inspector.
+
+Package the app for the current platform:
+
+```sh
+npm run app:pack                      # dist/Loom.app with a Node runtime
+npm run app:pack -- --system-node     # no runtime; uses Node 22+ from the login shell
+npm run app:pack -- --node /path/to/node
+```
+
+The bundle contains the app files and production dependencies for this platform (about 10 MB), plus a Node runtime. The current `node` is copied when it is a standalone build. If it uses shared libraries from Homebrew or a Linux distribution, the packager downloads the official build of the same version from nodejs.org and checks it against `SHASUMS256.txt`. The bundle is not signed or notarized. A locally built copy opens normally. If you copy it to another Mac, Gatekeeper may block it. Open it from the Finder context menu, or build it on that Mac. Linux and Windows packaging creates a `dist/Loom-<platform>-<arch>/` folder with a launcher. That output has not been verified on those systems.
+
+If only the app is installed, run the CLI with its bundled Node:
+
+```sh
+/Applications/Loom.app/Contents/MacOS/node /Applications/Loom.app/Contents/Resources/app/src/cli.mjs list
+```
+
+The icon source is `desktop/icon/loom.svg`. After you edit it, run `node desktop/icon/build.mjs` on macOS to regenerate the `.icns`, `.ico`, PNG, and favicon files.
+
 ### Use the workspace
 
 - Open a shell, SSH alias, or UART port. Connect to SSH through the host OpenSSH config with its usual known-hosts and authentication rules. For UART enter the OS device path or COM port and baud rate.

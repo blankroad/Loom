@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Loom app icon, original design (candidate A): an orange shell prompt and a cream L drawn as two
+       threads that pass over and under each other like a weave. macOS grid: 824 px tile, 100 px margin.
+       Source of truth for desktop/icon/build.mjs (PNG, .icns, .ico, favicon). -->
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#392952"/>
+      <stop offset="1" stop-color="#181429"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ink)"/>
+  <g fill="none" stroke-width="112" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#FF8855" d="M530 420 662 486 246 694"/>
+    <path stroke="#FFF1D6" d="M394 248V634Q394 736 496 736H766"/>
+    <path stroke="#FF8855" d="M246 278 526 418"/>
+  </g>
+</svg>

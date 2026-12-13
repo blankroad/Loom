@@ -12,6 +12,8 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "app": "node desktop/main.mjs",
+    "app:pack": "node desktop/pack.mjs",
     "team": "node scripts/loom-team.mjs",
     "test": "node --test --test-concurrency=1 \"test/backend*.test.mjs\" \"test/eth.*.test.mjs\" \"web/test/*.test.mjs\""
   },
@@ -20,5 +22,8 @@
     "@xterm/xterm": "^6.0.0",
     "node-pty": "1.1.0",
     "serialport": "^13.0.0"
+  },
+  "optionalDependencies": {
+    "@webviewjs/webview": "0.6.0"
   }
 }
