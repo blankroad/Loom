@@ -1,0 +1,82 @@
+# Terminal panes, input ownership and jobs
+
+This page covers shell, SSH, UART and CAN panes, how the input lease works, what happens on reconnect, and how to get notified when a job exits. For Ethernet panes see [eth.md](eth.md). For flags see [cli.md](cli.md).
+
+## Contents
+
+- [Pane kinds](#pane-kinds)
+- [Input lease](#input-lease)
+- [Observing](#observing)
+- [Reconnects](#reconnects)
+- [CAN panes](#can-panes)
+- [Groups and tabs](#groups-and-tabs)
+- [Job runner](#job-runner)
+
+## Pane kinds
+
+| Kind | Opens | Input | Ends when |
+|---|---|---|---|
+| `shell` | Linux: the account shell. macOS: the configured login shell. Windows: PowerShell | Lease (`take`) | The shell exits. `list` shows `exited(CODE)` |
+| `ssh` | `ssh -- HOST` through the user's OpenSSH config, keys and known hosts | Lease | The SSH transport is lost. The local session then ends |
+| `uart` | The serial device on the Loom host at `--baud` (default 115200) | Lease (bounded 64 KiB transmit queue) | It disconnects. See [Reconnects](#reconnects) |
+| `can` | `candump` on a Linux SocketCAN interface, or the simulator | Never. Read-only | The capture tool exits |
+| `eth` | tcpdump/dumpcap, a pcap file, or the simulator | Never. Read-only | The capture ends, or a file finishes replaying |
+
+Status values: `starting`, `running`, `exited`, `error`. A pane that fails to start shows `error`, and its output has a `[loom] cannot start …` line.
+
+Pick the pane by the target. Local builds go in `shell`. A remote device's own toolchain or service goes in `ssh`. Bootloader and console work goes in `uart`. Run builds, flashes and device tests in one of these visible panes so the user sees the output in the terminal that runs the command.
+
+## Input lease
+
+The lease belongs to exactly one principal at a time: the user, or one agent. Each change bumps a `generation`, and every `send`/`run` is checked against the lease you hold.
+
+- **The user always wins.** A user take preempts an agent. An agent never takes input from the user or from another agent.
+- **Dirty after user typing.** If the user typed in the pane, `dirty` is true and agents can't `take` until the user releases it as ready in the UI. That step confirms the prompt or device state. Only the user can mark a pane ready.
+- **Draining.** If input accepted earlier is still queued because the program hasn't read it yet, ownership changes are refused with `draining` (exit 3). Retry after a short pause.
+- **Lease changes drop queued input.** On UART, bytes not yet sent are dropped at the next 256-byte chunk once the lease or connection changes. Nothing is retried.
+- **Finish cleanly.** `release` right after your input is done. If the program is still running, leave it running. Your lease only controls typing.
+
+If `take` returns exit 3, keep observing with `read`/`watch` and tell the user who holds input. Don't loop on `take`.
+
+## Observing
+
+- `watch ID …` sets the list of panes you observe. The UI shows it next to your name. It is separate from input. Clear it with a bare `watch` when you hand off.
+- `read ID` returns retained output and prints the next cursor on stderr. Pass that cursor next time to get only new output. `--cursor end` skips history. Old output beyond the retention limit (`LOOM_RETAIN`) is dropped, and `read` warns if your cursor fell behind.
+- `read ID --until TEXT --cursor end` is the way to wait for a prompt, a log line or a frame. Exit 4 means it timed out or the pane ended. Treat that as unconfirmed.
+
+## Reconnects
+
+| Transport | Behavior | What you do |
+|---|---|---|
+| SSH | A lost connection ends the pane. Loom doesn't reconnect | Reopen it explicitly with `open ssh ALIAS`. If the device supports a remote multiplexer (tmux/screen), use it to reattach to a surviving workload |
+| UART | If the device was opened with a known USB serial number and the same device returns at the same path within 10 s, it reopens silently. Otherwise the pane goes to `error` and the user reopens it | After `[loom] serial port … reopened; take input again`, `take` again. The lease was invalidated |
+| Shell | No reconnect | Open a new shell if needed |
+
+Never replay earlier input automatically after a reconnect. Check the prompt or device state first, then type again if the task still requires it. A UART reconnect also clears ownership, so someone can take input on the reopened device.
+
+## CAN panes
+
+- `open can sim` (or no target) produces the synthetic periodic frame `sim 310#…` on every host, with no rights needed.
+- `open can can0` needs Linux, an already configured SocketCAN interface, and `candump` from can-utils on the Loom host. On other OSes it fails with `Live CAN requires a Linux SocketCAN host; use sim here`.
+- Lines follow `candump -L` format: `(seconds) IFACE ID#DATA`.
+- `watch` and `read` work as on any pane. `take`, `send` and `run` are refused. Loom never sends frames or changes the interface. For a long capture, redirect `read ID --follow` to a file while it runs.
+
+## Groups and tabs
+
+`open … --group LABEL` places the pane in that task's tab in the UI. Labels are trimmed and limited to 64 characters. If you don't pass `--group`, the CLI uses `LOOM_PANE_GROUP`, which an allocator worker receives with its task group. Pass `--group ""` for no group. Groups are optional for standalone use.
+
+## Job runner
+
+Use [`scripts/loom-job.mjs`](../../../../scripts/loom-job.mjs) when a job's exit status should be delivered to a named Herdr agent. Full setup is in the [README](../../../../README.md#notify-an-agent-when-a-job-finishes).
+
+```sh
+node scripts/loom-job.mjs dispatch --watch          # one local terminal, foreground, Ctrl+C to stop
+node scripts/loom-job.mjs run --session loom --agent reviewer --pane 3 -- node --test test/backend.api.test.mjs
+node scripts/loom-job.mjs list
+node scripts/loom-job.mjs ack JOB_ID                # the receiving agent acknowledges
+```
+
+- Run `run` in a visible local shell pane from the project root. The output stays in that pane. The runner records the real exit status: 127 not found, 126 not executable, 125 couldn't start or bind, 128+N for signal N.
+- `run` takes an executable plus its arguments, not a shell line. Pass `bash -c '…'` or `pwsh -Command …` explicitly for pipelines or built-ins.
+- For remote or serial work, register a local executable that drives the device and returns a meaningful exit status, such as an `ssh` command or a serial test script. Output from interactive SSH and UART panes is for observation only and produces no job result.
+- Use the same `LOOM_JOBS_DIR` (default `.loom/jobs`) for the runner, the dispatcher and the receiver if their working directories differ.
