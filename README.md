@@ -20,6 +20,7 @@ node src/cli.mjs read 1
 node src/cli.mjs take 1
 node src/cli.mjs run 1 "printf 'LOOM_%s\\n' DONE" --expect LOOM_DONE
 node src/cli.mjs release 1
+node src/cli.mjs search 1 --literal LOOM_DONE --context 1
 ```
 
 Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The example command uses a POSIX shell. On PowerShell, use `Write-Output ('LOOM_' + 'DONE')`. Run `node src/cli.mjs --help` for available commands.
@@ -69,6 +70,18 @@ The icon source is `desktop/icon/loom.svg`. After you edit it, run `node desktop
 Build, flash, and device-test output appears in the same foreground terminal that executes the command.
 
 Terminal panes bundle [JetBrainsMono Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1) for Powerline separators and Nerd Font icons. The fonts are converted to WOFF2 and distributed with the [SIL Open Font License](web/fonts/OFL.txt).
+
+### Search a pane's output
+
+`search` finds complete lines in one pane's retained output without taking input. It fixes the end of output when it starts, so output that arrives meanwhile is not searched. Matching and output use plain text, with terminal escape sequences and CR removed, like `read`. `--raw` shows the original line. Results give each line's cursor range in the original output, and report what could not be checked: output already trimmed from retention, a partial line at either end, or a line over 65536 characters.
+
+```sh
+node src/cli.mjs search 3 --literal "boot complete" --count
+node src/cli.mjs search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json
+node src/cli.mjs search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json --resume TOKEN
+```
+
+The default is a case-sensitive fixed string. `--regex` takes Rust `regex` syntax and runs in linear time. `--json` returns the scanned ranges, `gaps`, the `unscanned` rest and a `next` token. A page stops after the match limit, 15 s of scanning, or 4 MiB of output. A `--regex` check that runs over 1 s on one line is stopped, and that line is reported as a `regex_timeout` gap. Repeat the same pattern and options with `--resume TOKEN` to continue up to the same end. A token is valid only for the same pane run. After a server restart, or for a closed pane, it is refused. Exit 0 means the search ran. Check `count` and `complete`.
 
 ### Observe CAN traffic
 

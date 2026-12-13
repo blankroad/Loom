@@ -44,6 +44,18 @@ Commands
                                       Print output until TEXT appears (default timeout 30 s; exit 4
                                       on timeout or if the pane ends first). Use --cursor end to
                                       wait only for new output, e.g. a DoIP response row.
+  search <id> (--literal TEXT | --regex RE) [-i|--ignore-case] [--from N] [--context N]
+         [--limit N] [--count] [--raw] [--json] [--resume TOKEN]
+                                      Search complete lines of retained output up to the end at
+                                      the start of the search, without taking input. Prints
+                                      "CURSOR:text" (context "CURSOR-text", groups split by "--")
+                                      as plain text; --raw shows the original line, escaped.
+                                      stderr gets the range scanned, matches, unverified gaps
+                                      (trimmed, partial_line, line_too_long, regex_timeout), what is
+                                      unscanned and the resume token. --regex uses Rust regex
+                                      syntax; a line whose check runs over 1 s is a regex_timeout
+                                      gap. --context 0-10, --limit 1-1000 (default 100). Exit 0
+                                      whether or not anything matched; check count and complete.
   eth list <id|file> [--display FILTER] [--decode-as RULES] [--max N]
                                       Decode an ETH pane's recording (by pane ID) or any pcap/pcapng
                                       file: the latest N rows (default 100, at most 1000).
@@ -108,7 +120,7 @@ export function stripAnsi(text) {
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
 }
 
-function parse(argv) {
+function parse(argv, { lenient = false } = {}) {
   const positional = [];
   const flags = {};
   const valued = new Set(['cursor', 'wait', 'baud', 'expect', 'timeout', 'key', 'cols', 'rows', 'group', 'filter', 'display', 'decode-as', 'until', 'max', 'by', 'out']);
@@ -119,10 +131,39 @@ function parse(argv) {
       const [name, inline] = arg.slice(2).split(/=(.*)/s, 2);
       if (valued.has(name)) {
         const value = inline ?? argv[++i];
-        if (value === undefined) throw new CliError('--' + name + ' needs a value', 2);
+        if (value === undefined && !lenient) throw new CliError('--' + name + ' needs a value', 2);
         flags[name] = value;
       } else flags[name] = true;
     } else positional.push(arg);
+  }
+  return { positional, flags };
+}
+
+const SEARCH_VALUED = ['literal', 'regex', 'from', 'context', 'limit', 'resume'];
+const SEARCH_SWITCHES = ['ignore-case', 'count', 'json', 'raw', 'help'];
+
+// search has its own options only: the word after a valued option is its value even when it
+// looks like an option (--literal --cursor finds "--cursor"), and anything else is refused.
+function parseSearch(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') { positional.push(...argv.slice(i + 1)); break; }
+    if (arg.startsWith('--') && arg.length > 2) {
+      const [name, inline] = arg.slice(2).split(/=(.*)/s, 2);
+      if (SEARCH_VALUED.includes(name)) {
+        const value = inline ?? argv[++i];
+        if (value === undefined) throw new CliError('--' + name + ' needs a value', 2);
+        if (name in flags) throw new CliError('--' + name + ' is given twice', 2);
+        flags[name] = value;
+      } else if (SEARCH_SWITCHES.includes(name)) {
+        if (inline !== undefined) throw new CliError('--' + name + ' takes no value', 2);
+        flags[name] = true;
+      } else throw new CliError('Unknown search option --' + name + '; run loom --help', 2);
+    } else if (arg === '-i') flags['ignore-case'] = true;
+    else if (/^-./.test(arg)) throw new CliError('Unknown search option ' + arg + '; run loom --help', 2);
+    else positional.push(arg);
   }
   return { positional, flags };
 }
@@ -196,6 +237,106 @@ async function eth([sub, source, ...more], flags, capturePath, { stdout }) {
     if (error instanceof CliError) throw error;
     throw new CliError(error.message, error.status === 400 ? 2 : 1);
   }
+  return 0;
+}
+
+// ---- loom search: line search over one pane run (src/search.mjs) ----------------------------
+
+function bounded(text, name, low, high, fallback) {
+  const value = integer(text === true ? '' : text, name) ?? fallback;
+  if (value < low || value > high) throw new CliError(name + ' must be ' + low + '-' + high, 2);
+  return value;
+}
+
+async function search(rest, flags, call, { stdout, stderr }) {
+  const lib = await import('./search.mjs');
+  if (rest.length !== 1) throw new CliError('search <id> (--literal TEXT | --regex RE) [options]', 2);
+  const pane = id(rest[0]);
+  const kinds = ['literal', 'regex'].filter(kind => flags[kind] !== undefined);
+  if (kinds.length !== 1) throw new CliError('search needs exactly one of --literal TEXT or --regex RE', 2);
+  const kind = kinds[0];
+  const pattern = flags[kind];
+  const ignoreCase = flags['ignore-case'] === true;
+  const context = bounded(flags.context, '--context', 0, lib.CONTEXT_MAX, 0);
+  const limit = bounded(flags.limit, '--limit', 1, lib.LIMIT_MAX, lib.LIMIT_DEFAULT);
+  const count = flags.count === true;
+  const raw = flags.raw === true;
+  let test;
+  try { test = lib.compilePattern({ kind, pattern, ignoreCase }); }
+  catch (error) { throw new CliError(error.message, error.code ?? 2); }
+  const hash = lib.patternHash(kind, pattern);
+
+  let token = null;
+  if (flags.resume !== undefined) {
+    if (flags.from !== undefined) throw new CliError('--resume continues where the token says; drop --from', 2);
+    try { token = lib.decodeToken(flags.resume); } catch (error) { throw new CliError(error.message, 2); }
+    if (token.pane !== pane) throw new CliError('--resume belongs to pane ' + token.pane + ', not ' + pane, 2);
+    if (token.kind !== kind || token.hash !== hash || token.ignoreCase !== ignoreCase || token.context !== context
+      || token.count !== count) {
+      throw new CliError('--resume belongs to a different pattern or options; repeat the same --' + token.kind
+        + ', -i, --context and --count', 2);
+    }
+  }
+  const from0 = token ? null : integer(flags.from, '--from') ?? 0;
+
+  // The pane list names the run; every output reply after it must carry the same run, so the
+  // end, the range checks and every page belong to that one run.
+  const startup = AbortSignal.timeout(lib.TIME_BUDGET_MS);
+  const record = (await call('/panes', { signal: startup, strict: true })).panes?.find(entry => entry.id === pane);
+  if (!record) throw new CliError('No pane ' + pane);
+  const run = record.run;
+  if (typeof run !== 'string') throw new CliError('Pane ' + pane + ' has no run ID; update the Loom server');
+  const changed = () => new CliError('Pane ' + pane + ' run changed; ' + (token ? 'the --resume token is for an earlier run'
+    : 'search again'));
+  if (token && token.run !== run) throw changed();
+  const head = await call('/panes/' + pane + '/output?cursor=end', { signal: startup, strict: true });
+  if (head.run !== run) throw changed();
+  let from;
+  let end;
+  if (token) {
+    if (head.cursor < token.end) throw changed();
+    ({ end, next: from } = token);
+  } else {
+    end = head.cursor;
+    from = from0;
+    if (from > end) throw new CliError('--from ' + from + ' is past the end of output (' + end + ')', 2);
+  }
+  const readPage = async (cursor, signal) => {
+    const reply = await call('/panes/' + pane + '/output?cursor=' + cursor, { signal, strict: true });
+    if (reply.run !== run) throw new lib.SearchError('Pane ' + pane + ' run changed during the search', 1);
+    return reply;
+  };
+  // REPORT_MAX bounds the whole stdout: the scan gets what is left after the largest possible
+  // outer object (every field at its widest, the longest token for this run and pattern).
+  const widest = Number.MAX_SAFE_INTEGER;
+  const longest = lib.encodeToken({ pane, run, end: widest, next: widest, contextFrom: widest, lineStart: false, kind, hash,
+    ignoreCase, context, count });
+  const outer = Buffer.byteLength(lib.safeJson({ pane, run, pattern: { kind, ignoreCase }, requested: { from: widest, end: widest },
+    scanned: [], gaps: [], unscanned: { from: widest, to: widest, reason: 'output' }, count: widest, complete: false, stalled: false,
+    matches: [], next: longest })) + 1;
+  // --regex runs in a worker thread, so one slow line can be cut off (regex_timeout).
+  const judge = kind === 'regex' ? lib.regexJudge({ pattern, ignoreCase }) : null;
+  let found;
+  try {
+    found = await lib.searchOutput({ readPage, from, end, test, judge, context, limit, count, raw,
+      reportMax: lib.REPORT_MAX - outer, resume: token ? { contextFrom: token.contextFrom, lineStart: token.lineStart } : null });
+  } catch (error) {
+    if (error instanceof lib.SearchError) throw new CliError(error.message, error.code);
+    throw error;
+  } finally {
+    await judge?.close();
+  }
+  const next = found.next ? lib.encodeToken({ pane, run, end, ...found.next, kind, hash, ignoreCase, context, count }) : null;
+  const result = {
+    pane, run, pattern: { kind, ignoreCase }, requested: { from, end }, scanned: found.scanned, gaps: found.gaps,
+    unscanned: found.unscanned, count: found.count, complete: !found.gaps.length && !found.unscanned,
+    // The page ended without moving: `next` resumes at requested.from.
+    stalled: found.next !== null && found.next.next === from, matches: found.matches, next,
+  };
+  if (flags.json) stdout.write(lib.safeJson(result) + '\n');
+  else if (count) stdout.write(result.count + '\n');
+  else if (found.matches.length) stdout.write(lib.formatMatches(found.matches, { raw }).join('\n') + '\n');
+  if (!flags.json) stderr.write(lib.summarize(result) + '\n');
   return 0;
 }
 
@@ -366,7 +507,9 @@ async function up(flags, { env, stdout, stderr, launch = spawn }) {
 }
 
 export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin } = {}) {
-  const { positional, flags } = parse(argv);
+  // Find the command without failing first, so search's values are never read as other
+  // commands' options; every other command parses exactly as before.
+  const { positional, flags } = parse(argv, { lenient: true }).positional[0] === 'search' ? parseSearch(argv) : parse(argv);
   const [command, ...rest] = positional;
   if (!command || flags.help || command === 'help') {
     stdout.write(HELP + '\n');
@@ -378,18 +521,27 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
   }
   const { url, token } = connection(env);
 
-  async function call(path, { method = 'GET', body } = {}) {
+  // strict: a reply whose body cannot be read is an error (search), not an empty object.
+  async function call(path, { method = 'GET', body, signal, strict = false } = {}) {
     let reply;
+    const late = () => new CliError('Loom at ' + url + ' did not answer in time', 1);
     try {
       reply = await fetch(url + '/api' + path, {
-        method, redirect: 'error',
+        method, redirect: 'error', signal,
         headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
         body: body && JSON.stringify(body),
       });
     } catch (error) {
+      if (signal?.aborted) throw late();
       throw new CliError('Cannot reach Loom at ' + url + ': ' + (error.cause?.code || error.message));
     }
-    const value = await reply.json().catch(() => ({}));
+    let value;
+    try { value = await reply.json(); } catch (error) {
+      if (signal?.aborted) throw late();
+      if (strict) throw new CliError('Cannot read the reply from Loom at ' + url + ': ' + (error.cause?.code || error.message));
+      value = {};
+    }
+    if (signal?.aborted) throw late();
     if (!reply.ok) throw new CliError(value.error || 'HTTP ' + reply.status, reply.status === 409 ? 3 : 1);
     return value;
   }
@@ -567,6 +719,8 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
     case 'close':
       await call('/panes/' + id(rest[0]), { method: 'DELETE' });
       return 0;
+    case 'search':
+      return search(rest, flags, call, { stdout, stderr });
     default:
       throw new CliError('Unknown command ' + command + '; run loom --help', 2);
   }

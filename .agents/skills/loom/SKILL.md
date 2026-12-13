@@ -29,6 +29,7 @@ node src/cli.mjs list      # id  kind  status  input:OWNER  by:CREATOR  watched:
 | Serial console, bootloader, device shell | `uart` | `open uart /dev/tty… [--baud N]`, then `take`/`send`/`run` |
 | Watch output without typing | any | `watch ID …` and `read ID [--cursor N\|end] [--wait MS]` |
 | Wait for a specific line | any | `read ID --cursor end --until TEXT --timeout S` |
+| Find lines already printed | any | `search ID --literal TEXT\|--regex RE [-i] [--context N] [--count] [--json] [--raw]`, page with `--resume NEXT`. Plain text like `read`. Exit 0 even with no match. Trust a 0 only when `complete` is true |
 | Watch CAN frames | `can` (read-only) | `open can can0` (Linux SocketCAN) or `open can sim` |
 | Watch DoIP/UDS/SOME-IP traffic | `eth` (read-only) | `open eth IFACE [--filter BPF] [--display FILTER]`, `open eth sim`, `open eth file:/abs.pcapng` |
 | Analyze recorded packets | `eth` pane or file | `eth list\|show\|stats\|export ID-or-FILE` |
@@ -77,8 +78,8 @@ node src/cli.mjs eth show 5 42 --hex
 | Exit | Meaning | Respond |
 |---|---|---|
 | 0 | Success | Check the output for the marker you expected |
-| 1 | Error: no server or token, `up` could not start or reuse Loom, unknown pane, transport error, rejected `open` target, unreadable capture, or `take` on a capture pane | Read the message and fix the target or ask the user. Don't loop |
-| 2 | Usage: bad flag, missing argument, non-loopback `LOOM_URL`, bad display filter (message gives the offset) | Fix the command, see [cli.md](references/cli.md) |
+| 1 | Error: no server or token, `up` could not start or reuse Loom, unknown pane, transport error, rejected `open` target, unreadable capture, `take` on a capture pane, or `search` "run changed" (server restarted, or the token is for an earlier run) or a lost connection | Read the message and fix the target or ask the user. Don't loop |
+| 2 | Usage: bad flag, missing argument, non-loopback `LOOM_URL`, bad display filter (message gives the offset), unknown `search` option or bad pattern, `--from` past the end, or a `--resume` token for another pattern or options | Fix the command, see [cli.md](references/cli.md) |
 | 3 | Input owned by the user or another agent, not taken, a capture pane, or `draining` | Observe and report. On `draining`, retry `take` shortly |
 | 4 | `--until` or `--expect` timed out, the pane ended first, or `up` waited past `--timeout` | Read the pane, then decide. A timeout is not a success |
 

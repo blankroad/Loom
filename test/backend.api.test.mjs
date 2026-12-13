@@ -35,7 +35,9 @@ test('a generated agent token goes to a 0600 session file that is removed on shu
   if (!windows) assert.equal(statSync(file).mode & 0o777, 0o600);
   const { panes } = await loom.api('/panes', { role: session.agentToken });
   assert.equal(panes.length, 1, 'the default shell opened once');
-  assert.deepEqual({ ...panes[0], generation: 0 }, {
+  const { run, ...view } = panes[0];
+  assert.match(run, /^[0-9a-f]{16}-1$/, 'server instance plus pane ID names the pane run');
+  assert.deepEqual({ ...view, generation: 0 }, {
     id: 1, kind: 'shell', title: 'shell', group: null, owner: null, ownerAgent: null,
     generation: 0, dirty: false, inputRevision: 0, createdBy: 'human', createdByAgent: null,
     watched: false, watchingAgents: [], status: 'running', exitCode: null,
@@ -199,7 +201,7 @@ test('output cursor: retained reads, head cursor, long poll and resets', async c
   const all = await loom.api('/panes/' + id + '/output?cursor=0');
   assert.equal(all.reset, false);
   const head = await loom.api('/panes/' + id + '/output?cursor=end');
-  assert.deepEqual(head, { cursor: all.cursor, reset: false, data: '' });
+  assert.deepEqual(head, { cursor: all.cursor, reset: false, data: '', run: (await loom.pane(id)).run });
   const future = await loom.api('/panes/' + id + '/output?cursor=' + (all.cursor + 1000));
   assert.equal(future.reset, true);
   const started = Date.now();

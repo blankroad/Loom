@@ -150,6 +150,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
         workspace.get(id); // closed meanwhile: 404
       }
       const output = pane.output.read(cursor, MAX_READ);
+      output.run = pane.run; // which pane run the cursor belongs to (loom search checks every page)
       if (ended() && output.cursor === pane.output.end) output.done = true;
       return send(res, 200, output);
     }

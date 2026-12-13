@@ -6,6 +6,7 @@
 // watches) and add the agent IDs (ownerAgent, createdByAgent, watchingAgents) and the
 // optional group label set when the pane is opened.
 
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
 import { OutputBuffer } from './output.mjs';
@@ -56,6 +57,9 @@ export class Workspace {
   #panes = new Map();
   #nextId = 1;
   #watching = new Map(); // agent ID -> Set of pane IDs
+  // Pane IDs are never reused within one server, so this instance prefix plus the ID names one
+  // pane run: a restarted server that hands out the same number gets a different run.
+  #instance = randomBytes(8).toString('hex');
 
   constructor({ retain, maxPanes = DEFAULT_MAX_PANES, transports = {}, captureDir = null } = {}) {
     this.retain = retain;
@@ -88,7 +92,7 @@ export class Workspace {
   view(pane) {
     const watchingAgents = this.watchers(pane.id);
     return {
-      id: pane.id, kind: pane.kind, title: pane.title, group: pane.group,
+      id: pane.id, run: pane.run, kind: pane.kind, title: pane.title, group: pane.group,
       owner: pane.ownership.owner, ownerAgent: pane.ownership.ownerAgent,
       generation: pane.ownership.generation, dirty: pane.ownership.dirty, inputRevision: pane.ownership.inputRevision,
       createdBy: roleOf(pane.createdBy), createdByAgent: pane.createdBy === 'human' ? null : pane.createdBy,
@@ -143,7 +147,7 @@ export class Workspace {
       title = [source, filter, spec.display && 'Y: ' + spec.display].filter(Boolean).join(' · ');
     }
     const pane = {
-      id: this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
+      id: this.#nextId, run: this.#instance + '-' + this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
       output: new OutputBuffer(this.retain), ownership: new Ownership(), session: null, cols, rows,
     };
     this.#panes.set(pane.id, pane);
