@@ -23,9 +23,29 @@ Commands
                                       pane's project or task label at creation.
   open can [interface|sim] [--group LABEL]
                                       Open read-only SocketCAN capture (default: simulation).
+  open eth [interface|sim|file:PATH] [--filter BPF] [--display FILTER] [--decode-as RULES]
+                                      Open a read-only Ethernet pane decoded by Loom (Ethernet, IP,
+                                      TCP/UDP, DoIP, UDS, SOME/IP). Default: simulation. An interface
+                                      is captured with tcpdump or dumpcap and recorded as pcapng
+                                      ("capture" in list --json); file: replays a pcap/pcapng file.
+                                      --filter: libpcap capture filter, e.g. "udp port 13400".
+                                      --display: display filter, e.g. "uds.sid == 0x22".
+                                      --decode-as: udp:PORT=doip|someip or tcp:..., comma-separated.
   read <id> [--cursor N|end] [--wait MS] [--follow] [--raw] [--json]
                                       Print retained output, or output after cursor N.
                                       The next cursor goes to stderr as "cursor: N".
+  read <id> --until TEXT [--cursor N|end] [--timeout S]
+                                      Print output until TEXT appears (default timeout 30 s; exit 4
+                                      on timeout or if the pane ends first). Use --cursor end to
+                                      wait only for new output, e.g. a DoIP response row.
+  eth list <id|file> [--display FILTER] [--decode-as RULES] [--max N]
+                                      Decode an ETH pane's recording (by pane ID) or any pcap/pcapng
+                                      file: the latest N rows (default 100, at most 1000).
+  eth show <id|file> <packet> [--hex] [--json] [--decode-as RULES]
+                                      One packet as a protocol tree (or decoded JSON).
+  eth stats <id|file> [--by proto|conv] [--display FILTER] [--decode-as RULES]
+  eth export <id|file> --out NEW.pcapng [--display FILTER] [--decode-as RULES]
+                                      eth commands decode in this process; a file needs no server.
   watch [<id> ...]                    Set this agent's observed panes (no IDs clears its list);
                                       other agents' lists are unchanged
   take <id>                           Take input. Refused while the user or another agent owns
@@ -83,7 +103,7 @@ export function stripAnsi(text) {
 function parse(argv) {
   const positional = [];
   const flags = {};
-  const valued = new Set(['cursor', 'wait', 'baud', 'expect', 'timeout', 'key', 'cols', 'rows', 'group']);
+  const valued = new Set(['cursor', 'wait', 'baud', 'expect', 'timeout', 'key', 'cols', 'rows', 'group', 'filter', 'display', 'decode-as', 'until', 'max', 'by', 'out']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') { positional.push(...argv.slice(i + 1)); break; }
@@ -133,12 +153,53 @@ function integer(text, name) {
   return Number(text);
 }
 
+const ETH_USAGE = 'eth list|show|stats|export <id|file> …';
+
+/** `loom eth …`: decode a capture file in this process. `capturePath(id)` resolves a pane's recording. */
+async function eth([sub, source, ...more], flags, capturePath, { stdout }) {
+  if (!['list', 'show', 'stats', 'export'].includes(sub) || !source) throw new CliError(ETH_USAGE, 2);
+  const analyze = await import('./eth/analyze.mjs');
+  let path = source;
+  if (/^[1-9][0-9]*$/.test(source)) {
+    if (!capturePath) throw new CliError('A pane ID needs the Loom server', 2);
+    path = await capturePath(Number(source));
+  }
+  let capture;
+  try { capture = analyze.readCapture(path); }
+  catch (error) { throw new CliError('Cannot read ' + path + ': ' + error.message); }
+  const options = { display: flags.display, decodeAs: flags['decode-as'] ? String(flags['decode-as']).split(',') : [] };
+  const print = lines => stdout.write(lines.join('\n') + '\n');
+  try {
+    if (sub === 'list') {
+      const max = integer(flags.max, '--max') ?? analyze.LIST_DEFAULT;
+      if (max < 1 || max > analyze.LIST_MAX) throw new CliError('--max is 1..' + analyze.LIST_MAX, 2);
+      print(analyze.listRows(capture, { ...options, max }));
+    } else if (sub === 'show') {
+      const number = id(more[0]);
+      print(analyze.showPacket(capture, number, { decodeAs: options.decodeAs, hex: !!flags.hex, json: !!flags.json }));
+    } else if (sub === 'stats') {
+      print(analyze.stats(capture, { ...options, by: flags.by ?? 'proto' }));
+    } else {
+      if (!flags.out || flags.out === true) throw new CliError('eth export needs --out NEW.pcapng', 2);
+      const count = analyze.exportPackets(capture, flags.out, options);
+      stdout.write(count + ' packets written to ' + flags.out + '\n');
+    }
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    throw new CliError(error.message, error.status === 400 ? 2 : 1);
+  }
+  return 0;
+}
+
 export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin } = {}) {
   const { positional, flags } = parse(argv);
   const [command, ...rest] = positional;
   if (!command || flags.help || command === 'help') {
     stdout.write(HELP + '\n');
     return command || flags.help ? 0 : 2;
+  }
+  if (command === 'eth' && rest[1] !== undefined && !/^[1-9][0-9]*$/.test(rest[1])) {
+    return eth(rest, flags, null, { stdout, stderr }); // a file: no server needed
   }
   const { url, token } = connection(env);
 
@@ -169,7 +230,7 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
   async function lease(pane) {
     const record = (await call('/panes')).panes?.find(entry => entry.id === pane);
     if (!record) throw new CliError('No pane ' + pane);
-    if (record.kind === 'can') throw new CliError('CAN capture is read-only', 3);
+    if (['can', 'eth'].includes(record.kind)) throw new CliError(record.kind.toUpperCase() + ' capture is read-only', 3);
     if (record.owner === 'human') throw new CliError('The user owns input on pane ' + pane + '; keep observing', 3);
     if (record.owner !== 'agent') throw new CliError('Take input on pane ' + pane + ' first', 3);
     const agent = await self();
@@ -200,19 +261,55 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
     }
     case 'open': {
       const [kind, target] = rest;
-      if (!['shell', 'ssh', 'uart', 'can'].includes(kind)) throw new CliError('open shell | ssh <host> | uart <device> | can [interface|sim]', 2);
+      if (!['shell', 'ssh', 'uart', 'can', 'eth'].includes(kind)) {
+        throw new CliError('open shell | ssh <host> | uart <device> | can [interface|sim] | eth [interface|sim]', 2);
+      }
+      for (const flag of ['filter', 'display', 'decode-as']) {
+        if (flags[flag] !== undefined && kind !== 'eth') throw new CliError('--' + flag + ' applies to open eth', 2);
+      }
       if (['ssh', 'uart'].includes(kind) && !target) throw new CliError('open ' + kind + ' needs a target', 2);
       const body = { kind, target: kind === 'shell' ? undefined : target, baudRate: integer(flags.baud, '--baud'),
-        cols: integer(flags.cols, '--cols'), rows: integer(flags.rows, '--rows'),
+        cols: integer(flags.cols, '--cols'), rows: integer(flags.rows, '--rows'), filter: flags.filter,
+        display: flags.display, decodeAs: flags['decode-as'],
         // An explicit --group (even empty, for no group) wins over the broker's LOOM_PANE_GROUP.
         group: flags.group !== undefined ? flags.group : env.LOOM_PANE_GROUP || undefined };
       const { pane } = await call('/panes', { method: 'POST', body });
       stdout.write(flags.json ? JSON.stringify(pane) + '\n' : pane.id + '\n');
       return 0;
     }
+    case 'eth':
+      return eth(rest, flags, async pane => {
+        const record = (await call('/panes')).panes?.find(entry => entry.id === pane);
+        if (!record) throw new CliError('No pane ' + pane);
+        if (record.kind !== 'eth' || !record.capture) throw new CliError('Pane ' + pane + ' has no Ethernet recording', 2);
+        return record.capture;
+      }, { stdout, stderr });
     case 'read': {
       const pane = id(rest[0]);
       let cursor = flags.cursor === 'end' ? 'end' : integer(flags.cursor, '--cursor') ?? 0;
+      if (flags.until !== undefined) {
+        if (flags.until === '' || flags.follow) throw new CliError('--until needs TEXT and replaces --follow', 2);
+        const deadline = Date.now() + (integer(flags.timeout, '--timeout') ?? 30) * 1000;
+        let window = '';
+        for (;;) {
+          const left = deadline - Date.now();
+          if (left <= 0) break;
+          const reply = await call('/panes/' + pane + '/output?cursor=' + cursor + '&wait=' + Math.min(25_000, left));
+          show(reply.data);
+          cursor = reply.cursor;
+          window = (window + stripAnsi(reply.data)).slice(-(RUN_WINDOW + flags.until.length));
+          if (window.includes(flags.until)) {
+            stderr.write('cursor: ' + cursor + '\n');
+            return 0;
+          }
+          if (reply.done) {
+            stderr.write('cursor: ' + cursor + '\n');
+            throw new CliError('Pane ' + pane + ' ended before "' + flags.until + '" appeared', 4);
+          }
+        }
+        stderr.write('cursor: ' + cursor + '\n');
+        throw new CliError('Timed out waiting for "' + flags.until + '"', 4);
+      }
       const wait = integer(flags.wait, '--wait') ?? 0;
       for (let first = true; first || flags.follow; first = false) {
         const reply = await call('/panes/' + pane + '/output?cursor=' + cursor + '&wait=' + (flags.follow ? 25_000 : wait));

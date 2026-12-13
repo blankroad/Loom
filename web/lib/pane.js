@@ -1,7 +1,8 @@
-// One pane: the same component for local shells, OpenSSH, UART and CAN. A thin header carries the
-// stable backend ID, kind, status, input owner, agent markers and a few controls; the body holds
+// One pane: the same component for local shells, OpenSSH, UART and CAN or Ethernet capture. A thin
+// header carries the stable backend ID, kind, status, input owner, agent markers and a few controls; the body holds
 // the xterm screen and, on demand, the full retained log in the same frame.
 
+import { CAPTURE_KINDS } from './api.js';
 import { epochStillValid, leaseEpoch } from './gesture.js';
 import { LogStore } from './logstore.js';
 import { LogView } from './logview.js';
@@ -9,7 +10,7 @@ import { InputQueue, OutputPoller } from './streams.js';
 import { creatorName, ownerName, watchersOf } from './tabs.js';
 import { TermView } from './termview.js';
 
-const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart', can: 'CAN' };
+const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart', can: 'CAN', eth: 'ETH' };
 
 const el = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
@@ -153,7 +154,8 @@ export class PaneView {
 
   renderHeader() {
     const { kind, title, owner, status, dirty } = this.info;
-    const readOnly = kind === 'can';
+    const readOnly = CAPTURE_KINDS.includes(kind);
+    const captureLabel = `Read-only ${KIND_LABEL[kind]} capture`;
     const watchers = watchersOf(this.info);
     const creator = creatorName(this.info);
     this.node.dataset.kind = kind;
@@ -178,13 +180,13 @@ export class PaneView {
     const label = ownerName(this.info) ?? 'free';
     this.ownerBtn.textContent = readOnly ? 'RX only' : '⌨ ' + label;
     this.ownerBtn.dataset.owner = owner ?? 'none';
-    this.ownerBtn.title = readOnly ? 'Read-only CAN capture'
+    this.ownerBtn.title = readOnly ? captureLabel
       : owner === 'human'
       ? 'You have keyboard input. Click to release (Ctrl+Shift+X).'
       : owner === 'agent'
         ? `${label === 'agent' ? 'The agent' : 'Agent ' + label} has keyboard input. Click to take over (Ctrl+Shift+X).`
         : 'Nobody has input. Keys are not sent until you take it: click or press Ctrl+Shift+X.';
-    this.ownerBtn.setAttribute('aria-label', readOnly ? 'Read-only CAN capture' : `Pane ${this.id} input: ${label}`);
+    this.ownerBtn.setAttribute('aria-label', readOnly ? captureLabel : `Pane ${this.id} input: ${label}`);
     this.ownerBtn.disabled = readOnly || status === 'exited' || status === 'error';
     this.term.setInputEnabled(owner === 'human');
     this.node.setAttribute('aria-label', `Pane ${this.id}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}, ${readOnly ? 'read-only capture' : 'input ' + label}`

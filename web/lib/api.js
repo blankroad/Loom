@@ -83,13 +83,27 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
   };
 }
 
+/** Read-only traffic capture panes: they display frames and never take input. */
+export const CAPTURE_KINDS = ['can', 'eth'];
+
 /** Client-side check before asking the backend; the backend validates again. */
 export function validateSpec(spec) {
   if (spec.kind === 'shell') return null;
   const target = String(spec.target ?? '').trim();
-  if (spec.kind === 'can') {
-    return !target || (/^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/.test(target) && target !== 'any')
-      ? null : 'Enter one SocketCAN interface (for example can0) or sim.';
+  if (CAPTURE_KINDS.includes(spec.kind)) {
+    const file = spec.kind === 'eth' && target.startsWith('file:');
+    if (file && !/^file:(\/|[A-Za-z]:[\\/])/.test(target)) return 'Give a capture file as file:/absolute/path.pcapng.';
+    if (target && !file && !(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/.test(target) && target !== 'any')) {
+      return spec.kind === 'can' ? 'Enter one SocketCAN interface (for example can0) or sim.'
+        : 'Enter one network interface (for example eth0 or en5) or sim.';
+    }
+    const filter = String(spec.filter ?? '').trim();
+    if (!filter) return null;
+    if ((target || 'sim') === 'sim' || file) return 'A capture filter applies to a live interface; use a display filter.';
+    if (filter.length > 256 || !/^[\x20-\x7e]+$/.test(filter) || filter.startsWith('-')) {
+      return 'Enter a capture filter such as "udp port 13400" (printable ASCII, not starting with "-").';
+    }
+    return null;
   }
   if (!target) return spec.kind === 'ssh' ? 'Enter an SSH host or config alias.' : 'Enter a serial port.';
   if (spec.kind === 'ssh') {

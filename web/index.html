@@ -26,8 +26,11 @@
         <option value="ssh">SSH</option>
         <option value="uart">UART</option>
         <option value="can">CAN</option>
+        <option value="eth">ETH</option>
       </select>
       <input id="target" autocomplete="off" spellcheck="false" hidden>
+      <input id="filter" autocomplete="off" spellcheck="false" placeholder="capture filter (optional)" aria-label="Capture filter, for example udp port 13400" maxlength="256" hidden>
+      <input id="display" autocomplete="off" spellcheck="false" placeholder="display filter (optional)" aria-label="Display filter, for example uds.sid == 0x22" maxlength="4096" hidden>
       <select id="baud" aria-label="Baud rate" hidden>
         <option>9600</option><option>19200</option><option>38400</option><option>57600</option>
         <option selected>115200</option><option>230400</option><option>460800</option><option>921600</option>

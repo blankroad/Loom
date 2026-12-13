@@ -6,13 +6,21 @@
 // watches) and add the agent IDs (ownerAgent, createdByAgent, watchingAgents) and the
 // optional group label set when the pane is opened.
 
+import { join } from 'node:path';
+
 import { OutputBuffer } from './output.mjs';
 import { Ownership } from './ownership.mjs';
 import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs';
 import { openUart, validateUart } from './transports/uart.mjs';
 import { openCan, validateCan } from './transports/can.mjs';
+import { openEth, validateEth } from './transports/eth.mjs';
 
-export const KINDS = ['shell', 'ssh', 'uart', 'can'];
+export const KINDS = ['shell', 'ssh', 'uart', 'can', 'eth'];
+// Capture panes display traffic and never take input.
+export const CAPTURE_KINDS = ['can', 'eth'];
+function refuseCaptureInput(pane) {
+  if (CAPTURE_KINDS.includes(pane.kind)) throw httpError(403, pane.kind.toUpperCase() + ' capture is read-only');
+}
 export const DEFAULT_MAX_PANES = 64;
 export const GROUP_MAX = 64;
 
@@ -49,8 +57,9 @@ export class Workspace {
   #nextId = 1;
   #watching = new Map(); // agent ID -> Set of pane IDs
 
-  constructor({ retain, maxPanes = DEFAULT_MAX_PANES, transports = {} } = {}) {
+  constructor({ retain, maxPanes = DEFAULT_MAX_PANES, transports = {}, captureDir = null } = {}) {
     this.retain = retain;
+    this.captureDir = captureDir;
     this.maxPanes = maxPanes;
     this.transports = {
       pty: transports.pty ?? openPty,
@@ -60,6 +69,7 @@ export class Workspace {
       uart: transports.uart ?? openUart,
       uartOptions: transports.uartOptions ?? {},
       can: transports.can ?? openCan,
+      eth: transports.eth ?? openEth,
     };
   }
 
@@ -83,7 +93,13 @@ export class Workspace {
       generation: pane.ownership.generation, dirty: pane.ownership.dirty, inputRevision: pane.ownership.inputRevision,
       createdBy: roleOf(pane.createdBy), createdByAgent: pane.createdBy === 'human' ? null : pane.createdBy,
       watched: watchingAgents.length > 0, watchingAgents, status: pane.status, exitCode: pane.exitCode,
-      ...(pane.kind === 'can' ? { target: pane.target } : {}),
+      ...(CAPTURE_KINDS.includes(pane.kind) ? { target: pane.target } : {}),
+      ...(pane.filter ? { filter: pane.filter } : {}),
+      ...(pane.eth ? {
+        ...(pane.eth.display ? { display: pane.eth.display } : {}),
+        ...(pane.eth.decodeAs.length ? { decodeAs: pane.eth.decodeAs } : {}),
+        ...(pane.eth.capture ? { capture: pane.eth.capture } : {}),
+      } : {}),
     };
   }
 
@@ -93,13 +109,20 @@ export class Workspace {
     return pane;
   }
 
-  open({ kind, target, baudRate, cols, rows, group } = {}, createdBy) {
-    if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh, uart or can');
+  open({ kind, target, baudRate, cols, rows, group, filter, display, decodeAs } = {}, createdBy) {
+    if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh, uart, can or eth');
     group = normalizeGroup(group);
     if (this.#panes.size >= this.maxPanes) throw httpError(429, 'At most ' + this.maxPanes + ' panes can be open; close one first');
     cols = size(cols, 80, 'cols');
     rows = size(rows, 24, 'rows');
     let title;
+    if (kind !== 'eth') {
+      const given = value => value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && !value.length);
+      if (given(filter)) throw httpError(400, 'Only an eth pane takes a capture filter');
+      if (given(display) || given(decodeAs)) throw httpError(400, 'Only an eth pane takes a display filter or Decode As rules');
+      filter = null;
+    }
+    let eth = null;
     if (kind === 'shell') {
       if (target !== undefined && target !== null && target !== '') throw httpError(400, 'A shell pane takes no target');
       title = 'shell';
@@ -109,12 +132,18 @@ export class Workspace {
     } else if (kind === 'uart') {
       ({ target, baudRate } = validateUart({ target, baudRate }, { checkDevice: this.transports.uartOptions.checkDevice ?? true }));
       title = target + ' @ ' + baudRate;
-    } else {
+    } else if (kind === 'can') {
       target = validateCan(target);
       title = target === 'sim' ? 'Simulation' : target;
+    } else {
+      const spec = validateEth({ target, filter, display, decodeAs });
+      ({ target, filter } = spec);
+      eth = { display: spec.display, decodeAs: spec.decodeAs, capture: spec.file };
+      const source = target === 'sim' ? 'Ethernet simulation' : spec.file ? spec.file.split(/[\\/]/).pop() : target;
+      title = [source, filter, spec.display && 'Y: ' + spec.display].filter(Boolean).join(' · ');
     }
     const pane = {
-      id: this.#nextId++, kind, target, title, group, createdBy, status: 'starting', exitCode: null,
+      id: this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
       output: new OutputBuffer(this.retain), ownership: new Ownership(), session: null, cols, rows,
     };
     this.#panes.set(pane.id, pane);
@@ -146,6 +175,11 @@ export class Workspace {
         pane.session = this.transports.uart({ target, baudRate }, events, this.transports.uartOptions);
       } else if (kind === 'can') {
         pane.session = this.transports.can({ target }, events);
+      } else if (kind === 'eth') {
+        const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
+        const recordPath = !eth.capture && this.captureDir ? join(this.captureDir, stamp + '-pane' + pane.id + '.pcapng') : null;
+        pane.session = this.transports.eth({ target, filter, display: eth.display, decodeAs: eth.decodeAs, recordPath }, events);
+        eth.capture = pane.session.capture ?? eth.capture;
       } else {
         const spec = kind === 'shell' ? this.transports.shellSpec({ cols, rows }) : this.transports.sshSpec({ target, cols, rows });
         pane.session = this.transports.pty(spec, events, this.transports.ptyOptions);
@@ -172,7 +206,7 @@ export class Workspace {
 
   take(id, role) {
     const pane = this.get(id);
-    if (pane.kind === 'can') throw httpError(403, 'CAN capture is read-only');
+    refuseCaptureInput(pane);
     if (pane.status === 'exited' || pane.status === 'error') throw httpError(409, 'Pane ' + id + ' is ' + pane.status);
     const before = pane.ownership.generation;
     pane.ownership.take(role, { beforeChange: this.#drained(pane) });
@@ -193,7 +227,7 @@ export class Workspace {
   // serial driver).
   async input(id, role, data, generation) {
     const pane = this.get(id);
-    if (pane.kind === 'can') throw httpError(403, 'CAN capture is read-only');
+    refuseCaptureInput(pane);
     if (!pane.session || pane.status !== 'running') throw httpError(409, 'Pane ' + id + ' is ' + pane.status + '; input was not sent');
     pane.ownership.check(role, generation);
     if (data.length === 0) return; // nothing to send, nothing typed

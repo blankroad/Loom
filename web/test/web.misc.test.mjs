@@ -60,6 +60,17 @@ test('spec validation refuses option-shaped SSH targets', () => {
   assert.equal(validateSpec({ kind: 'uart', target: 'COM3', baudRate: 115200 }), null);
 });
 
+test('spec validation checks capture interfaces and Ethernet capture filters', () => {
+  assert.equal(validateSpec({ kind: 'eth' }), null);
+  assert.equal(validateSpec({ kind: 'eth', target: 'en5', filter: 'udp port 13400' }), null);
+  assert.match(validateSpec({ kind: 'eth', target: 'any' }), /network interface/);
+  assert.match(validateSpec({ kind: 'can', target: 'can0;x' }), /SocketCAN/);
+  assert.match(validateSpec({ kind: 'eth', target: 'sim', filter: 'udp' }), /live interface/);
+  assert.equal(validateSpec({ kind: 'eth', target: 'file:/tmp/a.pcapng', display: 'doip' }), null);
+  assert.match(validateSpec({ kind: 'eth', target: 'file:a.pcap' }), /absolute/);
+  assert.match(validateSpec({ kind: 'eth', target: 'en5', filter: '-w out.pcap' }), /capture filter/);
+});
+
 test('shortcuts need Ctrl+Shift or Alt+Shift; plain terminal keys pass through', () => {
   const k = (key, mods = {}) => shortcut({ type: 'keydown', key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods });
   assert.deepEqual(k('ArrowLeft', { ctrlKey: true, shiftKey: true }), { type: 'focus', dir: 'left' });

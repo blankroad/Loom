@@ -6,7 +6,7 @@
 // agent-created panes than fit (lib/tabs.js). Every tab keeps its own page in the DOM; inactive
 // pages are only hidden, so terminals keep their sessions, output polling and scrollback.
 
-import { createApi, forgetToken, loadToken, validateSpec } from './lib/api.js';
+import { CAPTURE_KINDS, createApi, forgetToken, loadToken, validateSpec } from './lib/api.js';
 import * as L from './lib/layout.js';
 import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
 import { PaneView } from './lib/pane.js';
@@ -309,7 +309,9 @@ class Workspace {
     const kind = $('#kind').value;
     const spec = { kind };
     if (kind !== 'shell') spec.target = $('#target').value.trim();
-    if (kind === 'can' && !spec.target) spec.target = 'sim';
+    if (CAPTURE_KINDS.includes(kind) && !spec.target) spec.target = 'sim';
+    if (kind === 'eth' && $('#filter').value.trim()) spec.filter = $('#filter').value.trim();
+    if (kind === 'eth' && $('#display').value.trim()) spec.display = $('#display').value.trim();
     if (kind === 'uart') spec.baudRate = Number($('#baud').value);
     return spec;
   }
@@ -364,7 +366,7 @@ class Workspace {
     }
     this.render(tab);
     this.focus(info.id, { content: true });
-    if (takeInput && info.kind !== 'can') this.takeWhenRunning(info.id);
+    if (takeInput && !CAPTURE_KINDS.includes(info.kind)) this.takeWhenRunning(info.id);
     return info;
   }
 
@@ -422,7 +424,9 @@ class Workspace {
     const view = this.views.get(id);
     if (!view) return;
     const spec = this.specs.get(id) ?? (view.info.kind === 'shell' ? { kind: 'shell' }
-      : { kind: view.info.kind, target: view.info.target, ...(view.info.baudRate ? { baudRate: view.info.baudRate } : {}) });
+      : { kind: view.info.kind, target: view.info.target, ...(view.info.baudRate ? { baudRate: view.info.baudRate } : {}),
+        ...(view.info.filter ? { filter: view.info.filter } : {}), ...(view.info.display ? { display: view.info.display } : {}),
+        ...(view.info.decodeAs ? { decodeAs: view.info.decodeAs } : {}) });
     this.openPane(spec, { replace: id, takeInput: true });
   }
 
@@ -431,7 +435,8 @@ class Workspace {
     if (!view) return;
     const running = view.info.status === 'running' || view.info.status === 'starting';
     if (confirmRunning && running) {
-      const what = view.info.kind === 'ssh' ? 'its SSH connection' : view.info.kind === 'uart' ? 'its serial port' : 'its process';
+      const what = view.info.kind === 'ssh' ? 'its SSH connection' : view.info.kind === 'uart' ? 'its serial port'
+        : CAPTURE_KINDS.includes(view.info.kind) ? 'its capture' : 'its process';
       if (!window.confirm(`Close pane #${id} and end ${what}?`)) return;
     }
     try {
@@ -480,7 +485,7 @@ class Workspace {
    */
   async toggleInput(id) {
     const view = this.views.get(id);
-    if (!view || view.info.kind === 'can' || this.leaseBusy?.has(id)) return;
+    if (!view || CAPTURE_KINDS.includes(view.info.kind) || this.leaseBusy?.has(id)) return;
     (this.leaseBusy ??= new Set()).add(id);
     const releasing = view.info.owner === 'human';
     const clickedGeneration = view.info.generation;
@@ -754,15 +759,18 @@ class Workspace {
       ssh: ['ssh host or alias', 'SSH host or config alias'],
       uart: ['/dev/ttyUSB0 or COM3', 'Serial port'],
       can: ['sim or can0', 'CAN simulation or SocketCAN interface'],
+      eth: ['sim, en5 or file:/path.pcapng', 'Ethernet simulation, network interface or capture file'],
     };
     let previous = kind.value;
     const syncKind = () => {
       const k = kind.value;
       const field = $('#target');
-      if (k !== previous && (k === 'can' || previous === 'can')) field.value = '';
+      if (k !== previous && (CAPTURE_KINDS.includes(k) || CAPTURE_KINDS.includes(previous))) field.value = '';
       previous = k;
       field.hidden = k === 'shell';
       $('#baud').hidden = k !== 'uart';
+      $('#filter').hidden = k !== 'eth';
+      $('#display').hidden = k !== 'eth';
       field.placeholder = targets[k]?.[0] ?? '';
       field.setAttribute('aria-label', targets[k]?.[1] ?? 'Target');
     };
@@ -770,9 +778,11 @@ class Workspace {
     syncKind();
     $('#split-right').addEventListener('click', () => this.openPane(this.spec(), { dir: 'right', takeInput: true }));
     $('#split-down').addEventListener('click', () => this.openPane(this.spec(), { dir: 'down', takeInput: true }));
-    $('#target').addEventListener('keydown', event => {
-      if (event.key === 'Enter') { event.preventDefault(); this.openPane(this.spec(), { dir: 'right', takeInput: true }); }
-    });
+    for (const input of [$('#target'), $('#filter'), $('#display')]) {
+      input.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); this.openPane(this.spec(), { dir: 'right', takeInput: true }); }
+      });
+    }
     const help = $('#help');
     help.title = SHORTCUT_HELP.map(([keys, what]) => `${keys}: ${what}`).join('\n');
     help.addEventListener('click', () => {

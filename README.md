@@ -1,6 +1,6 @@
 # Loom
 
-Loom is a local terminal workspace for embedded development. Native shells, UART consoles, OpenSSH sessions, and read-only CAN captures use the same numbered panes. You can watch agent work, arrange terminals yourself, and take over a shared console without closing its connection.
+Loom is a local terminal workspace for embedded development. Native shells, UART consoles, OpenSSH sessions, read-only CAN captures, and decoded Ethernet captures (DoIP, UDS, SOME/IP) use the same numbered panes. You can watch agent work, arrange terminals yourself, and take over a shared console without closing its connection.
 
 ## Run locally
 
@@ -48,6 +48,33 @@ node src/cli.mjs read 2 --follow
 ```
 
 Use the pane ID returned by `open`. The existing pane log view can filter and save the retained output. For a longer capture, redirect `read ID --follow` to a file while the reader is running. The CAN pane displays frames and reports capture errors. It does not send CAN frames or change the interface configuration.
+
+### Observe Ethernet traffic
+
+Choose **ETH** in the pane picker. Leave the target blank for the simulator, enter one network interface such as `eth0` or `en5`, or enter `file:/absolute/path.pcapng` to replay a pcap or pcapng file. Loom decodes every packet itself, so the same rows appear on every host: Ethernet, VLAN, ARP, IPv4/IPv6, ICMP, TCP with stream reassembly, UDP, DoIP, UDS inside DoIP diagnostic messages, and SOME/IP with Service Discovery. Each row shows the packet number, relative time, source, destination, protocol, length and a summary, like `tshark`.
+
+- **Display filter** selects the rows using a Wireshark display-filter subset, for example `doip.type == 0x8001`, `uds.sid == 0x22`, `ip.addr == 192.168.0.0/24` or `someipsd`. Recording keeps every packet.
+- **Capture filter** applies to a live interface only and uses libpcap syntax, for example `udp port 13400`.
+- **Decode As** maps a non-standard port, for example `udp:64681=doip` or `tcp:30501=someip`.
+
+The simulator replays a bench ECU at `192.168.0.10`: DoIP vehicle announcements, a SOME/IP-SD offer, routing activation, a UDS `22 F1 90` VIN read and a negative response. It needs no capture rights.
+
+Live capture reads pcap from `tcpdump` on Linux and macOS, or from Wireshark's `dumpcap` when `tcpdump` is missing and on Windows. On Windows, give the interface number from `dumpcap -D`. The Loom user needs capture rights. On Linux, grant `cap_net_raw,cap_net_admin` to the capture tool. On macOS, give read access to `/dev/bpf*`, for example with Wireshark's ChmodBPF. On Windows, install Npcap. Loom does not run the capture as root, and the pane shows the tool's error and a hint when rights are missing.
+
+Simulated and live panes record every packet to `~/.loom/captures/` as pcapng. Set `LOOM_CAPTURE_DIR` to choose another directory. `list --json` reports the path as `capture`, and the file remains after the pane closes.
+
+```sh
+node src/cli.mjs open eth --group bench
+node src/cli.mjs open eth en5 --filter "tcp port 13400" --display "doip" --group bench
+node src/cli.mjs read 3 --cursor end --until "NRC" --timeout 10
+node src/cli.mjs eth list 3 --display "uds.sid == 0x22"
+node src/cli.mjs eth show 3 42 --hex
+node src/cli.mjs eth stats 3 --by conv
+node src/cli.mjs eth export 3 --display "doip" --out diag.pcapng
+node src/cli.mjs eth list ./bench.pcapng
+```
+
+The `eth` commands decode in the CLI process and accept a pane ID or a pcap or pcapng file. A file needs no running server, so the same analysis works without Wireshark. The ETH pane does not send packets or change the interface. Run send or diagnostic tools in a visible shell pane, and watch the result in the ETH pane.
 
 ### Notify an agent when a job finishes
 

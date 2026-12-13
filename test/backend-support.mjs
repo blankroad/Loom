@@ -3,8 +3,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +55,9 @@ export function child(context, args, env) {
 export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) {
   const port = await freePort();
   const tokens = given === null ? null : given ?? { human: randomBytes(32).toString('hex'), agent: randomBytes(32).toString('hex') };
-  const env = { ...process.env, LOOM_PORT: String(port), LOOM_DEFAULT_SHELL: '0', ...extraEnv };
+  const captures = mkdtempSync(join(tmpdir(), 'loom-captures-'));
+  context.after(() => rmSync(captures, { recursive: true, force: true }));
+  const env = { ...process.env, LOOM_PORT: String(port), LOOM_DEFAULT_SHELL: '0', LOOM_CAPTURE_DIR: captures, ...extraEnv };
   delete env.LOOM_BROWSER_TOKEN;
   delete env.LOOM_AGENT_TOKEN;
   if (tokens) Object.assign(env, { LOOM_BROWSER_TOKEN: tokens.human, LOOM_AGENT_TOKEN: tokens.agent });

@@ -35,6 +35,8 @@ export function serverConfig(env = process.env) {
     tokens: { human, agent },
     retain,
     defaultShell: env.LOOM_DEFAULT_SHELL !== '0',
+    // ETH panes record every packet here as pcapng (one file per pane).
+    captureDir: env.LOOM_CAPTURE_DIR || join(homedir(), '.loom', 'captures'),
     // A provided agent token stays with whoever provided it unless a session file is named.
     sessionFile: given && !env.LOOM_SESSION_FILE ? null : sessionFile(env),
   };

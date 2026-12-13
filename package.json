@@ -2,7 +2,7 @@
   "name": "loom-workspace",
   "version": "0.1.0",
   "private": true,
-  "description": "Local terminal workspace: native shell, OpenSSH and UART panes shared between a human browser and an agent CLI.",
+  "description": "Local terminal workspace: native shell, OpenSSH, UART, CAN and Ethernet capture panes shared between a human browser and an agent CLI.",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -13,7 +13,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "team": "node scripts/loom-team.mjs",
-    "test": "node --test --test-concurrency=1 \"test/backend*.test.mjs\" \"web/test/*.test.mjs\""
+    "test": "node --test --test-concurrency=1 \"test/backend*.test.mjs\" \"test/eth.*.test.mjs\" \"web/test/*.test.mjs\""
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
