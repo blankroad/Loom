@@ -4,13 +4,14 @@
 // closes the window when the parent goes away.
 
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { decodePng } from './png.mjs';
 
 import { appOrigin, externalOpenCommand, navigationDecision } from './policy.mjs';
+import { createWithRetry, fallbackDataDir, webviewDataDir } from './webview2.mjs';
 
 const isMac = process.platform === 'darwin';
 const ICON = join(dirname(fileURLToPath(import.meta.url)), 'icon', 'loom-256.png');
@@ -73,37 +74,14 @@ async function open({ url, title = 'Loom' }) {
 
   let app;
   let win;
-  let webview;
+  let webview = null;
   try {
     app = new webviewjs.Application();
     app.setMenu(menu());
     win = app.createBrowserWindow({ title, width: 1280, height: 820, logical: true });
-    const guard = target => {
-      const decision = navigationDecision(target, origin);
-      if (decision === 'external') openExternal(target);
-      return decision === 'allow';
-    };
-    webview = win.createWebview({
-      url,
-      enableDevtools: process.env.LOOM_DESKTOP_DEVTOOLS === '1',
-      navigationHandler: guard,
-      // Never a second webview: same-origin requests load in place, others go to the browser.
-      newWindowHandler: event => {
-        if (guard(event?.url ?? '')) webview?.loadUrl(event.url);
-        return false;
-      },
-    });
   } catch (error) {
     return fail(error.message);
   }
-
-  // A packaged .app shows its bundle icon. Run from a checkout, the Dock would show Node's.
-  try {
-    const png = readFileSync(ICON);
-    if (isMac && !process.execPath.includes('.app/Contents/MacOS/')) app.setDockIcon(png);
-    const { width, height, rgba } = decodePng(png);
-    win.setWindowIcon(rgba, width, height);
-  } catch { /* the icon is cosmetic */ }
 
   let closing = false;
   let pump;
@@ -119,7 +97,7 @@ async function open({ url, title = 'Loom' }) {
   };
 
   app.on('custom-menu-click', event => {
-    if (event?.customMenuEvent?.id === 'reload') webview.reload();
+    if (event?.customMenuEvent?.id === 'reload') webview?.reload();
   });
   app.on('window-close-requested', quit);
   app.on('application-close-requested', quit);
@@ -127,6 +105,60 @@ async function open({ url, title = 'Loom' }) {
   process.on('message', message => {
     if (message?.type === 'focus') { try { win.setVisible?.(true); win.focus(); } catch { /* closed */ } }
   });
+
+  // The same pump as app.run(), but the process ends when the application does. It starts before
+  // the webview so the window stays responsive while WebView2 retries its start.
+  pump = setInterval(() => {
+    if (closing) return;
+    let alive = false;
+    try { alive = app.pumpEvents(); } catch (error) { report({ type: 'error', message: error.message }); }
+    if (!alive) quit();
+  }, 16);
+
+  const guard = target => {
+    const decision = navigationDecision(target, origin);
+    if (decision === 'external') openExternal(target);
+    return decision === 'allow';
+  };
+  const create = ({ dataDir, fallback }) => {
+    if (fallback) console.log('Loom desktop: WebView2 opens with a temporary data folder, ' + dataDir);
+    if (dataDir) mkdirSync(dataDir, { recursive: true });
+    return win.createWebview({
+      url,
+      enableDevtools: process.env.LOOM_DESKTOP_DEVTOOLS === '1',
+      webContext: dataDir ? app.createWebContext({ dataDirectory: dataDir }) : undefined,
+      navigationHandler: guard,
+      // Never a second webview: same-origin requests load in place, others go to the browser.
+      newWindowHandler: event => {
+        if (guard(event?.url ?? '')) webview?.loadUrl(event.url);
+        return false;
+      },
+    });
+  };
+  try {
+    webview = await createWithRetry(create, {
+      dataDir: webviewDataDir(),
+      fallbackDir: () => fallbackDataDir(),
+      wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
+      log: line => console.log('Loom desktop: ' + line),
+    });
+  } catch (error) {
+    if (closing) return;
+    const hint = process.platform === 'win32'
+      ? ' (check that the Microsoft Edge WebView2 Runtime is installed, and that no stuck msedgewebview2.exe holds '
+        + webviewDataDir() + ')'
+      : '';
+    return fail(error.message + hint);
+  }
+  if (closing) return;
+
+  // A packaged .app shows its bundle icon. Run from a checkout, the Dock would show Node's.
+  try {
+    const png = readFileSync(ICON);
+    if (isMac && !process.execPath.includes('.app/Contents/MacOS/')) app.setDockIcon(png);
+    const { width, height, rgba } = decodePng(png);
+    win.setWindowIcon(rgba, width, height);
+  } catch { /* the icon is cosmetic */ }
 
   let shown = false;
   webview.on('page-load-finished', () => {
@@ -136,13 +168,6 @@ async function open({ url, title = 'Loom' }) {
     report({ type: 'shown' });
   });
 
-  // The same pump as app.run(), but the process ends when the application does.
-  pump = setInterval(() => {
-    if (closing) return;
-    let alive = false;
-    try { alive = app.pumpEvents(); } catch (error) { report({ type: 'error', message: error.message }); }
-    if (!alive) quit();
-  }, 16);
 }
 
 // The parent's death closes the IPC channel; take the window down with it.

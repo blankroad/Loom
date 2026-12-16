@@ -79,7 +79,7 @@ The app writes `~/.loom/session.json` and opens the agent socket like `npm start
 
 Agents start with `loom up`. If the desktop app or `npm start` answers on the socket named in the session file, `up` reuses it and prints `Loom running: URL (pid N)`. Otherwise it starts the desktop app, waits until it answers on the socket (default 30 s, `--timeout S`), and prints `Loom started: …`. It never starts a second workspace. Set `LOOM_APP` to choose the app. Otherwise `up` starts the packaged app it runs from, then on macOS `dist/Loom.app`, `/Applications/Loom.app` or `~/Applications/Loom.app`, else `node desktop/main.mjs`. With a non-default `LOOM_PORT` or `LOOM_SESSION_FILE`, `up` starts `node desktop/main.mjs` with that environment, because an app bundle opened by macOS does not receive it.
 
-A Loom started from Finder or a desktop launcher gets a minimal `PATH`. At startup it reads `PATH` from your login shell (`$SHELL -ilc`), so tools from Homebrew or a version manager, such as `ssh`, `tcpdump`, and `dumpcap`, stay available. Set `LOOM_DESKTOP_LOGIN_PATH=0` to skip this. Set `LOOM_DESKTOP_DEVTOOLS=1` to enable the web inspector.
+A Loom started from Finder or a desktop launcher gets a minimal `PATH`. At startup it reads `PATH` from your login shell (`$SHELL -ilc`), so tools from Homebrew or a version manager, such as `ssh`, `tcpdump`, and `dumpcap`, stay available. Set `LOOM_DESKTOP_LOGIN_PATH=0` to skip this. Set `LOOM_DESKTOP_DEVTOOLS=1` to enable the web inspector. On Windows the window keeps its WebView2 data in `%LOCALAPPDATA%\Loom\WebView2` (change it with `LOOM_DESKTOP_DATA`). A failed WebView2 start is retried a few times, and the last try uses a temporary folder.
 
 Package the app for the current platform:
 

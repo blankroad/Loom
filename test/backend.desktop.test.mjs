@@ -14,6 +14,7 @@ import { prebuildMatches } from '../desktop/pack.mjs';
 import { decodePng } from '../desktop/png.mjs';
 import { buildIco } from '../desktop/icon/build.mjs';
 import { appOrigin, externalOpenCommand, navigationDecision, redactToken } from '../desktop/policy.mjs';
+import { createWithRetry, fallbackDataDir, webviewDataDir } from '../desktop/webview2.mjs';
 import { ROOT, child, freePort, until, windows } from './backend-support.mjs';
 
 function scratch(context) {
@@ -94,6 +95,55 @@ test('three apps started together run one workspace', { skip: windows && 'unix s
   const codes = (await Promise.all(apps.map(app => app.ended))).map(result => result.code);
   assert.deepEqual(codes, [0, 0, 0], apps.map(app => app.output()).join('\n'));
   assert.equal(apps.filter(app => /already running/.test(app.output())).length, 2);
+});
+
+test('WebView2 keeps its data under LOCALAPPDATA and only Windows names one', () => {
+  assert.equal(webviewDataDir({ platform: 'win32', env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' } }),
+    'C:\\Users\\u\\AppData\\Local\\Loom\\WebView2');
+  assert.equal(webviewDataDir({ platform: 'win32', env: {}, home: 'C:\\Users\\u' }),
+    'C:\\Users\\u\\AppData\\Local\\Loom\\WebView2');
+  assert.equal(webviewDataDir({ platform: 'win32', env: { LOOM_DESKTOP_DATA: 'D:\\wv', LOCALAPPDATA: 'C:\\x' } }), 'D:\\wv');
+  assert.equal(webviewDataDir({ platform: 'darwin', env: { LOOM_DESKTOP_DATA: '/x' } }), null);
+  assert.equal(webviewDataDir({ platform: 'linux', env: {} }), null);
+  assert.equal(fallbackDataDir({ pid: 42, now: 36 ** 2, base: 'C:\\Temp' }), 'C:\\Temp\\loom-webview2-42-100');
+});
+
+test('a failed WebView2 start is retried, then opened once with a fresh folder', async () => {
+  const waits = [];
+  const wait = async ms => { waits.push(ms); };
+  const tries = [];
+  const failing = count => async attempt => {
+    tries.push(attempt);
+    if (tries.length <= count) throw new Error('WebView2 error: 0x8007139F try ' + tries.length);
+    return 'webview';
+  };
+
+  // Recovers on the third try with the same folder.
+  assert.equal(await createWithRetry(failing(2), { dataDir: 'D', delays: [1, 2, 3], fallbackDir: () => 'F', wait }), 'webview');
+  assert.deepEqual(tries.map(t => [t.dataDir, t.fallback]), [['D', false], ['D', false], ['D', false]]);
+  assert.deepEqual(waits, [1, 2]);
+
+  // Every try with the folder fails: the last uses the fallback folder.
+  tries.length = 0; waits.length = 0;
+  const logs = [];
+  assert.equal(await createWithRetry(failing(4), { dataDir: 'D', delays: [1, 2, 3], fallbackDir: () => 'F', wait, log: l => logs.push(l) }), 'webview');
+  assert.deepEqual(tries.map(t => [t.dataDir, t.fallback]), [['D', false], ['D', false], ['D', false], ['D', false], ['F', true]]);
+  assert.deepEqual(waits, [1, 2, 3, 3]);
+  assert.equal(logs.length, 4);
+
+  // All fail: the last error is thrown with the earlier ones.
+  tries.length = 0;
+  await assert.rejects(createWithRetry(failing(99), { dataDir: 'D', delays: [1], fallbackDir: () => 'F', wait }), error => {
+    assert.match(error.message, /^WebView2 error: 0x8007139F try 3 \(earlier: .*try 1; .*try 2\)$/);
+    assert.equal(error.attempts, 3);
+    return true;
+  });
+
+  // No data folder (macOS, Linux): one try, no waits.
+  tries.length = 0; waits.length = 0;
+  await assert.rejects(createWithRetry(failing(99), { dataDir: null, fallbackDir: () => 'F', wait }), /try 1$/);
+  assert.equal(tries.length, 1);
+  assert.deepEqual(waits, []);
 });
 
 test('icons decode and pack into an .ico', () => {
