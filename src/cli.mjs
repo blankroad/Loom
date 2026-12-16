@@ -1,16 +1,21 @@
 #!/usr/bin/env node
-// Agent CLI for a running Loom workspace. Uses an agent token only: the server's agent
-// (root) token acts as the legacy agent 'agent'; a scoped token from issueAgentToken
-// acts as that named agent. The token selects the identity; there is no --as flag.
+// Agent CLI for a running Loom workspace. It connects through the agent socket named in the
+// session file (a 0600 Unix socket, or a named pipe on Windows); the socket's permissions are
+// the credential, so there is no token. LOOM_AGENT names the agent (X-Loom-Agent); without it
+// the CLI acts as the legacy agent 'agent'. An agent can never act as the user.
 
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { request } from 'node:http';
 import { createConnection } from 'node:net';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { DEFAULT_PORT, HOST, readSession, sessionFile } from './config.mjs';
+import { AGENT_ID_RULE, validAgentId } from './agent-id.mjs';
+import { DEFAULT_PORT, HOST, MAX_WAIT_MS, readSession, sessionFile } from './config.mjs';
+import { install, packedInfo, uninstall } from './install.mjs';
 
 const HELP = `Usage: loom <command> [arguments]
 
@@ -18,7 +23,14 @@ Commands
   up [--timeout S]                    Reuse the running Loom app or server for this session file,
                                       or start the Loom desktop app and wait until it answers
                                       (default 30 s; exit 4 on timeout). Never starts a second one.
-  whoami                              Print the agent ID this token acts as
+  install [--bin DIR] [--no-skills] [--no-path]
+                                      Put a loom command in DIR (default ~/.local/bin; Windows
+                                      %LOCALAPPDATA%\\Loom\\bin as loom.cmd, added to the user Path
+                                      unless --no-path) and link the loom skill into
+                                      ~/.claude/skills and ~/.codex/skills. Replaces only its own
+                                      files; anything else is skipped (exit 1).
+  uninstall [--bin DIR] [--no-path]   Remove only what install created
+  whoami                              Print the agent name this connection acts as
   list [--json]                       List panes: id, kind, status, input owner, creator,
                                       watching agents, group, title
   open shell [--group LABEL]          Open a local shell pane and print its ID
@@ -85,14 +97,20 @@ Commands
 
 Output is shown as plain text with terminal control sequences removed. --raw keeps them.
 
+Connection
+  The CLI connects through the agent socket named in the session file: a 0600 Unix socket
+  (session.sock next to it) or, on Windows, a named pipe. No token is needed. A sandbox that
+  blocks Unix sockets or pipes blocks the CLI: run it outside the sandbox or allow the socket.
+
 Environment
-  LOOM_URL          Workspace URL, a loopback http origin (default: the session file, else
-                    http://${HOST}:${DEFAULT_PORT}). The session file's token is used only for its own URL.
-  LOOM_AGENT_TOKEN  Agent token, root or scoped (default: the server's session file)
+  LOOM_AGENT        This agent's name (1-32 of a-z 0-9 _ -, starting with a letter; not "agent"
+                    or "human"). Without it the CLI acts as the legacy agent "agent".
   LOOM_SESSION_FILE Session file path (default ~/.loom/session.json)
   LOOM_PANE_GROUP   Default group label for open when --group is not given
-  LOOM_APP          App that up starts: a .app bundle (macOS) or an executable (default:
-                    dist/Loom.app, then /Applications/Loom.app on macOS, else desktop/main.mjs)
+  LOOM_APP          App that up starts: a .app bundle (macOS) or an executable (default: the
+                    packaged app this CLI runs from, then dist/Loom.app, /Applications/Loom.app,
+                    ~/Applications/Loom.app on macOS, else desktop/main.mjs)
+  (LOOM_URL and LOOM_AGENT_TOKEN were removed; they are ignored with a warning.)
 
 Exit status: 0 success, 1 error, 2 usage, 3 input owned by the user or another agent, or
 refused, 4 timed out.
@@ -123,7 +141,7 @@ export function stripAnsi(text) {
 function parse(argv, { lenient = false } = {}) {
   const positional = [];
   const flags = {};
-  const valued = new Set(['cursor', 'wait', 'baud', 'expect', 'timeout', 'key', 'cols', 'rows', 'group', 'filter', 'display', 'decode-as', 'until', 'max', 'by', 'out']);
+  const valued = new Set(['cursor', 'wait', 'baud', 'expect', 'timeout', 'key', 'cols', 'rows', 'group', 'filter', 'display', 'decode-as', 'until', 'max', 'by', 'out', 'bin']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') { positional.push(...argv.slice(i + 1)); break; }
@@ -168,27 +186,85 @@ function parseSearch(argv) {
   return { positional, flags };
 }
 
-// Only a loopback http origin may receive the agent token.
-export function loopbackOrigin(text) {
-  let url;
-  try { url = new URL(text); } catch { return null; }
-  if (url.protocol !== 'http:' || url.username || url.password || (url.pathname !== '/' && url.pathname !== '')
-    || url.search || url.hash) return null;
-  if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return null;
-  return url.origin;
+// ---- connection: the agent socket from the session file ---------------------------------------
+
+const REMOVED_VARS = ['LOOM_URL', 'LOOM_AGENT_TOKEN'];
+
+/** The declared agent name (LOOM_AGENT), or null for the legacy agent. Invalid: exit 2. */
+export function agentName(env) {
+  const name = env.LOOM_AGENT;
+  if (name === undefined || name === '') return null;
+  if (!validAgentId(name)) throw new CliError('LOOM_AGENT=' + JSON.stringify(name) + ' is refused. ' + AGENT_ID_RULE, 2);
+  return name;
 }
 
+function sessionSocket(session) {
+  return typeof session?.socket === 'string' && session.socket ? session.socket : null;
+}
+
+/** { socket, agent, file }: where to connect, as whom, and the session file. Exit 1 when no workspace runs. */
 export function connection(env) {
-  const session = readSession(sessionFile(env));
-  const requested = env.LOOM_URL || session?.url || 'http://' + HOST + ':' + DEFAULT_PORT;
-  const url = loopbackOrigin(requested);
-  if (!url) throw new CliError('LOOM_URL must be a loopback http origin such as http://127.0.0.1:' + DEFAULT_PORT, 2);
-  if (env.LOOM_AGENT_TOKEN) return { url, token: env.LOOM_AGENT_TOKEN };
-  if (!session?.agentToken) throw new CliError('No agent token: set LOOM_AGENT_TOKEN or start the server to write ' + sessionFile(env));
-  if (loopbackOrigin(session.url ?? '') !== url) {
-    throw new CliError('The saved agent token belongs to ' + session.url + ', not ' + url + '; set LOOM_AGENT_TOKEN for that server', 2);
-  }
-  return { url, token: session.agentToken };
+  const agent = agentName(env);
+  const file = sessionFile(env);
+  const session = readSession(file);
+  if (!session) throw new CliError('Loom is not running for ' + file + ' (no session file); start it with loom up');
+  const socket = sessionSocket(session);
+  if (!socket) throw new CliError(file + ' names no agent socket (an older Loom wrote it); restart Loom, then run loom up');
+  return { socket, agent, file };
+}
+
+const isPipe = socket => socket.startsWith('\\\\');
+
+/**
+ * How messages name the agent socket. A Windows pipe name is the secret that admits agents
+ * (only the 0600 session file records it), so messages name the session file instead; a POSIX
+ * socket path is shown as it is.
+ */
+export const socketLabel = (socket, file) => (isPipe(socket) ? 'the agent pipe in ' + file : socket);
+
+/** An error's code, else its message with the socket address replaced by its label. */
+export function failureText(error, socket, file) {
+  if (error?.code) return String(error.code);
+  const text = String(error?.message ?? error?.name ?? error);
+  return socket ? text.replaceAll(socket, socketLabel(socket, file)) : text;
+}
+
+const reachHint = (socket, code) => 'Cannot reach Loom at ' + socket + ': ' + code + (['ENOENT', 'ECONNREFUSED'].includes(code)
+  ? '; start it with loom up'
+  : ['EPERM', 'EACCES'].includes(code) ? '; a sandbox may block Unix sockets and pipes: run loom outside it or allow the socket' : '');
+
+/**
+ * One API request over the agent socket. Resolves { status, text }. A failure before the reply
+ * rejects with { stage: 'connect' }; a reply cut off mid-body rejects with { stage: 'body' }.
+ */
+export function agentRequest(socket, path, { method = 'GET', body, signal, agent = null } = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+    const fail = stage => error => finish(reject, Object.assign(error ?? new Error('closed'), { stage }));
+    // The socket ignores Host; the value only keeps the request well formed.
+    const headers = { Host: 'loom.local' };
+    if (agent) headers['X-Loom-Agent'] = agent;
+    let payload;
+    if (body !== undefined) {
+      payload = JSON.stringify(body);
+      Object.assign(headers, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+    }
+    let req;
+    let responded = false;
+    try {
+      req = request({ socketPath: socket, path: '/api' + path, method, headers, signal }, res => {
+        responded = true;
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => finish(resolve, { status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', fail('body'));
+        res.on('close', () => { if (!res.complete) fail('body')(Object.assign(new Error('the reply was cut off'), { code: 'ECONNRESET' })); });
+      });
+    } catch (error) { fail('connect')(error); return; }
+    req.on('error', error => fail(responded ? 'body' : 'connect')(error));
+    req.end(payload);
+  });
 }
 
 function id(text) {
@@ -346,10 +422,12 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const UP_TIMEOUT_S = 30;
 const UP_POLL_MS = 200;
 const PROBE_MS = 2000;
+// How long one ordinary request may go unanswered (a long poll adds its own wait).
+const REQUEST_MS = 15_000;
 const PORT_GRACE_MS = 3000;
 // Server settings that make a workspace other than the default one. A macOS .app started with
 // `open` does not receive them, so up starts desktop/main.mjs with this environment instead.
-const WORKSPACE_VARS = ['LOOM_PORT', 'LOOM_SESSION_FILE', 'LOOM_AGENT_TOKEN', 'LOOM_BROWSER_TOKEN', 'LOOM_CAPTURE_DIR',
+const WORKSPACE_VARS = ['LOOM_PORT', 'LOOM_SESSION_FILE', 'LOOM_BROWSER_TOKEN', 'LOOM_CAPTURE_DIR',
   'LOOM_RETAIN', 'LOOM_MAX_PANES', 'LOOM_DEFAULT_SHELL'];
 
 /** True when the environment names a workspace other than the default one. */
@@ -367,9 +445,14 @@ export function customWorkspace(env) {
  * What `up` starts: { plan: { label, program, args, tracked } | null, notes: [], error? }.
  * `tracked`: the process is the app itself, so a non-zero exit means it failed to start.
  * An `open` launch is tracked only through the exit status of `open`.
+ *
+ * Order: LOOM_APP; the packaged app this CLI runs from (packed.json at the app root, written by
+ * desktop/pack.mjs); on macOS dist/Loom.app, /Applications/Loom.app, ~/Applications/Loom.app;
+ * then desktop/main.mjs with this Node. On Windows the packaged app also starts desktop/main.mjs
+ * with this Node (the bundled one when the CLI runs from the app).
  */
 export function launchPlan({ env = process.env, platform = process.platform, root = ROOT, execPath = process.execPath,
-  exists = existsSync } = {}) {
+  exists = existsSync, home = homedir(), packed = packedInfo(root) } = {}) {
   const notes = [];
   const custom = customWorkspace(env);
   const bundle = path => platform === 'darwin' && /\.app\/?$/i.test(path);
@@ -380,9 +463,15 @@ export function launchPlan({ env = process.env, platform = process.platform, roo
     if (!bundle(app)) return { plan: { label: app, program: app, args: [], tracked: true }, notes };
     if (!custom) return { plan: viaOpen(app), notes };
     notes.push('LOOM_APP ' + app + ' is an app bundle, which does not receive this LOOM_* environment; starting desktop/main.mjs');
-  } else if (platform === 'darwin' && !custom) {
-    for (const candidate of [join(root, 'dist', 'Loom.app'), '/Applications/Loom.app']) {
-      if (exists(candidate)) return { plan: viaOpen(candidate), notes };
+  } else {
+    const launcher = packed && platform !== 'win32' ? resolve(root, packed.launcher) : null;
+    if (launcher && exists(launcher)) {
+      if (!bundle(launcher)) return { plan: { label: launcher, program: launcher, args: [], tracked: true }, notes };
+      if (!custom) return { plan: viaOpen(launcher), notes };
+    } else if (platform === 'darwin' && !custom) {
+      for (const candidate of [join(root, 'dist', 'Loom.app'), '/Applications/Loom.app', join(home, 'Applications', 'Loom.app')]) {
+        if (exists(candidate)) return { plan: viaOpen(candidate), notes };
+      }
     }
   }
   const main = join(root, 'desktop', 'main.mjs');
@@ -405,31 +494,28 @@ function portBusy(port, ms = 500) {
   });
 }
 
-/** Where up looks and with which token: as `connection`, but never throws. */
-function upTarget(env, port) {
-  const session = readSession(sessionFile(env));
-  const sessionUrl = loopbackOrigin(session?.url ?? '');
-  const url = env.LOOM_URL ? loopbackOrigin(env.LOOM_URL) : sessionUrl ?? 'http://' + HOST + ':' + port;
-  let token = env.LOOM_AGENT_TOKEN || null;
-  if (!token && session?.agentToken && sessionUrl === url) token = session.agentToken;
-  return { session, url, token };
+/** The session file as up sees it: { session, socket, file }. Never throws. */
+function upTarget(env) {
+  const file = sessionFile(env);
+  const session = readSession(file);
+  return { session, socket: sessionSocket(session), file };
 }
 
-async function probe({ url, token }, ms = PROBE_MS) {
-  if (!url) return { ok: false, reason: 'no loopback URL' };
-  if (!token) return { ok: false, reason: 'no agent token' };
+async function probe({ socket, file }, ms = PROBE_MS, agent = null) {
+  if (!socket) return { ok: false, reason: 'no session file with an agent socket' };
   try {
-    const reply = await fetch(url + '/api/whoami', { headers: { Authorization: 'Bearer ' + token }, redirect: 'error',
-      signal: AbortSignal.timeout(ms) });
-    if (reply.ok) return { ok: true };
+    const reply = await agentRequest(socket, '/whoami', { signal: AbortSignal.timeout(ms), agent });
+    if (reply.status === 200) return { ok: true };
     return { ok: false, reason: 'HTTP ' + reply.status };
   } catch (error) {
-    return { ok: false, reason: error.cause?.code || error.name || error.message };
+    return { ok: false, reason: error.code || (error.name !== 'Error' && error.name) || failureText(error, socket, file) };
   }
 }
 
-const runningLine = (verb, { session, url }) =>
-  'Loom ' + verb + ': ' + url + (session?.pid && loopbackOrigin(session.url ?? '') === url ? ' (pid ' + session.pid + ')' : '') + '\n';
+/** `Loom running|started: URL (pid N)`; without a URL, the socket's label. */
+export const runningLine = (verb, { session, socket, file }) =>
+  'Loom ' + verb + ': ' + (typeof session?.url === 'string' ? session.url : socketLabel(socket ?? '', file))
+  + (Number.isSafeInteger(session?.pid) ? ' (pid ' + session.pid + ')' : '') + '\n';
 
 async function up(flags, { env, stdout, stderr, launch = spawn }) {
   const timeout = integer(flags.timeout, '--timeout') ?? UP_TIMEOUT_S;
@@ -438,29 +524,26 @@ async function up(flags, { env, stdout, stderr, launch = spawn }) {
   const portText = env.LOOM_PORT || String(DEFAULT_PORT);
   if (!/^[0-9]{1,5}$/.test(portText) || Number(portText) > 65535) throw new CliError('LOOM_PORT must be a port number', 2);
   const port = Number(portText);
-  if (env.LOOM_URL && !loopbackOrigin(env.LOOM_URL)) {
-    throw new CliError('LOOM_URL must be a loopback http origin such as http://127.0.0.1:' + DEFAULT_PORT, 2);
-  }
+  const agent = agentName(env);
 
-  // 1. A workspace that answers for this session file (or LOOM_URL) is reused as it is.
-  let target = upTarget(env, port);
-  let answer = await probe(target);
+  // 1. A workspace that answers on the socket in this session file is reused as it is.
+  let target = upTarget(env);
+  let answer = await probe(target, PROBE_MS, agent);
   if (answer.ok) { stdout.write(runningLine('running', target)); return 0; }
-  if (env.LOOM_URL) {
-    throw new CliError('Loom does not answer at ' + target.url + ' (' + answer.reason + '); up starts no app when LOOM_URL is set');
-  }
+  if (['EPERM', 'EACCES'].includes(answer.reason)) stderr.write('loom: ' + reachHint(socketLabel(target.socket, target.file), answer.reason) + '\n');
   // 2. A live server that does not answer is reported, not replaced.
   if (target.session && alive(target.session.pid)) {
-    throw new CliError('Loom (pid ' + target.session.pid + ') wrote ' + sessionFile(env) + ' but does not answer at '
-      + target.url + ' (' + answer.reason + '); check its window or stop it. up does not start a second one');
+    throw new CliError('Loom (pid ' + target.session.pid + ') wrote ' + target.file + ' but does not answer at '
+      + (target.socket ? socketLabel(target.socket, target.file) : 'an agent socket') + ' (' + answer.reason
+      + '); check its window or stop it. up does not start a second one');
   }
   // 3. Something else holds the port: a starting Loom gets a short grace, anything else is an error.
   if (await portBusy(port)) {
     const grace = Math.min(deadline, Date.now() + PORT_GRACE_MS);
     while (Date.now() < grace) {
       await pause(UP_POLL_MS);
-      target = upTarget(env, port);
-      if ((await probe(target)).ok) { stdout.write(runningLine('running', target)); return 0; }
+      target = upTarget(env);
+      if ((await probe(target, PROBE_MS, agent)).ok) { stdout.write(runningLine('running', target)); return 0; }
     }
     throw new CliError('Port ' + port + ' on ' + HOST + ' is in use by a program that is not the Loom for '
       + sessionFile(env) + '; stop it or set LOOM_PORT');
@@ -497,8 +580,8 @@ async function up(flags, { env, stdout, stderr, launch = spawn }) {
       failedBy ??= Date.now() + PORT_GRACE_MS;
       if (Date.now() >= failedBy) throw new CliError(failure);
     }
-    target = upTarget(env, port);
-    answer = await probe(target, Math.max(1, Math.min(PROBE_MS, deadline - Date.now())));
+    target = upTarget(env);
+    answer = await probe(target, Math.max(1, Math.min(PROBE_MS, deadline - Date.now())), agent);
     if (answer.ok) { stdout.write(runningLine('started', target)); return 0; }
     await pause(UP_POLL_MS);
   }
@@ -506,7 +589,9 @@ async function up(flags, { env, stdout, stderr, launch = spawn }) {
   throw new CliError('Loom did not answer within ' + timeout + ' s (' + answer.reason + ')', 4);
 }
 
-export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin } = {}) {
+export async function main(argv, {
+  env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin, requestMs = REQUEST_MS,
+} = {}) {
   // Find the command without failing first, so search's values are never read as other
   // commands' options; every other command parses exactly as before.
   const { positional, flags } = parse(argv, { lenient: true }).positional[0] === 'search' ? parseSearch(argv) : parse(argv);
@@ -515,34 +600,48 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
     stdout.write(HELP + '\n');
     return command || flags.help ? 0 : 2;
   }
+  for (const name of REMOVED_VARS) {
+    if (env[name]) stderr.write('loom: ' + name + ' is no longer used and is ignored; the CLI connects through the socket in the session file\n');
+  }
+  if (command === 'install' || command === 'uninstall') {
+    if (rest.length) throw new CliError(command + ' takes no arguments; run loom --help', 2);
+    if (flags.bin === '') throw new CliError('--bin needs a directory', 2);
+    const options = { root: ROOT, env, bin: flags.bin, path: !flags['no-path'] };
+    const { code, lines } = command === 'install' ? install({ ...options, skills: !flags['no-skills'] }) : uninstall(options);
+    for (const line of lines) (line.startsWith('skipped') ? stderr : stdout).write(line + '\n');
+    return code;
+  }
   if (command === 'up') return up(flags, { env, stdout, stderr });
   if (command === 'eth' && rest[1] !== undefined && !/^[1-9][0-9]*$/.test(rest[1])) {
     return eth(rest, flags, null, { stdout, stderr }); // a file: no server needed
   }
-  const { url, token } = connection(env);
+  const { socket, agent, file } = connection(env);
+  const where = socketLabel(socket, file);
 
   // strict: a reply whose body cannot be read is an error (search), not an empty object.
+  // Every request ends: a caller's signal (search) bounds it, otherwise requestMs plus the
+  // long-poll wait the path asks the server for (?wait=MS on output reads), which the server
+  // holds for at most MAX_WAIT_MS whatever was asked.
   async function call(path, { method = 'GET', body, signal, strict = false } = {}) {
     let reply;
-    const late = () => new CliError('Loom at ' + url + ' did not answer in time', 1);
+    const wait = Math.min(MAX_WAIT_MS, Number(/[?&]wait=([0-9]+)/.exec(path)?.[1] ?? 0));
+    signal ??= AbortSignal.timeout(requestMs + wait);
+    const late = () => new CliError('Loom at ' + where + ' did not answer in time; run loom up to check it', 1);
     try {
-      reply = await fetch(url + '/api' + path, {
-        method, redirect: 'error', signal,
-        headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-        body: body && JSON.stringify(body),
-      });
+      reply = await agentRequest(socket, path, { method, body, signal, agent });
     } catch (error) {
-      if (signal?.aborted) throw late();
-      throw new CliError('Cannot reach Loom at ' + url + ': ' + (error.cause?.code || error.message));
+      if (signal.aborted) throw late();
+      if (error.stage === 'body') throw new CliError('Cannot read the reply from Loom at ' + where + ': ' + failureText(error, socket, file));
+      throw new CliError(reachHint(where, failureText(error, socket, file)));
     }
     let value;
-    try { value = await reply.json(); } catch (error) {
-      if (signal?.aborted) throw late();
-      if (strict) throw new CliError('Cannot read the reply from Loom at ' + url + ': ' + (error.cause?.code || error.message));
+    try { value = JSON.parse(reply.text); } catch (error) {
+      if (strict) throw new CliError('Cannot read the reply from Loom at ' + where + ': ' + error.message);
       value = {};
     }
-    if (signal?.aborted) throw late();
-    if (!reply.ok) throw new CliError(value.error || 'HTTP ' + reply.status, reply.status === 409 ? 3 : 1);
+    if (value === null || typeof value !== 'object') value = {};
+    if (signal.aborted) throw late();
+    if (reply.status < 200 || reply.status > 299) throw new CliError(value.error || 'HTTP ' + reply.status, reply.status === 409 ? 3 : 1);
     return value;
   }
 
@@ -576,7 +675,7 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
       return 0;
     case 'list': {
       const { panes } = await call('/panes');
-      if (!Array.isArray(panes)) throw new CliError('Unexpected reply from ' + url);
+      if (!Array.isArray(panes)) throw new CliError('Unexpected reply from ' + where);
       if (flags.json) { stdout.write(JSON.stringify(panes, null, 2) + '\n'); return 0; }
       for (const pane of panes) {
         stdout.write([pane.id, pane.kind, pane.status + (pane.exitCode != null ? '(' + pane.exitCode + ')' : ''),

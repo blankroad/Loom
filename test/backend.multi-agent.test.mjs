@@ -1,20 +1,16 @@
-// Multi-agent workspace: scoped agent tokens, per-agent input leases, watch lists and
-// close rights, group labels, and compatibility for legacy single-agent clients.
+// Multi-agent workspace: agents named over the agent socket (X-Loom-Agent / LOOM_AGENT),
+// per-agent input leases, watch lists and close rights, group labels, and compatibility for
+// legacy single-agent clients.
 
 import assert from 'node:assert/strict';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { authenticate, claimedAgentId, issueAgentToken, validAgentId } from '../src/agent-token.mjs';
+import { validAgentId } from '../src/agent-id.mjs';
 import { main } from '../src/cli.mjs';
 import { Ownership } from '../src/ownership.mjs';
 import { childEnvironment } from '../src/transports/pty.mjs';
 import { normalizeGroup } from '../src/workspace.mjs';
-import { startLoom, until, windows } from './backend-support.mjs';
-
-const ROOT = 'root-agent-token-for-tests-0123456789';
-const HUMAN = 'browser-token-for-tests-0123456789ab';
+import { socketRequest, startLoom, until, windows } from './backend-support.mjs';
 
 function sink() {
   let text = '';
@@ -32,38 +28,39 @@ async function cli(args, env) {
   return { code, out: stdout.text, err: stderr.text };
 }
 
+// Agents are names on the agent socket: role 'alice' sends X-Loom-Agent: alice.
 async function team(context, extraEnv) {
   const loom = await startLoom(context, extraEnv);
-  const alice = issueAgentToken(loom.tokens.agent, 'alice');
-  const bob = issueAgentToken(loom.tokens.agent, 'bob');
-  return { loom, alice, bob };
+  return { loom, alice: 'alice', bob: 'bob' };
 }
 
-test('scoped tokens are deterministic, bound to one ID and the root, and cannot be re-derived', () => {
-  const tokens = { human: HUMAN, agent: ROOT };
-  const alice = issueAgentToken(ROOT, 'alice');
-  assert.match(alice, /^alice\/[A-Za-z0-9_-]{43}$/);
-  assert.equal(issueAgentToken(ROOT, 'alice'), alice, 'same root and ID give the same token');
-  assert.notEqual(issueAgentToken(ROOT + 'x', 'alice'), alice, 'another root gives another token');
-  assert.equal(claimedAgentId(alice), 'alice');
-
-  assert.equal(authenticate(alice, tokens), 'alice');
-  assert.equal(authenticate(HUMAN, tokens), 'human');
-  assert.equal(authenticate(ROOT, tokens), 'agent');
-  const mac = alice.split('/')[1];
-  assert.equal(authenticate('bob/' + mac, tokens), null, "alice's MAC does not authenticate bob");
-  assert.equal(authenticate('alice/' + mac.slice(0, -1) + (mac.endsWith('A') ? 'B' : 'A'), tokens), null);
-  assert.equal(authenticate(alice + 'x', tokens), null);
-  assert.equal(authenticate(alice, { human: HUMAN, agent: ROOT + 'x' }), null, 'tokens die with their root');
-  assert.equal(authenticate('', tokens), null);
-
-  for (const bad of ['agent', 'human', 'Alice', '1a', '', 'a'.repeat(33), 'a/b', 'a b']) {
-    assert.equal(validAgentId(bad), false, bad);
-    assert.throws(() => issueAgentToken(ROOT, bad), /reserved|Agent IDs/);
+test('agent names: a-z start, 1 to 32 of a-z 0-9 _ -, never the reserved agent or human', () => {
+  for (const good of ['alice', 'a', 'loom-builder-0123456789abcdef', 'a_b-c9', 'a'.repeat(32)]) assert.equal(validAgentId(good), true, good);
+  for (const bad of ['agent', 'human', 'Alice', '1a', '', 'a'.repeat(33), 'a/b', 'a b', 'Bad!', undefined, 7]) {
+    assert.equal(validAgentId(bad), false, String(bad));
   }
-  // A forged scoped token for a reserved ID never authenticates.
-  assert.equal(authenticate('agent/' + mac, tokens), null);
-  assert.throws(() => issueAgentToken('', 'alice'), /root/);
+});
+
+test('the socket names agents by header, refuses bad and reserved names, and is never the human', async context => {
+  const { loom } = await team(context);
+  assert.deepEqual(await loom.api('/whoami', { role: 'agent' }), { principal: 'agent', agent: 'agent' }, 'no header: legacy agent');
+  assert.deepEqual(await loom.api('/whoami', { role: 'alice' }), { principal: 'agent', agent: 'alice' });
+  for (const bad of ['Bad!', 'human', 'agent', 'alice/' + 'A'.repeat(43), '']) {
+    const reply = await socketRequest(loom.socket, '/api/whoami', { headers: { 'X-Loom-Agent': bad } });
+    assert.equal(reply.status, 400, JSON.stringify(bad));
+    assert.match(JSON.parse(reply.text).error, /reserved/);
+  }
+  // The user's token over the socket is ignored: still an agent, and human-only calls refuse it.
+  const bearer = { Authorization: 'Bearer ' + loom.human };
+  assert.deepEqual(JSON.parse((await socketRequest(loom.socket, '/api/whoami', { headers: bearer })).text),
+    { principal: 'agent', agent: 'agent' });
+  const { id } = await loom.open({ kind: 'shell' });
+  const resize = await socketRequest(loom.socket, '/api/panes/' + id + '/resize', { method: 'POST',
+    headers: { ...bearer, 'Content-Type': 'application/json' }, body: '{"cols":90,"rows":30}' });
+  assert.equal(resize.status, 403);
+  // Any Host is accepted on the socket (none is checked); static files are not served there.
+  assert.equal((await socketRequest(loom.socket, '/api/panes', { headers: { Host: 'example.invalid' } })).status, 200);
+  assert.equal((await socketRequest(loom.socket, '/index.html')).status, 404);
 });
 
 test('group labels are normalized at creation and validated', () => {
@@ -95,11 +92,12 @@ test('ownership distinguishes agents; the human keeps priority', () => {
   assert.deepEqual([o.owner, o.ownerAgent], ['agent', 'bob']);
 });
 
-test('child environments never carry any Loom token variable', () => {
+test('child environments never carry a Loom token variable or an agent name', () => {
   const env = childEnvironment({}, {
-    PATH: '/bin', LOOM_AGENT_TOKEN: 'a', loom_browser_token: 'b', LOOM_TEAM_ROOT_TOKEN: 'c', LOOM_AGENT_TOKENS: 'd', LOOM_URL: 'kept',
+    PATH: '/bin', loom_browser_token: 'b', LOOM_TEAM_ROOT_TOKEN: 'c', LOOM_SOME_TOKENS: 'd', LOOM_AGENT: 'alice', Loom_Agent: 'bob',
+    LOOM_PANE_GROUP: 'kept', LOOM_AGENTS: 'kept',
   });
-  assert.deepEqual(Object.keys(env).filter(name => name.toUpperCase().startsWith('LOOM_')), ['LOOM_URL']);
+  assert.deepEqual(Object.keys(env).filter(name => name.toUpperCase().startsWith('LOOM_')), ['LOOM_PANE_GROUP', 'LOOM_AGENTS']);
 });
 
 test('views keep legacy fields and add agent IDs and the group label', async context => {
@@ -112,7 +110,8 @@ test('views keep legacy fields and add agent IDs and the group label', async con
   assert.deepEqual(await loom.api('/whoami'), { principal: 'human', agent: null });
   assert.deepEqual(await loom.api('/whoami', { role: 'agent' }), { principal: 'agent', agent: 'agent' });
   assert.deepEqual(await loom.api('/whoami', { role: alice }), { principal: 'agent', agent: 'alice' });
-  await loom.api('/whoami', { role: 'alice/' + 'A'.repeat(43), status: 401 });
+  // TCP takes only the user's token: an old root or scoped agent token is refused there.
+  for (const bearer of ['alice/' + 'A'.repeat(43), 'f'.repeat(64), '']) await loom.api('/whoami', { bearer, status: 401 });
 
   const pick = pane => [pane.group, pane.createdBy, pane.createdByAgent, pane.owner, pane.ownerAgent, pane.watched, pane.watchingAgents];
   assert.deepEqual(pick(human), ['Lab A', 'human', null, null, null, false, []]);
@@ -185,7 +184,7 @@ test('close is limited to the creating agent and refused while someone else hold
       fetch(loom.url + '/api/panes/' + id + '/control', {
         method: 'POST', headers: { Authorization: 'Bearer ' + loom.human, 'Content-Type': 'application/json' }, body: '{"action":"take"}',
       }),
-      fetch(loom.url + '/api/panes/' + id, { method: 'DELETE', headers: { Authorization: 'Bearer ' + alice } }),
+      socketRequest(loom.socket, '/api/panes/' + id, { method: 'DELETE', headers: { 'X-Loom-Agent': alice } }),
     ]);
     const after = await loom.pane(id);
     if (closed.status === 200) {
@@ -229,16 +228,21 @@ test('each agent keeps its own watch list; watched is their union', async contex
   }
 });
 
-test('the CLI acts as the agent its token names', async context => {
-  const { loom, alice, bob } = await team(context);
-  const base = { LOOM_URL: loom.url, LOOM_SESSION_FILE: join(tmpdir(), 'loom-none-' + process.pid) };
-  const asAlice = { ...base, LOOM_AGENT_TOKEN: alice };
-  const asBob = { ...base, LOOM_AGENT_TOKEN: bob };
-  const asLegacy = { ...base, LOOM_AGENT_TOKEN: loom.tokens.agent };
+test('the CLI acts as the agent LOOM_AGENT names', async context => {
+  const { loom } = await team(context);
+  const asAlice = loom.cliEnv('alice');
+  const asBob = loom.cliEnv('bob');
+  const asLegacy = loom.cliEnv();
 
   assert.equal((await cli(['whoami'], asAlice)).out, 'alice\n');
   assert.equal((await cli(['whoami'], asLegacy)).out, 'agent\n');
-  assert.equal((await cli(['whoami'], { ...base, LOOM_AGENT_TOKEN: 'mallory/' + alice.split('/')[1] })).code, 1);
+  assert.equal((await cli(['whoami'], loom.cliEnv(null, { LOOM_AGENT: '' }))).out, 'agent\n', 'empty is unset');
+  for (const bad of ['Bad!', 'human', 'agent']) {
+    const refused = await cli(['whoami'], loom.cliEnv(bad));
+    assert.equal(refused.code, 2, bad);
+    assert.match(refused.err, /LOOM_AGENT=.* is refused/);
+    assert.equal(refused.out, '');
+  }
 
   const opened = await cli(['open', 'shell', '--group', ' Bring  up '], asAlice);
   assert.equal(opened.code, 0, opened.err);
@@ -281,16 +285,14 @@ test('the CLI acts as the agent its token names', async context => {
   await until(async () => (await loom.pane(id)) === undefined, 'close');
 });
 
-test('a running server never prints scoped or root agent tokens and shells cannot see them', async context => {
-  const { loom, alice } = await team(context, windows ? {} : { LOOM_TEAM_ROOT_TOKEN: 'disposable-root-token-value' });
+test('pane shells see neither Loom token variables nor an agent name from the server environment', async context => {
+  const { loom, alice } = await team(context, { LOOM_TEAM_ROOT_TOKEN: 'disposable-root-token-value', LOOM_AGENT: 'server-side' });
   const { id } = await loom.open({ kind: 'shell' }, alice);
   await loom.take(id, alice);
-  if (!windows) {
-    await loom.write(id, "printf 'ROOT_%s\\n' \"${LOOM_TEAM_ROOT_TOKEN:-none}\"\r", alice);
-    await loom.waitFor(id, 'ROOT_none');
-  }
-  await loom.api('/whoami', { role: alice });
-  await loom.api('/whoami', { role: 'alice/' + 'B'.repeat(43), status: 401 });
-  assert.ok(!loom.server.output().includes(loom.tokens.agent));
-  assert.ok(!loom.server.output().includes(alice.split('/')[1]));
+  const probe = windows
+    ? "Write-Output ('ENV_' + [bool]$env:LOOM_TEAM_ROOT_TOKEN + '_' + [bool]$env:LOOM_AGENT)\r"
+    : "printf 'ENV_%s_%s\\n' \"${LOOM_TEAM_ROOT_TOKEN:-none}\" \"${LOOM_AGENT:-none}\"\r";
+  await loom.write(id, probe, alice);
+  await loom.waitFor(id, windows ? 'ENV_False_False' : 'ENV_none_none');
+  assert.ok(!loom.server.output().includes('disposable-root-token-value'));
 });

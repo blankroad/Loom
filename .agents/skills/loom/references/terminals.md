@@ -28,7 +28,7 @@ Pick the pane by the target. Local builds go in `shell`. A remote device's own t
 
 ## Input lease
 
-The lease belongs to exactly one principal at a time: the user, or one agent. Each change bumps a `generation`, and every `send`/`run` is checked against the lease you hold.
+The lease belongs to exactly one principal at a time: the user, or one agent by its `LOOM_AGENT` name (without one, the shared legacy agent `agent`). Each change bumps a `generation`, and every `send`/`run` is checked against the lease you hold.
 
 - **The user always wins.** A user take preempts an agent. An agent never takes input from the user or from another agent.
 - **Dirty after user typing.** If the user typed in the pane, `dirty` is true and agents can't `take` until the user releases it as ready in the UI. That step confirms the prompt or device state. Only the user can mark a pane ready.
@@ -67,7 +67,7 @@ Never replay earlier input automatically after a reconnect. Check the prompt or 
 
 ## Job runner
 
-Use [`scripts/loom-job.mjs`](../../../../scripts/loom-job.mjs) when a job's exit status should be delivered to a named Herdr agent. Full setup is in the [README](../../../../README.md#notify-an-agent-when-a-job-finishes).
+Use `scripts/loom-job.mjs` in a Loom checkout (the app does not ship it) when a job's exit status should be delivered to a named Herdr agent. Full setup is in the [README](../../../../README.md#notify-an-agent-when-a-job-finishes).
 
 ```sh
 node scripts/loom-job.mjs dispatch --watch          # one local terminal, foreground, Ctrl+C to stop

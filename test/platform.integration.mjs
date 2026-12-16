@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { get } from 'node:http';
+import { get, request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,26 +47,49 @@ function processOutput(context, executable, args, env = process.env) {
   return { child, output: () => output };
 }
 
+// One request over the agent socket (a Unix socket, or a named pipe on Windows).
+function socketCall(socketPath, path, { method, headers, body }) {
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath, path, method, headers: { Host: 'loom.local', ...headers } }, response => {
+      let text = '';
+      response.on('data', chunk => { text += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, json: () => JSON.parse(text) }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 async function loom(context, extraEnv = {}) {
   const port = await portNumber();
-  const tokens = { human: randomBytes(32).toString('hex'), agent: randomBytes(32).toString('hex') };
+  const tokens = { human: randomBytes(32).toString('hex') };
+  const state = mkdtempSync(join(tmpdir(), 'loom-platform-'));
+  context.after(() => rmSync(state, { recursive: true, force: true }));
+  const sessionFile = join(state, 'session.json');
   const { output } = processOutput(context, process.execPath, ['src/server.mjs'], {
-    ...process.env, ...extraEnv, LOOM_PORT: String(port),
-    LOOM_BROWSER_TOKEN: tokens.human, LOOM_AGENT_TOKEN: tokens.agent,
+    ...process.env, ...extraEnv, LOOM_PORT: String(port), LOOM_BROWSER_TOKEN: tokens.human, LOOM_SESSION_FILE: sessionFile,
+    LOOM_CAPTURE_DIR: join(state, 'captures'),
   });
   const url = 'http://127.0.0.1:' + port;
 
+  // The user goes through TCP with the browser token; the agent through the session's socket.
   async function api(path, { role = 'human', method = 'GET', body, status = 200 } = {}) {
-    const headers = { Authorization: 'Bearer ' + tokens[role] };
-    if (body) headers['Content-Type'] = 'application/json';
-    const reply = await fetch(url + '/api' + path, { method, headers, body: body && JSON.stringify(body) });
+    const headers = body ? { 'Content-Type': 'application/json' } : {};
+    let reply;
+    if (role === 'human') {
+      reply = await fetch(url + '/api' + path, { method, headers: { ...headers, Authorization: 'Bearer ' + tokens.human },
+        body: body && JSON.stringify(body) });
+    } else {
+      const socket = JSON.parse(readFileSync(sessionFile, 'utf8')).socket;
+      reply = await socketCall(socket, '/api' + path, { method, headers, body: body && JSON.stringify(body) });
+    }
     assert.equal(reply.status, status, method + ' ' + path);
     return reply.json();
   }
 
   try {
     await until(async () => {
-      try { return await api('/panes'); } catch { return false; }
+      try { return await api('/panes') && await api('/panes', { role: 'agent' }); } catch { return false; }
     }, 'Loom API');
   } catch (error) {
     // The server emits credentials at boot. Report only that it produced diagnostics.

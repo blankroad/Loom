@@ -36,15 +36,14 @@ function pty() {
   return ptyModule;
 }
 
-// Every Loom credential variable: LOOM_BROWSER_TOKEN, LOOM_AGENT_TOKEN, a broker's root
-// or per-agent token variables, and anything else named LOOM_*TOKEN*.
-const credential = name => { const upper = name.toUpperCase(); return upper.startsWith('LOOM_') && upper.includes('TOKEN'); };
+// Every Loom credential variable (LOOM_BROWSER_TOKEN and anything else named LOOM_*TOKEN*), and
+// LOOM_AGENT, so a pane's shell never inherits an agent's name: the user's shell is not an agent.
+const withheld = name => { const upper = name.toUpperCase(); return upper.startsWith('LOOM_') && (upper.includes('TOKEN') || upper === 'LOOM_AGENT'); };
 
-// Windows environment names are case-insensitive, so credentials are dropped whatever
-// their spelling.
+// Windows environment names are case-insensitive, so these are dropped whatever their spelling.
 export function childEnvironment(extra = {}, base = process.env) {
   const env = { ...base, ...extra };
-  for (const name of Object.keys(env)) if (credential(name)) delete env[name];
+  for (const name of Object.keys(env)) if (withheld(name)) delete env[name];
   if (process.platform !== 'win32') {
     env.TERM = 'xterm-256color';
     env.COLORTERM = env.COLORTERM || 'truecolor';

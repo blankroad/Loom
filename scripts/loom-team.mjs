@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 // Local, foreground service entry point. Run it under a user service manager to keep
 // scheduling outside Herdr. Only the workers it starts occupy Herdr panes.
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
-import { issueAgentToken } from '../src/agent-token.mjs';
-import { loopbackOrigin } from '../src/cli.mjs';
+import { validAgentId } from '../src/agent-id.mjs';
 import { readSession, sessionFile, writeSession } from '../src/config.mjs';
 import { dispatchOnce, herdr, NAME, SESSION } from './loom-job-dispatch.mjs';
 import { ID, openStore } from './loom-job-store.mjs';
@@ -86,13 +85,14 @@ function effective(store, job) {
   return store.snapshot(job.id).ack ? 'acknowledged' : job.status;
 }
 
-function writeCredentials(config, worker) {
-  const root = readSession(config.sessionFile);
-  const url = loopbackOrigin(root?.url ?? '');
-  if (!url || !root?.agentToken) throw new Error('Start the Loom workspace server with the configured session file');
-  writeSession(join(config.stateDir, worker.name + '.session.json'), {
-    url, agentToken: issueAgentToken(root.agentToken, worker.name),
-  });
+// Workers connect through the workspace's own agent socket and name themselves with LOOM_AGENT,
+// so nothing is issued per worker: only check that the workspace is up.
+function requireWorkspace(config) {
+  const socket = readSession(config.sessionFile)?.socket;
+  // A Windows named pipe has no file to look for; the worker's first call reports it if gone.
+  if (typeof socket !== 'string' || !socket || (!socket.startsWith('\\\\') && !existsSync(socket))) {
+    throw new Error('Start the Loom workspace (loom up) with the configured session file ' + config.sessionFile);
+  }
 }
 
 function identity(agent) {
@@ -128,12 +128,12 @@ async function provision(config, store, job, records) {
   if (!profile) return update(store, job, 'queued', 'Role is no longer configured');
   // Herdr worker name limit and a unique suffix across tasks and service restarts.
   const worker = { name: 'loom-' + job.role.slice(0, 10) + '-' + job.id.replaceAll('-', '').slice(0, 16) };
-  writeCredentials(config, worker);
+  if (!validAgentId(worker.name)) throw new Error('Worker name ' + worker.name + ' is not a valid agent name');
+  requireWorkspace(config);
   const workerEnv = [
-    '--env', 'LOOM_SESSION_FILE=' + join(config.stateDir, worker.name + '.session.json'),
-    '--env', 'LOOM_AGENT_TOKEN=',
+    '--env', 'LOOM_SESSION_FILE=' + config.sessionFile,
+    '--env', 'LOOM_AGENT=' + worker.name,
     '--env', 'LOOM_BROWSER_TOKEN=',
-    '--env', 'LOOM_URL=',
     '--env', 'LOOM_TEAM_CONFIG=' + config.filename,
     '--env', 'LOOM_JOBS_DIR=' + config.jobsDir,
     '--env', 'LOOM_PANE_GROUP=' + job.task,
@@ -143,10 +143,7 @@ async function provision(config, store, job, records) {
     herdr(config.session, ['pane', 'list', '--workspace', config.workspace]),
     herdr(config.session, ['tab', 'list', '--workspace', config.workspace]),
   ]);
-  if (!panes.result || !tabs.result) {
-    rmSync(join(config.stateDir, worker.name + '.session.json'), { force: true });
-    return update(store, job, 'queued', 'Herdr workspace unavailable');
-  }
+  if (!panes.result || !tabs.result) return update(store, job, 'queued', 'Herdr workspace unavailable');
   let placement;
   for (const tab of [...tabs.result.tabs].reverse()) {
     const owned = groups.get(tab.tab_id);
@@ -241,7 +238,8 @@ async function allocate(config, store) {
       if (result.result?.agent && isWorker(result.result.agent, previous)) {
         const { agent } = result.result;
         if (!READY.has(agent.agent_status) || !agent.interactive_ready || agent.focused) continue;
-        writeCredentials(config, previous);
+        // A reused worker reaches the same workspace as a new one: no prompt while it is down.
+        try { requireWorkspace(config); } catch (error) { update(store, job, 'queued', error.message); continue; }
         job.worker = { ...previous };
         await sendAssignment(config, store, job, agent);
         continue;
@@ -284,14 +282,7 @@ async function collect(config, store) {
       return info?.shell_pid && info.foreground_processes?.length === 1 && info.foreground_processes[0].pid === info.shell_pid;
     })) continue;
     const reply = await herdr(config.session, ['tab', 'close', tab.tab_id]);
-    if (reply.result) {
-      closing.push(tab.tab_id);
-      for (const { worker } of owners) {
-        if (live.some(pane => pane.pane_id === worker.origin.paneId && pane.terminal_id === worker.terminalId)) {
-          rmSync(join(config.stateDir, worker.name + '.session.json'), { force: true });
-        }
-      }
-    }
+    if (reply.result) closing.push(tab.tab_id);
   }
   return closing;
 }

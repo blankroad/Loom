@@ -3,7 +3,6 @@
 
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,7 +10,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 
 import { main } from '../src/cli.mjs';
 import { normalizeLine } from '../src/search.mjs';
-import { startLoom } from './backend-support.mjs';
+import { fakeAgentSocket, startLoom } from './backend-support.mjs';
 
 const skip = process.platform === 'win32' ? 'POSIX shell printf' : false;
 
@@ -40,7 +39,7 @@ function scratch(context) {
 async function server(context, extra = {}) {
   const sessionFile = scratch(context);
   const loom = await startLoom(context, { LOOM_SESSION_FILE: sessionFile, ...extra });
-  return { loom, env: { LOOM_URL: loom.url, LOOM_AGENT_TOKEN: loom.tokens.agent, LOOM_SESSION_FILE: sessionFile } };
+  return { loom, env: loom.cliEnv() };
 }
 
 async function json(args, env) {
@@ -220,11 +219,11 @@ test('search: trimmed retention is reported, and a token from another run is ref
 
 // ---- review round 1 regressions against a scripted loopback API ----------------------------
 
-// A loopback server that answers the pane list and output reads from `script`, so a run can
-// change between two calls exactly where the review placed it.
+// A server on a scratch agent socket that answers the pane list and output reads from `script`,
+// so a run can change between two calls exactly where the review placed it.
 async function scripted(context, script) {
   const requests = [];
-  const fake = createServer((req, res) => {
+  const { sessionFile } = await fakeAgentSocket(context, (req, res) => {
     requests.push(req.url);
     const reply = script(new URL(req.url, 'http://loopback'), requests.length);
     if (reply === 'drop') return req.socket.destroy();
@@ -237,11 +236,7 @@ async function scripted(context, script) {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
     res.end(text);
   });
-  await new Promise(resolve => fake.listen(0, '127.0.0.1', resolve));
-  context.after(() => new Promise(resolve => { fake.closeAllConnections(); fake.close(resolve); }));
-  const env = { LOOM_URL: 'http://127.0.0.1:' + fake.address().port, LOOM_AGENT_TOKEN: 'scripted-agent-token-000',
-    LOOM_SESSION_FILE: scratch(context) };
-  return { env, requests };
+  return { env: { LOOM_SESSION_FILE: sessionFile }, requests };
 }
 
 const list = run => ({ panes: [{ id: 1, kind: 'shell', run }] });

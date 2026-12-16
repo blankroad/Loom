@@ -1,10 +1,11 @@
 # Loom CLI reference
 
-`node src/cli.mjs <command> [arguments]`, run from the repository root. `node src/cli.mjs --help` prints the installed syntax. This page adds behavior checked against `src/cli.mjs`. Flags accept `--name value` or `--name=value`. Put `--` before text that starts with `--`.
+`loom <command> [arguments]` (or `node <checkout>/src/cli.mjs`), from any directory. `loom --help` prints the installed syntax. This page adds behavior checked against `src/cli.mjs`. Flags accept `--name value` or `--name=value`. Put `--` before text that starts with `--`.
 
 ## Contents
 
 - [Connection and environment](#connection-and-environment)
+- [Install](#install)
 - [Commands](#commands)
 - [`up` in detail](#up-in-detail)
 - [`search` in detail](#search-in-detail)
@@ -13,22 +14,36 @@
 
 ## Connection and environment
 
+The CLI reads `socket` from the session file and sends every request over that agent socket: a Unix socket next to the session file (`session.sock`, mode 0600 in a 0700 directory) on macOS and Linux, or a named pipe with a random name per server start on Windows. No token is used; the socket's permissions are the credential. A socket request is always an agent, never the user. The loopback TCP port serves only the browser token.
+
 | Variable | Effect |
 |---|---|
-| `LOOM_SESSION_FILE` | Session file with `url` and `agentToken` (default `~/.loom/session.json`). The server writes it on start (mode 0600) and removes it on a clean stop. |
-| `LOOM_URL` | Workspace URL. It must be a loopback `http` origin (`127.0.0.1`, `localhost`, `[::1]`), otherwise exit 2. Default: the session file's URL, else `http://127.0.0.1:4317`. |
-| `LOOM_AGENT_TOKEN` | Agent token, root or scoped. It overrides the session file's token. A session token is sent only to its own URL. |
+| `LOOM_SESSION_FILE` | Session file `{ url, socket, pid }` (default `~/.loom/session.json`). The server writes it on start (mode 0600) and removes it and its socket on a clean stop. No session file: exit 1, run `up`. |
+| `LOOM_AGENT` | Your agent name, sent as `X-Loom-Agent`: 1 to 32 characters of `a-z 0-9 _ -`, starting with a letter. `agent` and `human` are reserved. An invalid name is exit 2. Unset or empty: the legacy agent `agent`. Pane shells never inherit it. |
 | `LOOM_PANE_GROUP` | Default `--group` for `open`. An explicit `--group ""` means no group. |
 | `LOOM_APP` | App that `up` starts: a `.app` bundle (macOS, started with `open -a`) or an executable. If it is set but missing, `up` exits 1. |
 
-The server side (`npm start`, which runs `node src/server.mjs`) reads `LOOM_PORT` (default 4317), `LOOM_SESSION_FILE`, `LOOM_AGENT_TOKEN`, `LOOM_CAPTURE_DIR` (ETH recordings, default `~/.loom/captures`), `LOOM_RETAIN`, `LOOM_MAX_PANES` (default 64) and `LOOM_DEFAULT_SHELL=0` (skips the initial pane 1 shell). To test without touching the user's workspace, start a scratch server on another port. Give the server and the CLI the same scratch `LOOM_SESSION_FILE`, and set `LOOM_CAPTURE_DIR`. Stop only the PID you started.
+`LOOM_URL` and `LOOM_AGENT_TOKEN` were removed: if set, they are ignored with one `… is no longer used` line on stderr each, and the exit status is unchanged.
+
+A sandbox (Claude Code, Codex) may block Unix sockets or pipes. `EPERM` or `EACCES` in `Cannot reach Loom at …` means the CLI must run outside the sandbox or with the socket allowed.
+
+The server side (`npm start`, which runs `node src/server.mjs`) reads `LOOM_PORT` (default 4317), `LOOM_SESSION_FILE`, `LOOM_BROWSER_TOKEN`, `LOOM_CAPTURE_DIR` (ETH recordings, default `~/.loom/captures`), `LOOM_RETAIN`, `LOOM_MAX_PANES` (default 64) and `LOOM_DEFAULT_SHELL=0` (skips the initial pane 1 shell). On start it refuses a socket path over 103 bytes (keep a custom `LOOM_SESSION_FILE` short), a path that is not a socket, and a socket a live Loom still answers on; a dead socket left by a crash is replaced. It removes only the socket it created. To test without touching the user's workspace, start a scratch server on another port. Give the server and the CLI the same scratch `LOOM_SESSION_FILE`, and set `LOOM_CAPTURE_DIR`. Stop only the PID you started.
+
+## Install
+
+| Command | Effect |
+|---|---|
+| `install [--bin DIR] [--no-skills] [--no-path]` | Writes the launcher and links the skill. macOS/Linux: `DIR` (default `~/.local/bin`)`/loom`, a `#!/bin/sh` script with the marker `# loom-cli-shim v1` that runs this Node with this `src/cli.mjs`; prints a hint if `DIR` is not on `PATH`. Windows: `DIR` (default `%LOCALAPPDATA%\Loom\bin`)`\loom.cmd` (marker `rem loom-cli-shim v1`) plus a `loom` sh script for Git Bash, and `DIR` is added to the user `Path` unless `--no-path` (takes effect in new terminals). Skill links: `~/.claude/skills/loom` and `~/.codex/skills/loom` → `.agents/skills/loom` (a junction on Windows); an agent home that does not exist is skipped (`not linked`), without a conflict. `--no-skills` leaves the links alone. |
+| `uninstall [--bin DIR] [--no-path]` | Removes only our launchers, our links, and the `Path` entry install added. |
+
+Only a launcher with the marker and a link to some `…/.agents/skills/loom` count as ours; those are replaced (`updated`) or left as they are (`already current`). Anything else in the way is left untouched and printed on stderr as `skipped: PATH: reason`, and the exit status is 1. Otherwise it is 0. The packaged app runs `install` at each start (only changes are logged).
 
 ## Commands
 
 | Command | Notes |
 |---|---|
-| `up [--timeout S]` | Prints `Loom running: URL (pid N)` and starts nothing when the workspace for the session file (or `LOOM_URL`) answers `whoami`. Otherwise it starts the desktop app, waits until it answers (default 30 s), and prints `Loom started: URL (pid N)`. Stderr names what it started: `loom: starting LABEL (pid M)`. Details in [`up` in detail](#up-in-detail). |
-| `whoami` | Prints the agent ID the token acts as (`agent` for the legacy root token). |
+| `up [--timeout S]` | Prints `Loom running: URL (pid N)` and starts nothing when the socket in the session file answers `whoami`. Otherwise it starts the desktop app, waits until it answers on the socket (default 30 s), and prints `Loom started: URL (pid N)`. Stderr names what it started: `loom: starting LABEL (pid M)`. Details in [`up` in detail](#up-in-detail). |
+| `whoami` | Prints the agent name this connection acts as: `LOOM_AGENT`, or `agent` without it. |
 | `list [--json]` | One tab-separated line per pane: `id kind status[(exit)] input:OWNER by:CREATOR watched:A,B\|- group:G\|- title`. `--json` adds `owner`, `ownerAgent`, `generation`, `dirty`, `inputRevision`, `createdByAgent`, `watchingAgents`, `exitCode`. Capture panes also have `target`, and ETH panes have `filter`, `display`, `decodeAs` and `capture`, the pcapng path. |
 | `open shell [--group L]` | Local login shell. Prints the new ID (`--json` prints the pane record). |
 | `open ssh HOST [--group L]` | OpenSSH with the user's config and known hosts. HOST is an alias or `[user@]host`. Missing HOST: exit 2. |
@@ -50,15 +65,14 @@ The server side (`npm start`, which runs `node src/server.mjs`) reads `LOOM_PORT
 
 | Situation | Result |
 |---|---|
-| Session file's server answers `whoami` | Reuse it. Exit 0 `Loom running` |
-| `LOOM_URL` is set | Only check that URL with `LOOM_AGENT_TOKEN` or the matching session token. Exit 0, or exit 1 (`up starts no app when LOOM_URL is set`) |
-| Session file names a live pid that doesn't answer | Exit 1 (`… does not answer …; up does not start a second one`). Check it with the user |
+| The socket in the session file answers `whoami` | Reuse it. Exit 0 `Loom running` |
+| Session file names a live pid whose socket doesn't answer | Exit 1 (`… does not answer at SOCKET …; up does not start a second one`). Check it with the user; inside a sandbox, see [sandbox](#connection-and-environment) |
 | Session file is stale (pid gone) or missing | Start the app (below) |
 | Port held by a program that isn't this Loom | Wait 3 s in case Loom is starting, then exit 1 (`Port N … is in use …`) |
 | App exits non-zero | After a 3 s grace period, in case another instance won a start-up race, exit 1 with the exit code. A program that can't be started fails at once |
 | No answer by `--timeout` | Exit 4 |
 
-App order: `LOOM_APP`. On macOS, `dist/Loom.app`, then `/Applications/Loom.app`. Otherwise `node desktop/main.mjs`. An app bundle is started with `open -a`, which doesn't pass environment variables. So when any workspace setting is non-default (`LOOM_PORT`, `LOOM_SESSION_FILE`, `LOOM_AGENT_TOKEN`, `LOOM_BROWSER_TOKEN`, `LOOM_CAPTURE_DIR`, `LOOM_RETAIN`, `LOOM_MAX_PANES`, `LOOM_DEFAULT_SHELL`), `up` starts `node desktop/main.mjs` with the current environment instead. Other apps are started detached, with the current environment, so the window outlives the CLI. The desktop app is single-instance per session file and port.
+App order: `LOOM_APP`. Then the packaged app the CLI runs from (its `packed.json` launcher: the `.app` on macOS, `loom-app` on Linux; on Windows the app's `desktop/main.mjs` with its Node). Then on macOS `dist/Loom.app`, `/Applications/Loom.app`, `~/Applications/Loom.app`. Otherwise `node desktop/main.mjs`. An app bundle is started with `open -a`, which doesn't pass environment variables. So when any workspace setting is non-default (`LOOM_PORT`, `LOOM_SESSION_FILE`, `LOOM_BROWSER_TOKEN`, `LOOM_CAPTURE_DIR`, `LOOM_RETAIN`, `LOOM_MAX_PANES`, `LOOM_DEFAULT_SHELL`), `up` starts `node desktop/main.mjs` with the current environment instead. Other apps are started detached, with the current environment, so the window outlives the CLI. The desktop app is single-instance per session file and port.
 
 ## `search` in detail
 
@@ -85,10 +99,13 @@ App order: `LOOM_APP`. On macOS, `dist/Loom.app`, then `/Applications/Loom.app`.
 
 | Exit | Typical message | Meaning |
 |---|---|---|
-| 1 | `No agent token: set LOOM_AGENT_TOKEN or start the server to write …` | No session file. Run `up`, or set `LOOM_SESSION_FILE` to the one you were given. |
-| 1 | `Cannot reach Loom at http://…: ECONNREFUSED` | The session file is stale or the server is stopped. Run `up`. |
-| 2 | `The saved agent token belongs to …, not …` | `LOOM_URL` points to another server. Set its `LOOM_AGENT_TOKEN`. |
-| 2 | `LOOM_URL must be a loopback http origin …` | Only loopback URLs are allowed. |
+| 1 | `Loom is not running for … (no session file); start it with loom up` | Run `up`, or set `LOOM_SESSION_FILE` to the one you were given. |
+| 1 | `Cannot reach Loom at SOCKET: ECONNREFUSED; start it with loom up` (or `ENOENT`) | The session file is stale or the server is stopped. Run `up`. On Windows SOCKET reads `the agent pipe in SESSION-FILE`: the pipe name is never printed. |
+| 1 | `Loom at SOCKET did not answer in time; run loom up to check it` | The socket accepted but no reply came within 15 s (plus the `--wait` of an output read, which the server caps at 30 s). Run `up`; it reports a Loom that does not answer. |
+| 1 | `Cannot reach Loom at SOCKET: EPERM; a sandbox may block …` | Run `loom` outside the sandbox or allow the socket. |
+| 1 | `… names no agent socket (an older Loom wrote it) …` | The running Loom predates the socket. Ask the user to restart it. |
+| 1 | `skipped: PATH: …` (from `install`/`uninstall`) | Something not ours is in the way. Tell the user; never delete it. |
+| 2 | `LOOM_AGENT="…" is refused. Agent names are …` | Pick a valid name that is not `agent` or `human`. |
 | 3 | `The user owns input on pane N; keep observing` | Don't retry. Report it to the user. |
 | 3 | `Take input on pane N first` | `take` first. |
 | 3 | `Agent X owns input on pane N; keep observing` | Another agent holds the pane. |

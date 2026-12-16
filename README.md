@@ -11,19 +11,60 @@ npm ci
 npm start
 ```
 
-Open the loopback URL printed by the server. Its fragment authorizes the browser and should stay local. The browser and agent have separate capabilities. By default, the server saves the local agent capability in `~/.loom/session.json` and the CLI reads it automatically. Set `LOOM_SESSION_FILE` on both sides to isolate a workspace. The server can also use a caller-provided `LOOM_AGENT_TOKEN`.
+Open the loopback URL printed by the server. Its fragment authorizes the browser and should stay local. Agents use the `loom` CLI, which connects through a local socket instead (see [Connect agents](#connect-agents)).
+
+Put the `loom` command on your `PATH` once from the checkout (the packaged app does this itself):
 
 ```sh
-node src/cli.mjs list
-node src/cli.mjs watch 1
-node src/cli.mjs read 1
-node src/cli.mjs take 1
-node src/cli.mjs run 1 "printf 'LOOM_%s\\n' DONE" --expect LOOM_DONE
-node src/cli.mjs release 1
-node src/cli.mjs search 1 --literal LOOM_DONE --context 1
+node src/cli.mjs install
 ```
 
-Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The example command uses a POSIX shell. On PowerShell, use `Write-Output ('LOOM_' + 'DONE')`. Run `node src/cli.mjs --help` for available commands.
+```sh
+loom list
+loom watch 1
+loom read 1
+loom take 1
+loom run 1 "printf 'LOOM_%s\\n' DONE" --expect LOOM_DONE
+loom release 1
+loom search 1 --literal LOOM_DONE --context 1
+```
+
+Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The example command uses a POSIX shell. On PowerShell, use `Write-Output ('LOOM_' + 'DONE')`. Run `loom --help` for available commands. Without the install, `node src/cli.mjs` from the checkout works the same way.
+
+### Connect agents
+
+The server listens on two endpoints with separate users:
+
+- **The loopback port** (`127.0.0.1:LOOM_PORT`, default 4317) serves the browser and desktop window. Every API call needs the browser token from the URL fragment. That token is the user, the only principal with the user's rights, such as resizing panes and taking input ahead of agents. Agent tokens no longer exist.
+- **The agent socket** serves agents. On macOS and Linux it is a Unix socket next to the session file (`~/.loom/session.sock`), mode 0600 in a 0700 directory, so only your account can connect. On Windows it is a named pipe with a random name chosen at each start (`\\.\pipe\loom-<user>-<random>`), which only the session file records. A connection to the socket is an agent, never the user, even if it sends the browser token.
+
+The server writes the session file `~/.loom/session.json` (mode 0600) with `{ url, socket, pid }` and removes it, and its socket, when it stops. The CLI reads the socket from the session file, so it needs no token. Set `LOOM_SESSION_FILE` on both sides to isolate a workspace; on macOS and Linux keep its path short, since a socket path is limited to 103 bytes. A server whose socket path is already in use by a live Loom refuses to start; a socket left by a crash is replaced.
+
+An agent names itself with `LOOM_AGENT=<name>` (1 to 32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter; `agent` and `human` are reserved). Input leases, observation lists and close rights belong to that name. Without `LOOM_AGENT` the CLI acts as the legacy agent `agent`. The name is a label for cooperating agents of the same account, not a security boundary: the socket's file permissions are. Pane shells do not inherit `LOOM_AGENT` or any `LOOM_*TOKEN*` variable.
+
+| Variable | Side | Meaning |
+| --- | --- | --- |
+| `LOOM_SESSION_FILE` | server, CLI | Session file (default `~/.loom/session.json`); the agent socket sits next to it |
+| `LOOM_AGENT` | CLI | This agent's name, sent as the `X-Loom-Agent` header |
+| `LOOM_PORT` | server, `up` | Loopback port for the browser (default 4317) |
+| `LOOM_BROWSER_TOKEN` | server | Browser token to use instead of a random one |
+| `LOOM_PANE_GROUP` | CLI | Default `--group` for `open` |
+| `LOOM_APP` | `up` | App to start |
+| `LOOM_CAPTURE_DIR` | server | ETH recordings (default `~/.loom/captures`) |
+
+`LOOM_URL` and `LOOM_AGENT_TOKEN` were removed; the CLI and server ignore them with a warning.
+
+Claude Code and Codex sandboxes can block Unix sockets and named pipes. If `loom` reports `EPERM` or cannot reach the socket from inside a sandbox, run it outside the sandbox or allow the socket.
+
+#### Install the command and the skill
+
+`loom install [--bin DIR] [--no-skills] [--no-path]` writes a small `loom` launcher and links the loom skill into the agents' global skill folders, so an agent in any repository can run `loom up`:
+
+- **macOS and Linux.** `~/.local/bin/loom`, a shell script that runs this Node with this `src/cli.mjs`. Install prints a hint when the folder is not on `PATH`; it does not edit shell profiles.
+- **Windows.** `%LOCALAPPDATA%\Loom\bin\loom.cmd`, plus an extensionless `loom` script for Git Bash. Install adds that folder to your user `Path` (HKCU\Environment) unless `--no-path` is given; open a new terminal to use it.
+- **Skill links.** `~/.claude/skills/loom` and `~/.codex/skills/loom` point to `.agents/skills/loom` (a directory junction on Windows, which needs no administrator rights). An agent home folder that does not exist is skipped.
+
+Install replaces only its own launchers (marked `loom-cli-shim v1`) and its own links to `.agents/skills/loom`. Any other file, link or directory in the way is left alone and reported as skipped, and the exit status is 1. Running install again reports `already current`. `loom uninstall [--bin DIR] [--no-path]` removes only what install created, including the `Path` entry it added.
 
 ### Run as a desktop app
 
@@ -34,9 +75,9 @@ npm ci
 npm run app
 ```
 
-The app writes `~/.loom/session.json` like `npm start`, so the CLI and agents can see the panes in the window as they change. Closing the window or quitting the app (Cmd+Q) stops the workspace. This ends its shells, SSH sessions, and UART connections and removes the session file. Cmd+W does not close the window. If you start the app again for the same session file and port, it brings the existing window to the front. If `LOOM_PORT` (default 4317) is already in use, the app shows an error and exits. It does not connect to the existing process or change its session file. Links to other sites open in the default browser.
+The app writes `~/.loom/session.json` and opens the agent socket like `npm start`, so the CLI and agents can see the panes in the window as they change. Closing the window or quitting the app (Cmd+Q) stops the workspace. This ends its shells, SSH sessions, and UART connections and removes the session file and the socket. Cmd+W does not close the window. If you start the app again for the same session file and port, it brings the existing window to the front. If `LOOM_PORT` (default 4317) is already in use, the app shows an error and exits. It does not connect to the existing process or change its session file. Links to other sites open in the default browser.
 
-Agents start with `node src/cli.mjs up`. If the desktop app or `npm start` is already serving the session file, `up` reuses it and prints `Loom running: URL (pid N)`. Otherwise it starts the desktop app, waits until it answers (default 30 s, `--timeout S`), and prints `Loom started: …`. It never starts a second workspace. Set `LOOM_APP` to choose the app. With a non-default `LOOM_PORT` or `LOOM_SESSION_FILE`, `up` starts `node desktop/main.mjs` with that environment, because an app bundle opened by macOS does not receive it.
+Agents start with `loom up`. If the desktop app or `npm start` answers on the socket named in the session file, `up` reuses it and prints `Loom running: URL (pid N)`. Otherwise it starts the desktop app, waits until it answers on the socket (default 30 s, `--timeout S`), and prints `Loom started: …`. It never starts a second workspace. Set `LOOM_APP` to choose the app. Otherwise `up` starts the packaged app it runs from, then on macOS `dist/Loom.app`, `/Applications/Loom.app` or `~/Applications/Loom.app`, else `node desktop/main.mjs`. With a non-default `LOOM_PORT` or `LOOM_SESSION_FILE`, `up` starts `node desktop/main.mjs` with that environment, because an app bundle opened by macOS does not receive it.
 
 A Loom started from Finder or a desktop launcher gets a minimal `PATH`. At startup it reads `PATH` from your login shell (`$SHELL -ilc`), so tools from Homebrew or a version manager, such as `ssh`, `tcpdump`, and `dumpcap`, stay available. Set `LOOM_DESKTOP_LOGIN_PATH=0` to skip this. Set `LOOM_DESKTOP_DEVTOOLS=1` to enable the web inspector.
 
@@ -48,12 +89,12 @@ npm run app:pack -- --system-node     # no runtime; uses Node 22+ from the login
 npm run app:pack -- --node /path/to/node
 ```
 
-The bundle contains the app files and production dependencies for this platform (about 10 MB), plus a Node runtime. The current `node` is copied when it is a standalone build. If it uses shared libraries from Homebrew or a Linux distribution, the packager downloads the official build of the same version from nodejs.org and checks it against `SHASUMS256.txt`. The bundle is not signed or notarized. A locally built copy opens normally. If you copy it to another Mac, Gatekeeper may block it. Open it from the Finder context menu, or build it on that Mac. Linux and Windows packaging creates a `dist/Loom-<platform>-<arch>/` folder with a launcher. That output has not been verified on those systems.
+The bundle contains the app files, the loom skill (`.agents/skills/loom`) and production dependencies for this platform (about 10 MB), plus a Node runtime. A `packed.json` at the app root marks it as packaged: at each start the app quietly runs `loom install` with its own Node and files, so the `loom` command and the skill links follow the app. Install problems are only logged and never stop the app. `npm run app` from a checkout never installs anything. The current `node` is copied when it is a standalone build. If it uses shared libraries from Homebrew or a Linux distribution, the packager downloads the official build of the same version from nodejs.org and checks it against `SHASUMS256.txt`. The bundle is not signed or notarized. A locally built copy opens normally. If you copy it to another Mac, Gatekeeper may block it. Open it from the Finder context menu, or build it on that Mac. Linux and Windows packaging creates a `dist/Loom-<platform>-<arch>/` folder with a launcher. That output has not been verified on those systems.
 
-If only the app is installed, run the CLI with its bundled Node:
+After the app has started once, `loom` runs the CLI with the app's bundled Node. To install by hand instead:
 
 ```sh
-/Applications/Loom.app/Contents/MacOS/node /Applications/Loom.app/Contents/Resources/app/src/cli.mjs list
+/Applications/Loom.app/Contents/MacOS/node /Applications/Loom.app/Contents/Resources/app/src/cli.mjs install
 ```
 
 The icon source is `desktop/icon/loom.svg`. After you edit it, run `node desktop/icon/build.mjs` on macOS to regenerate the `.icns`, `.ico`, PNG, and favicon files.
@@ -76,9 +117,9 @@ Terminal panes bundle [JetBrainsMono Nerd Font Mono](https://github.com/ryanoasi
 `search` finds complete lines in one pane's retained output without taking input. It fixes the end of output when it starts, so output that arrives meanwhile is not searched. Matching and output use plain text, with terminal escape sequences and CR removed, like `read`. `--raw` shows the original line. Results give each line's cursor range in the original output, and report what could not be checked: output already trimmed from retention, a partial line at either end, or a line over 65536 characters.
 
 ```sh
-node src/cli.mjs search 3 --literal "boot complete" --count
-node src/cli.mjs search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json
-node src/cli.mjs search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json --resume TOKEN
+loom search 3 --literal "boot complete" --count
+loom search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json
+loom search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json --resume TOKEN
 ```
 
 The default is a case-sensitive fixed string. `--regex` takes Rust `regex` syntax and runs in linear time. `--json` returns the scanned ranges, `gaps`, the `unscanned` rest and a `next` token. A page stops after the match limit, 15 s of scanning, or 4 MiB of output. A `--regex` check that runs over 1 s on one line is stopped, and that line is reported as a `regex_timeout` gap. Repeat the same pattern and options with `--resume TOKEN` to continue up to the same end. A token is valid only for the same pane run. After a server restart, or for a closed pane, it is refused. Exit 0 means the search ran. Check `count` and `complete`.
@@ -88,9 +129,9 @@ The default is a case-sensitive fixed string. `--regex` takes Rust `regex` synta
 Choose **CAN** in the pane picker and leave the target blank for the simulator, or enter a single SocketCAN interface such as `can0`. The simulator works on all supported hosts and uses the synthetic `0x310` status frame from the earlier Loom CAN fixture. Live capture requires Linux, an already configured SocketCAN interface, and `candump` from `can-utils` on the Loom host.
 
 ```sh
-node src/cli.mjs open can --group bench
-node src/cli.mjs open can can0 --group bench
-node src/cli.mjs read 2 --follow
+loom open can --group bench
+loom open can can0 --group bench
+loom read 2 --follow
 ```
 
 Use the pane ID returned by `open`. The existing pane log view can filter and save the retained output. For a longer capture, redirect `read ID --follow` to a file while the reader is running. The CAN pane displays frames and reports capture errors. It does not send CAN frames or change the interface configuration.
@@ -110,14 +151,14 @@ Live capture reads pcap from `tcpdump` on Linux and macOS, or from Wireshark's `
 Simulated and live panes record every packet to `~/.loom/captures/` as pcapng. Set `LOOM_CAPTURE_DIR` to choose another directory. `list --json` reports the path as `capture`, and the file remains after the pane closes.
 
 ```sh
-node src/cli.mjs open eth --group bench
-node src/cli.mjs open eth en5 --filter "tcp port 13400" --display "doip" --group bench
-node src/cli.mjs read 3 --cursor end --until "NRC" --timeout 10
-node src/cli.mjs eth list 3 --display "uds.sid == 0x22"
-node src/cli.mjs eth show 3 42 --hex
-node src/cli.mjs eth stats 3 --by conv
-node src/cli.mjs eth export 3 --display "doip" --out diag.pcapng
-node src/cli.mjs eth list ./bench.pcapng
+loom open eth --group bench
+loom open eth en5 --filter "tcp port 13400" --display "doip" --group bench
+loom read 3 --cursor end --until "NRC" --timeout 10
+loom eth list 3 --display "uds.sid == 0x22"
+loom eth show 3 42 --hex
+loom eth stats 3 --by conv
+loom eth export 3 --display "doip" --out diag.pcapng
+loom eth list ./bench.pcapng
 ```
 
 The `eth` commands decode in the CLI process and accept a pane ID or a pcap or pcapng file. A file needs no running server, so the same analysis works without Wireshark. The ETH pane does not send packets or change the interface. Run send or diagnostic tools in a visible shell pane, and watch the result in the ETH pane.
@@ -172,7 +213,7 @@ node scripts/loom-team.mjs --config .loom-team.json status
 
 The first assignment for a task and role starts a worker. Follow-ups reuse its original worker when ready. The allocator groups up to two workers from the same task per tab, then opens an additional tab. It uses existing allocator-owned space where possible and preserves the focused tab. `status` reports the returned Herdr locations. A worker reads the task and acknowledges it with the commands in its prompt. An uncertain allocation or delivery stays visible for inspection. After inspecting Herdr, use `cancel ID` to retire an unresolved allocation and free the role for later work.
 
-Each worker receives a scoped Loom session file and task group. Set `LOOM_SESSION_FILE` to that file when operating Loom from the worker's own shell. Scoped credentials distinguish watchers, writers and pane creators, while the legacy token remains available to existing clients. This separation operates at the Loom API; OS accounts still control filesystem access.
+Each worker starts with the workspace's own `LOOM_SESSION_FILE`, its name as `LOOM_AGENT` (the Herdr worker name) and its task group as `LOOM_PANE_GROUP`. Nothing is issued per worker. The names distinguish watchers, writers and pane creators, while a client without `LOOM_AGENT` remains the legacy agent `agent`. This separation operates at the Loom API between cooperating agents of one account; the socket's file permissions and OS accounts control access. The allocator keeps work queued while the session file names no existing socket.
 
 After handoff and normal worker exits, `node scripts/loom-team.mjs --config .loom-team.json collect` checks allocator-owned tabs and closes those that contain only their original shell panes. Live agents, focused tabs and mixed tabs remain available. Run collection after handing back those tabs, since Herdr's inspect and close commands are separate operations.
 
@@ -180,15 +221,15 @@ After handoff and normal worker exits, `node scripts/loom-team.mjs --config .loo
 
 | Skill | Use |
 | --- | --- |
-| [task-team](.agents/skills/task-team/SKILL.md) | Team assignment, foreground workers, review and handoff |
-| [herdr](.agents/skills/herdr/SKILL.md) | Herdr pane orchestration and verified foreground command execution |
-| [loom](.agents/skills/loom/SKILL.md) | CLI and terminal sharing, observation and input ownership |
+| `.agents/skills/task-team/SKILL.md` (in a Loom checkout) | Team assignment, foreground workers, review and handoff |
+| `.agents/skills/herdr/SKILL.md` (in a Loom checkout) | Herdr pane orchestration and verified foreground command execution |
+| [loom](.agents/skills/loom/SKILL.md) (also in the app) | CLI and terminal sharing, observation and input ownership |
 
 Codex reads the project skills under `.agents/skills/`. Claude Code can discover the corresponding entries under `.claude/skills/`. Project hooks route recognized build, flash, and device-test commands to the visible workflow when enabled and trusted in the host. These checks cover recognizable command forms. Follow the skill for scripted or project-specific commands as well.
 
 For implementation with independent work areas, `AGENTS.md` carries the task-team workflow and ownership into follow-ups. Run `node scripts/team-preflight.mjs --session NAME` to check the intended Herdr session and existing workers. Record the Herdr pane IDs and verify each worker receives its assignment. The project prompt hook reinforces explicit task-team and Herdr parallel requests. The tool hook blocks supported built-in worker calls and known headless commands such as `codex exec` and `claude --print`. The host must support and trust the project hooks for these checks to run. The preflight and direct Herdr workflow also work without hooks.
 
-At handoff, task-team checks [temporary Herdr tabs](.agents/skills/herdr/SKILL.md#close-unused-task-tabs). It closes finished task tabs whose panes have returned to their shell prompts and preserves shared tabs and live connections.
+At handoff, task-team checks temporary Herdr tabs ("Close unused task tabs" in `.agents/skills/herdr/SKILL.md` in a Loom checkout). It closes finished task tabs whose panes have returned to their shell prompts and preserves shared tabs and live connections.
 
 ## Verify
 

@@ -1,26 +1,31 @@
 // HTTP surface: static web client, vendored xterm assets and the pane API.
 //
-// Only loopback Host names are served, foreign Origins are refused, no CORS headers are
-// ever sent, and every API call needs a bearer token. The browser token acts as the
-// human (the only privileged principal), the configured agent token as the legacy agent
-// 'agent', and a token from issueAgentToken as that named agent (src/agent-token.mjs).
-// Every agent can list panes and observe output; input, watch lists and closing are
-// scoped to the agent's own ID. Request bodies never reach a command line except as a
-// validated SSH destination or UART path.
+// Two listeners share one handler:
+//   - The loopback TCP port serves the user only. Only loopback Host names are served, foreign
+//     Origins are refused, no CORS headers are ever sent, and every API call needs the browser
+//     token as a bearer token. That token is the human, the only privileged principal.
+//   - The agent socket (src/agent-socket.mjs) serves agents only. Its file permissions are the
+//     credential, so it takes no token, and an Authorization header there is ignored: a socket
+//     request is never the human. The agent names itself with X-Loom-Agent (src/agent-id.mjs);
+//     without the header it is the legacy agent 'agent'. Host is not checked there.
+// Every agent can list panes and observe output; input, watch lists and closing are scoped to
+// the agent's own name. Request bodies never reach a command line except as a validated SSH
+// destination or UART path.
 
+import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, extname, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { authenticate } from './agent-token.mjs';
+import { AGENT_ID_RULE, LEGACY_AGENT, validAgentId } from './agent-id.mjs';
+import { MAX_WAIT_MS } from './config.mjs';
 import { httpError } from './workspace.mjs';
 
 const require = createRequire(import.meta.url);
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const MAX_BODY = 1 << 20;
-const MAX_WAIT_MS = 30_000;
 const MAX_READ = 1 << 20;
 
 const TYPES = {
@@ -60,8 +65,17 @@ function send(res, status, body, headers = {}) {
 
 const LOOPBACK_NAMES = ['127.0.0.1', 'localhost', '[::1]'];
 
+function sameToken(given, expected) {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export const AGENT_HEADER = 'x-loom-agent';
+
+/** { server, agentServer }: the loopback TCP server for the user, the agent socket server. */
 export function createApp({ workspace, tokens, port: configuredPort }) {
-  if (!tokens?.human || !tokens?.agent || tokens.human === tokens.agent) throw new Error('Distinct browser and agent tokens are required');
+  if (!tokens?.human) throw new Error('A browser token is required');
   let port = configuredPort;
 
   function allowedHost(host) {
@@ -69,11 +83,17 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     return LOOPBACK_NAMES.some(name => host === name + ':' + port || (port === 80 && host === name));
   }
 
-  // 'human', an agent ID ('agent' for the root token), or null.
-  function principal(req) {
+  // TCP: 'human' or null. Socket: the declared agent name, 'agent' when none is given.
+  function principal(req, agentSocket) {
+    if (agentSocket) {
+      const name = req.headers[AGENT_HEADER];
+      if (name === undefined) return LEGACY_AGENT;
+      if (!validAgentId(name)) throw httpError(400, 'X-Loom-Agent: ' + AGENT_ID_RULE);
+      return name;
+    }
     const header = req.headers.authorization || '';
     const match = /^Bearer ([\x21-\x7e]+)$/.exec(header);
-    return match ? authenticate(match[1], tokens) : null;
+    return match && sameToken(match[1], tokens.human) ? 'human' : null;
   }
 
   async function body(req) {
@@ -101,8 +121,8 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     return Number(text);
   }
 
-  async function api(req, res, url) {
-    const who = principal(req);
+  async function api(req, res, url, agentSocket) {
+    const who = principal(req, agentSocket);
     if (!who) return send(res, 401, { error: 'Missing or invalid bearer token' }, { 'WWW-Authenticate': 'Bearer' });
     const parts = url.pathname.split('/').slice(2); // after /api
     const method = req.method;
@@ -208,8 +228,8 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     return serveFile(req, res, file, TYPES[extname(file)] || 'application/octet-stream');
   }
 
-  async function handle(req, res) {
-    if (!allowedHost(req.headers.host)) return send(res, 403, { error: 'Host must be a loopback address' });
+  async function handle(req, res, agentSocket) {
+    if (!agentSocket && !allowedHost(req.headers.host)) return send(res, 403, { error: 'Host must be a loopback address' });
     const origin = req.headers.origin;
     if (origin !== undefined && !LOOPBACK_NAMES.some(name => origin === 'http://' + name + ':' + port)) {
       return send(res, 403, { error: 'Cross-origin requests are refused' });
@@ -221,8 +241,9 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
         const site = req.headers['sec-fetch-site'];
         if (site && site !== 'same-origin' && site !== 'none') return send(res, 403, { error: 'Cross-site requests are refused' });
-        return await api(req, res, url);
+        return await api(req, res, url, agentSocket);
       }
+      if (agentSocket) return send(res, 404, { error: 'The agent socket serves /api only' });
       return staticFile(req, res, url);
     } catch (error) {
       if (res.headersSent) return res.destroy();
@@ -236,9 +257,13 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     }
   }
 
-  const server = createServer((req, res) => { handle(req, res); });
+  const make = agentSocket => {
+    const server = createServer((req, res) => { handle(req, res, agentSocket); });
+    server.headersTimeout = 10_000;
+    server.requestTimeout = MAX_WAIT_MS + 15_000;
+    return server;
+  };
+  const server = make(false);
   server.on('listening', () => { port = server.address().port; });
-  server.headersTimeout = 10_000;
-  server.requestTimeout = MAX_WAIT_MS + 15_000;
-  return server;
+  return { server, agentServer: make(true) };
 }

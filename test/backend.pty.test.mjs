@@ -36,11 +36,11 @@ test('the backlog adapter reads node-pty 1.1.0 shapes and refuses unknown ones',
 
 test('credentials are stripped from child environments whatever their case', () => {
   const env = childEnvironment({}, {
-    LOOM_BROWSER_TOKEN: 'a', Loom_Browser_Token: 'b', loom_agent_token: 'c', LOOM_AGENT_TOKEN: 'd',
-    LOOM_URL: 'http://127.0.0.1:4317', PATH: '/bin',
+    LOOM_BROWSER_TOKEN: 'a', Loom_Browser_Token: 'b', loom_other_token: 'c', LOOM_AGENT: 'alice', loom_agent: 'bob',
+    LOOM_PANE_GROUP: 'Bench', PATH: '/bin',
   });
-  assert.deepEqual(Object.keys(env).filter(name => /^loom_(browser|agent)_token$/i.test(name)), []);
-  assert.equal(env.LOOM_URL, 'http://127.0.0.1:4317');
+  assert.deepEqual(Object.keys(env).filter(name => /^loom_(browser_token|other_token|agent)$/i.test(name)), []);
+  assert.equal(env.LOOM_PANE_GROUP, 'Bench');
   assert.equal(env.PATH, '/bin');
 });
 

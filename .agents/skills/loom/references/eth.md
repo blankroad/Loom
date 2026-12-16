@@ -104,12 +104,12 @@ The `eth` commands decode in the CLI process. The source is a pane ID, which nee
 Typical diagnostic pass:
 
 ```sh
-node src/cli.mjs eth stats 3 --by conv                      # who talks to whom
-node src/cli.mjs eth list 3 --display "uds.nrc"             # negative responses
-node src/cli.mjs eth list 3 --display "uds.sid == 0x22"     # the matching requests
-node src/cli.mjs eth show 3 42 --hex                        # inspect one packet; cite "packet 42"
-node src/cli.mjs eth export 3 --display "doip" --out diag.pcapng
-node src/cli.mjs eth list ./bench.pcapng                    # a file: no server needed
+loom eth stats 3 --by conv                      # who talks to whom
+loom eth list 3 --display "uds.nrc"             # negative responses
+loom eth list 3 --display "uds.sid == 0x22"     # the matching requests
+loom eth show 3 42 --hex                        # inspect one packet; cite "packet 42"
+loom eth export 3 --display "doip" --out diag.pcapng
+loom eth list ./bench.pcapng                    # a file: no server needed
 ```
 
 Errors: `Packet N is not in this capture (1..T)` (exit 1), `Pane N has no Ethernet recording` (exit 2, not an ETH pane), and `Cannot read PATH: …` (exit 1).

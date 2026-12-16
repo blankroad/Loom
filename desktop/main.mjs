@@ -13,6 +13,10 @@
 //   LOOM_DESKTOP_DIALOG      0 reports start-up errors on stderr only
 //   LOOM_DESKTOP_DEVTOOLS    1 enables the webview inspector
 //   LOOM_DESKTOP_WINDOW      alternative window script (tests use a headless stand-in)
+//
+// The packaged app (packed.json at its root, written by desktop/pack.mjs) also runs `loom install`
+// quietly once per start, so the `loom` command and the skill links follow the app. A checkout
+// started with npm run app never does. Install problems are logged and never stop the app.
 
 import { fork } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -20,6 +24,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_PORT, readSession, sessionFile } from '../src/config.mjs';
+import { autoInstall } from '../src/install.mjs';
 import { startServer } from '../src/server.mjs';
 import { showError } from './dialog.mjs';
 import { claimInstance, instanceAddress } from './instance.mjs';
@@ -81,6 +86,8 @@ async function main() {
     await showError(error.code === 'EADDRINUSE' ? portMessage(port, env) : 'Loom could not start: ' + error.message, { env });
     return 1;
   }
+  // After the server is up, so a slow install (Windows Path) never delays the workspace.
+  setImmediate(() => autoInstall({ root: join(here, '..'), log }));
 
   let finishing;
   const finish = (code, reason) => {

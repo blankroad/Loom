@@ -1,15 +1,12 @@
-// Agent CLI: credential binding, lease-bound input, send vs run, plain output.
+// Agent CLI: the session socket as the only connection, lease-bound input, send vs run, plain output.
 
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 
 import { main, stripAnsi } from '../src/cli.mjs';
-import { startLoom, until, windows } from './backend-support.mjs';
+import { fakeAgentSocket, startLoom, until, windows } from './backend-support.mjs';
 
 function sink() {
   let text = '';
@@ -27,52 +24,42 @@ async function cli(args, env) {
   return { code, out: stdout.text, err: stderr.text };
 }
 
-test('saved credentials go only to their own loopback origin', async context => {
-  const directory = mkdtempSync(join(tmpdir(), 'loom-cli-'));
-  context.after(() => rmSync(directory, { recursive: true, force: true }));
-  const requests = [];
-  const decoy = createServer((req, res) => { requests.push(req.headers.authorization ?? ''); res.end('{}'); });
+test('the CLI sends no token, only the declared name, and only to the session socket', async context => {
+  const decoyRequests = [];
+  const decoy = createServer((req, res) => { decoyRequests.push(req.url); res.end('{}'); });
   await new Promise(resolve => decoy.listen(0, '127.0.0.1', resolve));
   context.after(() => decoy.close());
-  const decoyUrl = 'http://127.0.0.1:' + decoy.address().port;
-  const file = join(directory, 'session.json');
-  writeFileSync(file, JSON.stringify({ url: 'http://127.0.0.1:1', agentToken: 'saved-agent-token-000000' }));
-  const base = { LOOM_SESSION_FILE: file, HOME: directory };
-
-  const mismatch = await cli(['list'], { ...base, LOOM_URL: decoyUrl });
-  assert.equal(mismatch.code, 2);
-  assert.match(mismatch.err, /belongs to http:\/\/127\.0\.0\.1:1/);
-  for (const url of ['http://example.com:4317', 'https://127.0.0.1:4317', 'http://user:pw@127.0.0.1:4317',
-    'http://127.0.0.1:4317/api', 'http://127.0.0.1.example.com:4317', 'file:///etc/passwd']) {
-    const refused = await cli(['list'], { ...base, LOOM_URL: url, LOOM_AGENT_TOKEN: 'explicit-agent-token-00' });
-    assert.equal(refused.code, 2, url);
-  }
-  assert.deepEqual(requests, [], 'no request reached a mismatched origin');
-
-  // An explicit token may target any loopback origin.
-  const explicit = await cli(['list', '--json'], { ...base, LOOM_URL: decoyUrl, LOOM_AGENT_TOKEN: 'explicit-agent-token-00' });
-  assert.equal(explicit.code, 1, 'the decoy answers with no pane list');
-  assert.deepEqual(requests, ['Bearer explicit-agent-token-00']);
+  const seen = [];
+  const fake = await fakeAgentSocket(context, (req, res) => {
+    seen.push({ url: req.url, authorization: req.headers.authorization, agent: req.headers['x-loom-agent'] });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ panes: [] }));
+  });
+  const removed = { LOOM_URL: 'http://127.0.0.1:' + decoy.address().port, LOOM_AGENT_TOKEN: 'explicit-agent-token-00' };
+  const legacy = await cli(['list'], { LOOM_SESSION_FILE: fake.sessionFile, ...removed });
+  assert.equal(legacy.code, 0, legacy.err);
+  const named = await cli(['list', '--json'], { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: 'alice' });
+  assert.equal(named.code, 0, named.err);
+  assert.deepEqual(seen, [{ url: '/api/panes', authorization: undefined, agent: undefined },
+    { url: '/api/panes', authorization: undefined, agent: 'alice' }]);
+  assert.deepEqual(decoyRequests, [], 'the removed LOOM_URL is never contacted');
 });
 
-test('the CLI never follows a redirect with the bearer token', async context => {
+test('the CLI never follows a redirect', async context => {
   const requests = [];
-  const redirector = createServer((req, res) => {
+  const fake = await fakeAgentSocket(context, (req, res) => {
     requests.push(req.url);
     res.writeHead(307, { Location: 'http://127.0.0.1:1/api/panes' });
     res.end();
   });
-  await new Promise(resolve => redirector.listen(0, '127.0.0.1', resolve));
-  context.after(() => redirector.close());
-  const result = await cli(['list'], { LOOM_URL: 'http://127.0.0.1:' + redirector.address().port, LOOM_AGENT_TOKEN: 'explicit-agent-token-00',
-    LOOM_SESSION_FILE: join(tmpdir(), 'loom-no-session-' + process.pid) });
+  const result = await cli(['list'], { LOOM_SESSION_FILE: fake.sessionFile });
   assert.equal(result.code, 1);
   assert.deepEqual(requests, ['/api/panes']);
 });
 
 test('agent flow: open, take, send without Enter, run once, read plain, release, close', async context => {
   const loom = await startLoom(context);
-  const env = { LOOM_URL: loom.url, LOOM_AGENT_TOKEN: loom.tokens.agent, LOOM_SESSION_FILE: join(tmpdir(), 'loom-none-' + process.pid) };
+  const env = loom.cliEnv();
   const human = await loom.open({ kind: 'shell' });
   const opened = await cli(['open', 'shell'], env);
   assert.equal(opened.code, 0, opened.err);
@@ -121,7 +108,7 @@ test('agent flow: open, take, send without Enter, run once, read plain, release,
 
 test('run --expect times out with status 4', async context => {
   const loom = await startLoom(context);
-  const env = { LOOM_URL: loom.url, LOOM_AGENT_TOKEN: loom.tokens.agent, LOOM_SESSION_FILE: join(tmpdir(), 'loom-none-' + process.pid) };
+  const env = loom.cliEnv();
   const id = Number((await cli(['open', 'shell'], env)).out);
   await cli(['take', String(id)], env);
   await until(async () => (await loom.output(id)).length > 0, 'prompt');

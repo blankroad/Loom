@@ -148,24 +148,51 @@ export function packageFileFilter(packageDir) {
   };
 }
 
+/**
+ * The application's own files, as [path relative to the project root, copy filter or null].
+ * The loom skill goes along at the same relative path, so `loom install` from the app can link it
+ * and its links to ../../../README.md still resolve inside the app.
+ */
+export function appSources(from = root) {
+  const desktopFiles = path => {
+    const rel = relative(join(from, 'desktop'), path);
+    if (rel === 'pack.mjs') return false;
+    return !rel.startsWith('icon' + sep) || rel === join('icon', 'loom-256.png');
+  };
+  return [
+    ['src', null],
+    ['web', path => !relative(join(from, 'web'), path).startsWith('test')],
+    ['desktop', desktopFiles],
+    [join('.agents', 'skills', 'loom'), null],
+    ['LICENSE', null],
+    ['README.md', null],
+  ];
+}
+
+/**
+ * packed.json at the app root marks a packaged app: desktop/main.mjs then runs `loom install`,
+ * and `loom up` starts `launcher` (relative to the app root) first.
+ */
+export function packedManifest(os = platform) {
+  const launcher = os === 'darwin' ? join('..', '..', '..') // Loom.app from Loom.app/Contents/Resources/app
+    : os === 'win32' ? join('..', 'Loom.cmd') : join('..', 'loom-app');
+  return { platform: os, launcher };
+}
+
 function copyApp(appDir) {
   mkdirSync(appDir, { recursive: true });
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   delete pkg.scripts; delete pkg.devDependencies;
   writeFileSync(join(appDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
-  cpSync(join(root, 'src'), join(appDir, 'src'), { recursive: true });
-  cpSync(join(root, 'web'), join(appDir, 'web'), { recursive: true, filter: path => !relative(join(root, 'web'), path).startsWith('test') });
-  const desktopFiles = path => {
-    const rel = relative(join(root, 'desktop'), path);
-    if (rel === 'pack.mjs') return false;
-    return !rel.startsWith('icon' + sep) || rel === join('icon', 'loom-256.png');
-  };
-  cpSync(join(root, 'desktop'), join(appDir, 'desktop'), { recursive: true, filter: desktopFiles });
-  for (const name of ['LICENSE', 'README.md']) if (existsSync(join(root, name))) cpSync(join(root, name), join(appDir, name));
+  for (const [rel, filter] of appSources()) {
+    if (!existsSync(join(root, rel))) continue;
+    cpSync(join(root, rel), join(appDir, rel), { recursive: true, ...(filter ? { filter } : {}) });
+  }
   for (const rel of productionPackages()) {
     const from = join(root, rel);
     cpSync(from, join(appDir, rel), { recursive: true, filter: packageFileFilter(from) });
   }
+  writeFileSync(join(appDir, 'packed.json'), JSON.stringify(packedManifest()) + '\n');
 }
 
 // ── Launchers ───────────────────────────────────────────────────────────────

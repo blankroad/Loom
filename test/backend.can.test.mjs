@@ -69,7 +69,7 @@ test('agents can group, watch and read CAN simulator panes without acquiring inp
   const loom = await startLoom(context);
   let output = '';
   const stdout = { write: value => { output += value; } };
-  const env = { LOOM_URL: loom.url, LOOM_AGENT_TOKEN: loom.tokens.agent, LOOM_PANE_GROUP: 'Bench' };
+  const env = loom.cliEnv(null, { LOOM_PANE_GROUP: 'Bench' });
   assert.equal(await main(['open', 'can', '--json'], { env, stdout }), 0);
   const pane = JSON.parse(output);
   assert.equal(pane.kind, 'can');
@@ -95,7 +95,7 @@ test('following a failed CAN capture drains its output and returns', { timeout: 
   let output = '';
   const stdout = { write: value => { output += value; } };
   const stderr = { write() {} };
-  const env = { LOOM_URL: loom.url, LOOM_AGENT_TOKEN: loom.tokens.agent };
+  const env = loom.cliEnv();
   assert.equal(await main(['read', String(pane.id), '--follow'], { env, stdout, stderr }), 0);
   assert.match(output, /cannot start can/);
 });

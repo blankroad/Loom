@@ -10,30 +10,31 @@ import vm from 'node:vm';
 
 import { printLine, rawRequest, startLoom, until, windows } from './backend-support.mjs';
 
-test('boot prints an encoded browser URL and keeps a provided agent token out of files', async context => {
+test('boot prints an encoded browser URL and writes no browser token to the session file', async context => {
   const directory = mkdtempSync(join(tmpdir(), 'loom-boot-'));
   context.after(() => rmSync(directory, { recursive: true, force: true }));
-  const tokens = { human: 'browser+token&with%2Fodd=chars', agent: 'agent-token-0123456789' };
+  const tokens = { human: 'browser+token&with%2Fodd=chars' };
   const loom = await startLoom(context, { HOME: directory, USERPROFILE: directory }, { tokens });
   const line = /Loom workspace: (\S+)/.exec(loom.server.output())[1];
   const fragment = new URL(line).hash.slice(1);
   assert.equal(new URLSearchParams(fragment).get('token'), tokens.human, 'the fragment round-trips the exact token');
-  assert.ok(!loom.server.output().includes(tokens.agent), 'the agent token is never printed');
-  assert.ok(!existsSync(join(directory, '.loom')), 'no session file for a provided agent token');
+  assert.ok(!readFileSync(loom.sessionFile, 'utf8').includes('browser+token'), 'the session file holds no token');
+  assert.ok(!existsSync(join(directory, '.loom')), 'a named session file keeps the home folder untouched');
   assert.deepEqual((await loom.api('/panes')).panes, [], 'LOOM_DEFAULT_SHELL=0 opens nothing');
 });
 
-test('a generated agent token goes to a 0600 session file that is removed on shutdown', async context => {
+test('the session file is 0600, names the agent socket, and is removed on shutdown', async context => {
   const directory = mkdtempSync(join(tmpdir(), 'loom-session-'));
   context.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, 'nested', 'session.json');
   const loom = await startLoom(context, { LOOM_SESSION_FILE: file, LOOM_DEFAULT_SHELL: '1' }, { tokens: null });
   const session = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(session.url, loom.url);
-  assert.match(session.agentToken, /^[0-9a-f]{64}$/);
-  assert.notEqual(session.agentToken, loom.human);
+  assert.equal(session.pid, loom.server.proc.pid);
+  assert.equal(typeof session.socket, 'string');
+  assert.equal(session.agentToken, undefined);
   if (!windows) assert.equal(statSync(file).mode & 0o777, 0o600);
-  const { panes } = await loom.api('/panes', { role: session.agentToken });
+  const { panes } = await loom.api('/panes', { role: 'agent' });
   assert.equal(panes.length, 1, 'the default shell opened once');
   const { run, ...view } = panes[0];
   assert.match(run, /^[0-9a-f]{16}-1$/, 'server instance plus pane ID names the pane run');

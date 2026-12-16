@@ -121,8 +121,7 @@ function desktopEnv(dir, port, extra = {}) {
     LOOM_DESKTOP_WINDOW: join(ROOT, 'test', 'fixtures', 'desktop-fake-window.mjs'),
     FAKE_WINDOW_OUT: join(dir, 'window.json'), FAKE_WINDOW_STOP: join(dir, 'stop'), ...extra,
   };
-  delete env.LOOM_BROWSER_TOKEN;
-  delete env.LOOM_AGENT_TOKEN;
+  for (const name of ['LOOM_BROWSER_TOKEN', 'LOOM_AGENT_TOKEN', 'LOOM_URL', 'LOOM_AGENT']) delete env[name];
   return env;
 }
 
@@ -138,6 +137,7 @@ test('the app serves its window, shares the session and cleans up when the windo
   assert.equal(window.status, 200, 'the browser token opens the API');
   assert.equal(window.argvHasToken, false);
   assert.equal(readJson(env.LOOM_SESSION_FILE).url, 'http://127.0.0.1:' + port);
+  const { socket } = readJson(env.LOOM_SESSION_FILE);
 
   const cli = child(context, ['src/cli.mjs', 'list', '--json'], env);
   assert.equal((await cli.ended).code, 0, cli.output());
@@ -151,8 +151,10 @@ test('the app serves its window, shares the session and cleans up when the windo
   const { code } = await app.ended;
   assert.equal(code, 0, app.output());
   assert.equal(existsSync(env.LOOM_SESSION_FILE), false, 'session file removed');
+  if (!windows) assert.equal(existsSync(socket), false, 'agent socket removed');
   assert.match(app.output(), /#token=<hidden>/);
   assert.doesNotMatch(app.output(), /#token=[0-9a-f]{16}/);
+  assert.doesNotMatch(app.output(), /Loom install/, 'a checkout never installs the command');
 });
 
 test('the window process ends when the app process dies', { skip: windows && 'POSIX signals' }, async context => {
@@ -171,11 +173,11 @@ test('an occupied port is reported without touching the session file', async con
   await new Promise(resolve => holder.listen(0, '127.0.0.1', resolve));
   context.after(() => holder.close());
   const env = desktopEnv(dir, holder.address().port);
-  writeFileSync(env.LOOM_SESSION_FILE, '{"url":"http://127.0.0.1:1","agentToken":"keep","pid":1}\n');
+  writeFileSync(env.LOOM_SESSION_FILE, '{"url":"http://127.0.0.1:1","socket":"keep","pid":1}\n');
   const app = child(context, ['desktop/main.mjs'], env);
   const { code } = await app.ended;
   assert.equal(code, 1);
   assert.match(app.output(), /already in use/);
-  assert.equal(readJson(env.LOOM_SESSION_FILE).agentToken, 'keep');
+  assert.equal(readJson(env.LOOM_SESSION_FILE).socket, 'keep');
   assert.equal(existsSync(env.FAKE_WINDOW_OUT), false, 'no window opened');
 });

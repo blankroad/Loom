@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -73,7 +73,7 @@ test('the external allocator groups workers, reuses a role, and collects only it
   const herdrState = join(dir, 'herdr.json');
   const config = join(dir, 'config.json');
   const serverSession = join(dir, 'server-session.json');
-  const token = 'test-root-agent-token-not-for-workers';
+  const serverSocket = join(dir, 'server-session.sock');
   const env = { ...process.env, LOOM_HERDR_NODE_SCRIPT: fake, TEST_HERDR_STATE: herdrState };
   const options = { env, cwd: ROOT, encoding: 'utf8', timeout: 5000 };
   const team = (...args) => execFileSync(process.execPath, [TEAM, '--config', config, ...args], options).trim();
@@ -86,7 +86,9 @@ test('the external allocator groups workers, reuses a role, and collects only it
     writeFileSync(task, 'Fixture assignment. Read files only.');
     writeFileSync(fake, HERDR);
     writeFileSync(herdrState, JSON.stringify({ tabs: [], panes: [], agents: {}, prompts: [], layoutCalls: [] }));
-    writeFileSync(serverSession, JSON.stringify({ url: 'http://127.0.0.1:4317', agentToken: token }));
+    // The allocator only checks that the workspace's session file names an existing socket.
+    writeFileSync(serverSocket, '');
+    writeFileSync(serverSession, JSON.stringify({ url: 'http://127.0.0.1:4317', socket: serverSocket, pid: process.pid }));
     const configData = {
       session: 'fixture', workspace: 'w1', sessionFile: serverSession,
       profiles: { builder: { kind: 'claude' }, reviewer: { kind: 'claude' }, tester: { kind: 'claude' } },
@@ -102,14 +104,27 @@ test('the external allocator groups workers, reuses a role, and collects only it
     assert.equal(loadHerdr().prompts.length, 3);
     assert.ok(loadHerdr().layoutCalls.every(call => call.args.includes('--no-focus')));
     assert.ok(loadHerdr().layoutCalls.every(call => call.args.includes('LOOM_BROWSER_TOKEN=')));
-    assert.ok(!JSON.stringify(loadHerdr()).includes(token), 'root token never passed to Herdr');
+    // Each worker gets the workspace's own session file and declares its name; nothing is issued.
+    for (const job of first) {
+      const call = loadHerdr().layoutCalls.find(entry => entry.args.includes('LOOM_AGENT=' + job.worker.name));
+      assert.ok(call, 'LOOM_AGENT for ' + job.worker.name);
+      assert.ok(call.args.includes('LOOM_SESSION_FILE=' + serverSession));
+      assert.ok(!call.args.some(arg => /^LOOM_(AGENT_TOKEN|URL)=/.test(arg)));
+    }
     assert.equal(team('read', original.id), 'Fixture assignment. Read files only.');
-    const scoped = JSON.parse(readFileSync(join(dir, '.loom', 'team', original.worker.name + '.session.json'), 'utf8'));
-    assert.notEqual(scoped.agentToken, token);
+    const teamFiles = readdirSync(join(dir, '.loom', 'team'));
+    assert.ok(!teamFiles.some(name => name.endsWith('.session.json')), 'no per-worker session files: ' + teamFiles);
 
     const follow = team('submit', 'firmware', 'builder', task);
     assert.equal(status().find(job => job.id === follow).status, 'queued');
+    // A reusable worker gets no follow-up while the workspace is gone: queued with the reason.
+    rmSync(serverSocket);
     team('ack', original.id);
+    await until(() => /loom up/.test(status().find(job => job.id === follow).note ?? ''), 'reuse waits for the workspace', 10_000);
+    assert.equal(status().find(job => job.id === follow).status, 'queued');
+    assert.equal(loadHerdr().prompts.length, 3, 'no prompt without a workspace');
+    // Once the workspace is back, the same worker gets it.
+    writeFileSync(serverSocket, '');
     await until(() => status().some(job => job.id === follow && job.status === 'submitted'), 'same role is reused', 10_000);
     const current = status();
     assert.equal(current.find(job => job.id === follow).worker.name, original.worker.name);
@@ -139,8 +154,19 @@ test('the external allocator groups workers, reuses a role, and collects only it
     writeFileSync(herdrState, JSON.stringify(updated));
     assert.deepEqual(JSON.parse(team('collect')), [original.worker.tabId]);
     assert.ok(loadHerdr().tabs.some(tab => tab.tab_id === 'w1:t99'));
-    assert.ok(existsSync(join(dir, '.loom', 'team', moved.worker.name + '.session.json')), 'moved worker keeps its credentials');
-    assert.ok(!existsSync(join(dir, '.loom', 'team', original.worker.name + '.session.json')), 'closed worker credentials are removed');
+
+    // With no workspace socket, new work stays queued with the reason.
+    rmSync(serverSocket);
+    const waiting = team('submit', 'other', 'builder', task);
+    const again = spawn(process.execPath, [TEAM, '--config', config, 'serve'], { cwd: ROOT, env, stdio: 'ignore' });
+    const againStopped = once(again, 'exit');
+    try {
+      await until(() => /loom up/.test(status().find(job => job.id === waiting).note ?? ''), 'queued with a reason', 10_000);
+      assert.equal(status().find(job => job.id === waiting).status, 'queued');
+    } finally {
+      again.kill('SIGTERM');
+      await againStopped;
+    }
   } finally {
     if (service) {
       service.kill();

@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { request } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -52,27 +52,75 @@ export function child(context, args, env) {
   return { proc, ended, output: () => output };
 }
 
+// A private scratch directory removed after the test.
+export function scratchDir(context, prefix = 'loom-') {
+  const directory = mkdtempSync(join(tmpdir(), prefix));
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+// One HTTP request over the agent socket (a Unix socket, or a named pipe on Windows).
+export function socketRequest(socket, path, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath: socket, method, path, headers: { Host: 'loom.local', ...headers } }, res => {
+      let text = '';
+      res.on('data', chunk => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+// A scripted HTTP server on a scratch agent socket (a named pipe on Windows) and a session file
+// naming it. `handler(req, res)` answers; the CLI reaches it with LOOM_SESSION_FILE only.
+export async function fakeAgentSocket(context, handler) {
+  const dir = scratchDir(context, 'loom-fake-');
+  const socket = windows ? '\\\\.\\pipe\\loom-test-' + randomBytes(16).toString('hex') : join(dir, 'session.sock');
+  const server = createHttpServer(handler);
+  await new Promise(resolve => server.listen(socket, resolve));
+  context.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const sessionFile = join(dir, 'session.json');
+  writeFileSync(sessionFile, JSON.stringify({ url: 'http://127.0.0.1:1', socket, pid: process.pid }));
+  return { server, socket, sessionFile };
+}
+
+// A real server with a scratch session file (so its agent socket is scratch too). Roles:
+// 'human' is the browser token over TCP; 'agent' is the agent socket with no name; any other
+// string is the agent socket with that name in X-Loom-Agent. `bearer` sends a raw TCP token.
 export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) {
   const port = await freePort();
-  const tokens = given === null ? null : given ?? { human: randomBytes(32).toString('hex'), agent: randomBytes(32).toString('hex') };
-  const captures = mkdtempSync(join(tmpdir(), 'loom-captures-'));
-  context.after(() => rmSync(captures, { recursive: true, force: true }));
-  const env = { ...process.env, LOOM_PORT: String(port), LOOM_DEFAULT_SHELL: '0', LOOM_CAPTURE_DIR: captures, ...extraEnv };
-  delete env.LOOM_BROWSER_TOKEN;
-  delete env.LOOM_AGENT_TOKEN;
-  if (tokens) Object.assign(env, { LOOM_BROWSER_TOKEN: tokens.human, LOOM_AGENT_TOKEN: tokens.agent });
+  const tokens = given === null ? null : given ?? { human: randomBytes(32).toString('hex') };
+  const captures = scratchDir(context, 'loom-captures-');
+  const sessionFile = extraEnv.LOOM_SESSION_FILE ?? join(scratchDir(context, 'loom-session-'), 'session.json');
+  const env = { ...process.env, LOOM_PORT: String(port), LOOM_DEFAULT_SHELL: '0', LOOM_CAPTURE_DIR: captures, ...extraEnv,
+    LOOM_SESSION_FILE: sessionFile };
+  for (const name of ['LOOM_BROWSER_TOKEN', 'LOOM_AGENT_TOKEN', 'LOOM_URL', 'LOOM_AGENT']) if (!(name in extraEnv)) delete env[name];
+  if (tokens) env.LOOM_BROWSER_TOKEN = tokens.human;
   const server = child(context, ['src/server.mjs'], env);
-  await until(() => server.output().includes('Agent credentials'), 'server start (' + server.output().length + ' bytes of output)');
+  await until(() => server.output().includes('Agent session file'), 'server start (' + server.output().length + ' bytes of output)');
   const url = 'http://127.0.0.1:' + port;
   const human = tokens?.human ?? /#token=([0-9a-f]+)/.exec(server.output())[1];
+  const session = JSON.parse(readFileSync(sessionFile, 'utf8'));
+  const socket = session.socket;
+  // CLI environment for an agent of this server (no name: the legacy agent).
+  const cliEnv = (name, extra = {}) => ({ LOOM_SESSION_FILE: sessionFile, ...(name ? { LOOM_AGENT: name } : {}), ...extra });
 
-  async function api(path, { role = 'human', method = 'GET', body, status = 200, raw } = {}) {
-    const token = role === 'human' ? human : role === 'agent' ? tokens?.agent : role;
-    const headers = token ? { Authorization: 'Bearer ' + token } : {};
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const reply = await fetch(url + '/api' + path, { method, headers, body: raw ?? (body === undefined ? undefined : JSON.stringify(body)) });
-    const value = await reply.json();
-    assert.equal(reply.status, status, method + ' ' + path + ' -> ' + JSON.stringify(value));
+  async function api(path, { role = 'human', method = 'GET', body, status = 200, raw, bearer } = {}) {
+    const text = raw ?? (body === undefined ? undefined : JSON.stringify(body));
+    const headers = body !== undefined || raw !== undefined ? { 'Content-Type': 'application/json' } : {};
+    let reply;
+    if (role === 'human' || bearer !== undefined) {
+      const token = bearer ?? human;
+      if (token) headers.Authorization = 'Bearer ' + token;
+      const response = await fetch(url + '/api' + path, { method, headers, body: text });
+      reply = { status: response.status, text: await response.text() };
+    } else {
+      if (role !== 'agent') headers['X-Loom-Agent'] = role;
+      reply = await socketRequest(socket, '/api' + path, { method, headers, body: text });
+    }
+    const value = JSON.parse(reply.text);
+    assert.equal(reply.status, status, method + ' ' + path + ' as ' + role + ' -> ' + JSON.stringify(value));
     if (status >= 400) assert.equal(typeof value.error, 'string');
     return value;
   }
@@ -92,7 +140,7 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
     { method: 'POST', role, body: { data, generation: generation ?? (await pane(id)).generation }, status });
   const output = async id => (await api('/panes/' + id + '/output?cursor=0')).data;
   const waitFor = (id, text, what = text) => until(async () => (await output(id)).includes(text), what);
-  return { url, port, tokens, human, server, api, open, take, release, write, output, pane, waitFor };
+  return { url, port, tokens, human, server, api, open, take, release, write, output, pane, waitFor, sessionFile, socket, cliEnv };
 }
 
 // Raw HTTP request with full control over Host and other headers.

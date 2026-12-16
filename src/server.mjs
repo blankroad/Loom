@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // Loom workspace server: node src/server.mjs
 //
-// Binds 127.0.0.1 (LOOM_PORT, default 4317). Prints the browser URL with its token in
-// the fragment. The agent capability goes to a 0600 session file for the CLI, unless the
-// caller provided LOOM_AGENT_TOKEN itself.
+// Binds 127.0.0.1 (LOOM_PORT, default 4317) for the user and prints the browser URL with its
+// token in the fragment. Agents connect through the agent socket (src/agent-socket.mjs): a 0600
+// Unix socket next to the session file, or a randomly named pipe on Windows. The session file
+// ({ url, socket, pid }, mode 0600) tells the CLI where it is; it holds no token.
 
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
+import { listenAgent } from './agent-socket.mjs';
 import { createApp } from './app.mjs';
 import { HOST, removeSession, serverConfig, writeSession } from './config.mjs';
 import { Workspace } from './workspace.mjs';
@@ -15,33 +17,45 @@ import { Workspace } from './workspace.mjs';
 export async function startServer(env = process.env, { log = console.log } = {}) {
   const config = serverConfig(env);
   const workspace = new Workspace({ retain: config.retain, maxPanes: config.maxPanes, captureDir: config.captureDir });
-  const server = createApp({ workspace, tokens: config.tokens, port: config.port });
+  const { server, agentServer } = createApp({ workspace, tokens: config.tokens, port: config.port });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, HOST, resolve);
   });
+  let agent;
+  try {
+    agent = await listenAgent(agentServer, config.agentAddress);
+  } catch (error) {
+    await new Promise(resolve => server.close(() => resolve()));
+    throw error;
+  }
   const { port } = server.address();
   const url = 'http://' + HOST + ':' + port;
-  const session = { url, agentToken: config.tokens.agent, pid: process.pid };
-  if (config.sessionFile) writeSession(config.sessionFile, session);
+  const session = { url, socket: agent.address, pid: process.pid };
+  writeSession(config.sessionFile, session);
   if (config.defaultShell) workspace.open({ kind: 'shell' }, 'human');
 
   log('Loom workspace: ' + url + '/#token=' + encodeURIComponent(config.tokens.human));
-  log(config.sessionFile ? 'Agent credentials: ' + config.sessionFile : 'Agent credentials: LOOM_AGENT_TOKEN from the environment');
+  log('Agent session file: ' + config.sessionFile);
+  for (const name of ['LOOM_AGENT_TOKEN', 'LOOM_URL']) {
+    if (env[name]) log('loom: ' + name + ' is no longer used; agents connect through the socket in the session file');
+  }
 
   let stopping;
   function stop() {
     stopping ??= new Promise(resolve => {
       workspace.closeAll();
-      if (config.sessionFile) {
-        try { removeSession(config.sessionFile, session); } catch { /* left for the next start to replace */ }
-      }
-      server.close(() => resolve());
+      try { removeSession(config.sessionFile, session); } catch { /* left for the next start to replace */ }
+      let open = 2;
+      const closed = () => { if (--open === 0) resolve(); };
+      agent.close(closed);
+      server.close(closed);
       server.closeAllConnections?.();
+      agentServer.closeAllConnections?.();
     });
     return stopping;
   }
-  return { server, workspace, url, port, stop };
+  return { server, agentServer, workspace, url, port, socket: agent.address, sessionFile: config.sessionFile, stop };
 }
 
 function invokedDirectly() {

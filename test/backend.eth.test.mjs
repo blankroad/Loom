@@ -161,7 +161,7 @@ test('agents open, read and analyze a simulated ETH pane through the CLI', async
   let output = '';
   const stdout = { write: value => { output += value; } };
   const stderr = { write() {} };
-  const env = { LOOM_URL: loom.url, LOOM_AGENT_TOKEN: loom.tokens.agent };
+  const env = loom.cliEnv();
   assert.equal(await main(['open', 'eth', '--decode-as', 'udp:64681=doip', '--json'], { env, stdout }), 0);
   const pane = JSON.parse(output);
   assert.equal(pane.kind, 'eth');
@@ -195,7 +195,7 @@ test('eth commands read a file without a server and export a filtered copy', asy
   writeFileSync(file, simPcap(15));
   let output = '';
   const stdout = { write: value => { output += value; } };
-  const env = { LOOM_URL: 'http://127.0.0.1:9', LOOM_AGENT_TOKEN: 'x'.repeat(32) };
+  const env = { LOOM_SESSION_FILE: join(dir, 'no-session.json') }; // no workspace runs
   assert.equal(await main(['eth', 'stats', file], { env, stdout }), 0);
   assert.match(output, /DoIP\/UDS\s+4/);
   assert.match(output, /\(15 of 15 packets\)/);
