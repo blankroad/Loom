@@ -52,7 +52,7 @@ test('a stalled program bounds accepted input and holds the handoff until it dra
   // Raw mode, then stop reading until told to; then copy every byte to a file.
   const script = 'stty raw -echo; printf "READY\\n"; while [ ! -e "$GO" ]; do sleep 0.05; done; exec cat > "$SINK"';
   const backlogMax = 32 * 1024;
-  const ws = new Workspace({ transports: {
+  const ws = new Workspace({ policy: 'compat', transports: { // the legacy agent opens it
     shellSpec: ({ cols, rows }) => ({ file: '/bin/sh', args: ['-c', script], cols, rows, cwd: directory,
       env: childEnvironment({ GO: go, SINK: sink }) }),
     ptyOptions: { backlogMax },

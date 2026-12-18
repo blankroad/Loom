@@ -10,7 +10,9 @@
 //     without the header it is the legacy agent 'agent'. Host is not checked there.
 // Every agent can list panes and observe output; input, watch lists and closing are scoped to
 // the agent's own name. Request bodies never reach a command line except as a validated SSH
-// destination or UART path.
+// destination or UART path. The pane policy (strict or compat), reuse by purpose and group,
+// rename, show requests and tidy are the workspace's (src/workspace.mjs); GET /api/organization
+// tells a client which of them this server has.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
@@ -131,13 +133,22 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       if (method !== 'GET') throw httpError(405, 'Use GET');
       return send(res, 200, { principal: who === 'human' ? 'human' : 'agent', agent: who === 'human' ? null : who });
     }
+    if (parts.length === 1 && parts[0] === 'organization') {
+      if (method !== 'GET') throw httpError(405, 'Use GET');
+      return send(res, 200, workspace.organization());
+    }
     if (parts.length === 1 && parts[0] === 'panes') {
       if (method === 'GET') return send(res, 200, { panes: workspace.list() });
       if (method === 'POST') {
-        const pane = workspace.open(await body(req), who);
-        return send(res, 201, { pane: workspace.view(pane) });
+        // 201 for a new pane; 200 with reused: true when the agent's purpose and group name one.
+        const { pane, reused } = workspace.acquire(await body(req), who);
+        return reused ? send(res, 200, { pane: workspace.view(pane), reused: true }) : send(res, 201, { pane: workspace.view(pane) });
       }
       throw httpError(405, 'Use GET or POST');
+    }
+    if (parts.length === 1 && parts[0] === 'tidy') {
+      if (method !== 'POST') throw httpError(405, 'Use POST');
+      return send(res, 200, workspace.tidy(who, await body(req)));
     }
     if (parts.length === 1 && parts[0] === 'watch') {
       if (method !== 'PUT') throw httpError(405, 'Use PUT');
@@ -150,7 +161,11 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     const action = parts[2];
 
     if (action === undefined) {
-      if (method !== 'DELETE') throw httpError(405, 'Use DELETE');
+      if (method === 'PATCH') {
+        workspace.get(id); // 404 before reading the body
+        return send(res, 200, { pane: workspace.view(workspace.rename(id, who, await body(req))) });
+      }
+      if (method !== 'DELETE') throw httpError(405, 'Use DELETE or PATCH');
       workspace.close(id, who);
       return send(res, 200, { ok: true });
     }
@@ -196,6 +211,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       workspace.resize(id, request.cols, request.rows);
       return send(res, 200, { ok: true });
     }
+    if (action === 'reveal') return send(res, 200, { pane: workspace.view(workspace.reveal(id, who, request)) });
     throw httpError(404, 'Not found');
   }
 

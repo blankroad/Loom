@@ -40,7 +40,7 @@ The server listens on two endpoints with separate users:
 
 The server writes the session file `~/.loom/session.json` (mode 0600) with `{ url, socket, pid }` and removes it, and its socket, when it stops. The CLI reads the socket from the session file, so it needs no token. Set `LOOM_SESSION_FILE` on both sides to isolate a workspace; on macOS and Linux keep its path short, since a socket path is limited to 103 bytes. A server whose socket path is already in use by a live Loom refuses to start; a socket left by a crash is replaced.
 
-An agent names itself with `LOOM_AGENT=<name>` (1 to 32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter; `agent` and `human` are reserved). Input leases, observation lists and close rights belong to that name. Without `LOOM_AGENT` the CLI acts as the legacy agent `agent`. The name is a label for cooperating agents of the same account, not a security boundary: the socket's file permissions are. Pane shells do not inherit `LOOM_AGENT` or any `LOOM_*TOKEN*` variable.
+An agent names itself with `LOOM_AGENT=<name>` (1 to 32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter; `agent` and `human` are reserved). Input leases, observation lists and close rights belong to that name. Without `LOOM_AGENT` the CLI acts as the legacy agent `agent`. The name is a label for cooperating agents of the same account, not a security boundary: the socket's file permissions are. Pane shells do not inherit `LOOM_AGENT`, any `LOOM_*TOKEN*` variable, or the server's `LOOM_AGENT_POLICY` and `LOOM_MAX_AGENT_PANES`.
 
 | Variable | Side | Meaning |
 | --- | --- | --- |
@@ -51,6 +51,28 @@ An agent names itself with `LOOM_AGENT=<name>` (1 to 32 characters of `a-z`, `0-
 | `LOOM_PANE_GROUP` | CLI | Default `--group` for `open` |
 | `LOOM_APP` | `up` | App to start |
 | `LOOM_CAPTURE_DIR` | server | ETH recordings (default `~/.loom/captures`) |
+| `LOOM_MAX_PANES` | server | Panes open at once, for everyone (1–1024, default 64) |
+| `LOOM_AGENT_POLICY` | server | `strict` (default): every agent open needs `LOOM_AGENT`, `--name` and a group. `compat`: unnamed agent opens work as before. Anything else stops the server at start |
+| `LOOM_MAX_AGENT_PANES` | server | Panes one agent may keep, exited ones included (1 to `LOOM_MAX_PANES`, default 8 or `LOOM_MAX_PANES` if lower) |
+
+An empty value is the same as unset. `up` passes the server settings to a Loom it starts. With any of them set, on macOS it starts `node desktop/main.mjs` instead of the app bundle.
+
+#### Organized agent panes
+
+Agents open panes by purpose: `loom open shell --name build --group fw`. The same agent, purpose and group return the same pane (`reused pane N` on stderr) while it runs with the same connection. So an agent reopens by purpose instead of piling up shells. A default Loom is strict, and refuses an agent open without a name, a purpose or a group (exit 2, with the fixed command). Set `LOOM_AGENT_POLICY=compat` on the server only for scripts that can't be changed yet.
+
+```sh
+export LOOM_AGENT=builder
+ID=$(loom open shell --name build --group fw)
+loom list --mine --details               # 8 columns plus name: and purpose:
+loom list --kind uart --input free        # filters combine: --kind --group --by/--mine --status --input --name
+loom rename $ID flash                     # display name; the purpose stays build
+loom show $ID                             # ask the user to look at it
+loom tidy --group fw                      # preview: candidates and kept panes with reasons
+loom tidy --group fw --apply 4:RUN-OF-4   # close only the ID:RUN pairs given, after checking each again
+```
+
+`tidy` closes only your own exited panes and idle shells that nobody else holds or watches, that the user didn't type in or name, and only the `ID:RUN` pairs passed to `--apply`. Live SSH, UART, CAN and ETH connections are kept. An exited pane keeps its purpose until it is tidied or closed, so its output stays readable. Each agent keeps at most 8 panes, exited ones included. `show` records a request on the pane (`reveal` in `list --json`), prints `pane N: show request SEQ recorded` and changes nothing else. It doesn't mean the user saw the pane. The window's response to it comes in a later release. A new `loom` that talks to an older Loom refuses `--name`, `rename`, `show` and `tidy` without changing anything, and asks you to update and restart Loom. The [CLI reference](.agents/skills/loom/references/cli.md#organized-panes-policy-reuse-limits-tidy) has the full rules.
 
 `LOOM_URL` and `LOOM_AGENT_TOKEN` were removed; the CLI and server ignore them with a warning.
 
@@ -129,8 +151,8 @@ The default is a case-sensitive fixed string. `--regex` takes Rust `regex` synta
 Choose **CAN** in the pane picker and leave the target blank for the simulator, or enter a single SocketCAN interface such as `can0`. The simulator works on all supported hosts and uses the synthetic `0x310` status frame from the earlier Loom CAN fixture. Live capture requires Linux, an already configured SocketCAN interface, and `candump` from `can-utils` on the Loom host.
 
 ```sh
-loom open can --group bench
-loom open can can0 --group bench
+loom open can --name can-sim --group bench
+loom open can can0 --name can0 --group bench
 loom read 2 --follow
 ```
 
@@ -151,8 +173,8 @@ Live capture reads pcap from `tcpdump` on Linux and macOS, or from Wireshark's `
 Simulated and live panes record every packet to `~/.loom/captures/` as pcapng. Set `LOOM_CAPTURE_DIR` to choose another directory. `list --json` reports the path as `capture`, and the file remains after the pane closes.
 
 ```sh
-loom open eth --group bench
-loom open eth en5 --filter "tcp port 13400" --display "doip" --group bench
+loom open eth --name eth-sim --group bench
+loom open eth en5 --filter "tcp port 13400" --display "doip" --name doip --group bench
 loom read 3 --cursor end --until "NRC" --timeout 10
 loom eth list 3 --display "uds.sid == 0x22"
 loom eth show 3 42 --hex

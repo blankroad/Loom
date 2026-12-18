@@ -38,7 +38,10 @@ function pty() {
 
 // Every Loom credential variable (LOOM_BROWSER_TOKEN and anything else named LOOM_*TOKEN*), and
 // LOOM_AGENT, so a pane's shell never inherits an agent's name: the user's shell is not an agent.
-const withheld = name => { const upper = name.toUpperCase(); return upper.startsWith('LOOM_') && (upper.includes('TOKEN') || upper === 'LOOM_AGENT'); };
+// The server's agent pane settings stay with the server too, so a Loom started from a pane (a
+// test, say) gets its own defaults.
+const SERVER_ONLY = ['LOOM_AGENT', 'LOOM_AGENT_POLICY', 'LOOM_MAX_AGENT_PANES'];
+const withheld = name => { const upper = name.toUpperCase(); return upper.startsWith('LOOM_') && (upper.includes('TOKEN') || SERVER_ONLY.includes(upper)); };
 
 // Windows environment names are case-insensitive, so these are dropped whatever their spelling.
 export function childEnvironment(extra = {}, base = process.env) {

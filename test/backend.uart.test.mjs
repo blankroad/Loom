@@ -81,7 +81,7 @@ async function until(check, what) {
 }
 
 function workspace(device, extra = {}) {
-  return new Workspace({ transports: { uartOptions: {
+  return new Workspace({ policy: 'compat', transports: { uartOptions: { // the legacy agent opens panes here
     serial: device.serial, checkDevice: false, reconnectWindowMs: 2000, reconnectPollMs: 20, ...extra,
   } } });
 }

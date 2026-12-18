@@ -48,8 +48,8 @@ If `take` returns exit 3, keep observing with `read`/`watch` and tell the user w
 
 | Transport | Behavior | What you do |
 |---|---|---|
-| SSH | A lost connection ends the pane. Loom doesn't reconnect | Reopen it explicitly with `open ssh ALIAS`. If the device supports a remote multiplexer (tmux/screen), use it to reattach to a surviving workload |
-| UART | If the device was opened with a known USB serial number and the same device returns at the same path within 10 s, it reopens silently. Otherwise the pane goes to `error` and the user reopens it | After `[loom] serial port … reopened; take input again`, `take` again. The lease was invalidated |
+| SSH | A lost connection ends the pane. Loom doesn't reconnect | Read the ended pane, free its purpose (`tidy --apply` or `close`), then reopen it explicitly with `open ssh ALIAS --name … --group …`. If the device supports a remote multiplexer (tmux/screen), use it to reattach to a surviving workload |
+| UART | If the device was opened with a known USB serial number and the same device returns at the same path within 10 s, it reopens silently (`starting` meanwhile; opening the same purpose then returns that pane, even while the device is unplugged). Otherwise the pane goes to `error` and the user reopens it | After `[loom] serial port … reopened; take input again`, `take` again. The lease was invalidated |
 | Shell | No reconnect | Open a new shell if needed |
 
 Never replay earlier input automatically after a reconnect. Check the prompt or device state first, then type again if the task still requires it. A UART reconnect also clears ownership, so someone can take input on the reopened device.
@@ -63,7 +63,11 @@ Never replay earlier input automatically after a reconnect. Check the prompt or 
 
 ## Groups and tabs
 
-`open … --group LABEL` places the pane in that task's tab in the UI. Labels are trimmed and limited to 64 characters. If you don't pass `--group`, the CLI uses `LOOM_PANE_GROUP`, which an allocator worker receives with its task group. Pass `--group ""` for no group. Groups are optional for standalone use.
+`open … --name PURPOSE --group LABEL` places the pane in that task's tab in the UI. Labels are trimmed, inner whitespace is folded to one space, and they are limited to 64 characters. If you don't pass `--group`, the CLI uses `LOOM_PANE_GROUP`, which an allocator worker receives with its task group.
+
+A default (strict) Loom needs a group and a purpose on every agent open. The purpose (`--name`, such as `build` or `console`) says what the pane is for, and the same agent, group and purpose return the same pane while it runs ([reuse rules](cli.md#organized-panes-policy-reuse-limits-tidy)). Only a compat Loom (`LOOM_AGENT_POLICY=compat`) opens agent panes without them, and there `--group ""` means no group.
+
+Lifetime by group: a pane stays until it is closed, also after it exits, so its output stays readable. An exited pane still holds its purpose (`name_in_use`) and counts toward your pane limit (8 by default). At handoff, release input, clear your watch list, then run `tidy --group LABEL` to see which of your panes in the group can go (exited ones and running shells) and which stay and why (live SSH/UART/CAN/ETH connections, panes someone holds or another agent watches, panes the user typed in or named). Close the ones you no longer need with `tidy --group LABEL --apply ID:RUN …`. Keep the connections the user was watching and the failures the user should see, and list their IDs in the handoff. Herdr tabs and Loom panes are separate: closing a Herdr task tab does not close Loom panes.
 
 ## Job runner
 

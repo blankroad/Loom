@@ -56,7 +56,7 @@ test('the agent address: session.sock next to the session file; a random named p
 });
 
 test('an agent with only LOOM_SESSION_FILE lists, opens, takes, runs, searches, releases and closes', async context => {
-  const loom = await startLoom(context);
+  const loom = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' }); // the legacy agent opens a pane
   const session = readJson(loom.sessionFile);
   assert.deepEqual(Object.keys(session).sort(), ['pid', 'socket', 'url'], 'no token in the session file');
   assert.equal(session.url, loom.url);
@@ -249,7 +249,7 @@ test('Windows: the session file names a random pipe and named agents work throug
   const alice = one.cliEnv('alice');
   const bob = one.cliEnv('bob');
   assert.equal((await cli(['whoami'], alice)).out, 'alice\n');
-  const id = (await cli(['open', 'shell'], alice)).out.trim();
+  const id = (await cli(['open', 'shell', '--name', 'pipe', '--group', 'windows'], alice)).out.trim();
   assert.match((await cli(['take', id], alice)).out, /input: agent alice/);
   assert.equal((await cli(['send', id, 'x'], bob)).code, 3);
   assert.equal((await cli(['close', id], bob)).code, 1, 'bob did not open it');

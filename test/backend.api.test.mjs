@@ -41,7 +41,7 @@ test('the session file is 0600, names the agent socket, and is removed on shutdo
   assert.deepEqual({ ...view, generation: 0 }, {
     id: 1, kind: 'shell', title: 'shell', group: null, owner: null, ownerAgent: null,
     generation: 0, dirty: false, inputRevision: 0, createdBy: 'human', createdByAgent: null,
-    watched: false, watchingAgents: [], status: 'running', exitCode: null,
+    watched: false, watchingAgents: [], status: 'running', exitCode: null, purpose: null, name: null, nameBy: null,
   });
   if (windows) return; // no SIGTERM delivery to a Node child on Windows
   loom.server.proc.kill('SIGTERM');
@@ -114,8 +114,11 @@ test('bundled terminal font styles are served as WOFF2', async context => {
   }
 });
 
+// The legacy agent ('agent', no LOOM_AGENT) opens panes only on a compat server.
+const COMPAT = { LOOM_AGENT_POLICY: 'compat' };
+
 test('pane IDs are monotonic, never reused, and closed panes stay closed', async context => {
-  const loom = await startLoom(context);
+  const loom = await startLoom(context, COMPAT);
   const a = await loom.open({ kind: 'shell' }, 'agent');
   const b = await loom.open({ kind: 'shell' }, 'human');
   assert.equal(b.id, a.id + 1);
@@ -194,7 +197,7 @@ test('input leases: explicit takes, stale generations, dirty drafts and ready re
 });
 
 test('output cursor: retained reads, head cursor, long poll and resets', async context => {
-  const loom = await startLoom(context, { LOOM_RETAIN: '4096' });
+  const loom = await startLoom(context, { LOOM_RETAIN: '4096', ...COMPAT });
   const { id } = await loom.open({ kind: 'shell' }, 'agent');
   await loom.take(id);
   await loom.write(id, printLine('READY_', 'ONE'));
@@ -237,7 +240,7 @@ test('output cursor: retained reads, head cursor, long poll and resets', async c
 test('a shell exit is reported, ends the lease, and the child never sees Loom tokens', async context => {
   // On POSIX a mixed-case name is a distinct variable the child must not see either. On
   // Windows names are case-insensitive, so the uppercase launch already covers it.
-  const loom = await startLoom(context, windows ? {} : { Loom_Browser_Token: 'mixed-case-disposable-value' });
+  const loom = await startLoom(context, windows ? COMPAT : { Loom_Browser_Token: 'mixed-case-disposable-value', ...COMPAT });
   const { id } = await loom.open({ kind: 'shell' }, 'agent');
   await loom.take(id);
   const probe = windows
@@ -256,7 +259,7 @@ test('a shell exit is reported, ends the lease, and the child never sees Loom to
 });
 
 test('human resize reaches the PTY; the agent cannot resize', { skip: windows }, async context => {
-  const loom = await startLoom(context);
+  const loom = await startLoom(context, COMPAT);
   const { id } = await loom.open({ kind: 'shell', cols: 90, rows: 30 }, 'agent');
   await loom.api('/panes/' + id + '/resize', { method: 'POST', role: 'agent', body: { cols: 100, rows: 40 }, status: 403 });
   await loom.api('/panes/' + id + '/resize', { method: 'POST', body: { cols: 1, rows: 40 }, status: 400 });
@@ -274,7 +277,7 @@ test('SSH passes one destination after "--" and refuses option-shaped targets', 
   // A stand-in ssh that reports its argv and then behaves like a remote shell.
   writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nfor a in "$@"; do printf "ARGV[%s]\\n" "$a"; done\nexec /bin/sh -i\n');
   chmodSync(join(bin, 'ssh'), 0o755);
-  const loom = await startLoom(context, { PATH: bin + ':' + process.env.PATH });
+  const loom = await startLoom(context, { PATH: bin + ':' + process.env.PATH, ...COMPAT });
   for (const target of ['-oProxyCommand=touch /tmp/x', '-J evil', 'host name', 'host;id', '', 'a\nb', 'x'.repeat(300)]) {
     await loom.api('/panes', { method: 'POST', body: { kind: 'ssh', target }, status: 400 });
   }

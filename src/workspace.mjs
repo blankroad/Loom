@@ -5,14 +5,26 @@
 // keep the legacy role fields (owner, createdBy: 'human' | 'agent'; watched: any agent
 // watches) and add the agent IDs (ownerAgent, createdByAgent, watchingAgents) and the
 // optional group label set when the pane is opened.
+//
+// Organized panes: a named agent opens a pane with a purpose (`name` in the request) and a
+// group. (creator, group, purpose) is the pane's key: opening the same key again with the same
+// connection spec returns the same pane, which is never restarted or resized. The purpose is
+// fixed; `name` is the display name the agent or the user can change, and a name the user set
+// locks it against agents. Policy 'strict' (the server default) requires every agent open to
+// be organized; 'compat' keeps unnamed opens as before. Views add purpose, name, nameBy, and
+// reveal (the latest show request) once one was made.
 
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
+import { LEGACY_AGENT } from './agent-id.mjs';
+import {
+  DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES, ORGANIZATION_VERSION, POLICY_REASONS, PURPOSE, PURPOSE_RULE,
+} from './config.mjs';
 import { OutputBuffer } from './output.mjs';
 import { Ownership } from './ownership.mjs';
 import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs';
-import { openUart, validateUart } from './transports/uart.mjs';
+import { checkSerialDevice, openUart, validateUart } from './transports/uart.mjs';
 import { openCan, validateCan } from './transports/can.mjs';
 import { openEth, validateEth } from './transports/eth.mjs';
 
@@ -22,8 +34,51 @@ export const CAPTURE_KINDS = ['can', 'eth'];
 function refuseCaptureInput(pane) {
   if (CAPTURE_KINDS.includes(pane.kind)) throw httpError(403, pane.kind.toUpperCase() + ' capture is read-only');
 }
-export const DEFAULT_MAX_PANES = 64;
+export { DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES };
 export const GROUP_MAX = 64;
+export const POLICIES = ['strict', 'compat'];
+export { ORGANIZATION_VERSION, POLICY_REASONS, PURPOSE };
+export const SHOW_INTERVAL_MS = 2000;
+const TIDY_APPLY_MAX = 1024;
+export const NAME_MAX = 64;
+const FIX = 'loom open shell --name build --group <task>';
+const NAME_HINT = ' Set the environment variable LOOM_AGENT to name this agent (for example LOOM_AGENT=builder).';
+
+function refused(status, message, reason) {
+  return Object.assign(httpError(status, message), { reason });
+}
+
+// A display name the user gives: no control, format or line/paragraph separator characters in
+// what was sent, then NFC, inner whitespace collapsed, trimmed, at most 64 code points. Empty
+// means no name.
+export function normalizeHumanName(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw refused(400, 'name must be a string or null', 'invalid_name');
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) throw refused(400, 'name must not contain control characters or line breaks', 'invalid_name');
+  const text = value.normalize('NFC').replace(/\s+/gu, ' ').trim();
+  if ([...text].length > NAME_MAX) throw refused(400, 'name must be at most ' + NAME_MAX + ' characters', 'invalid_name');
+  return text || null;
+}
+
+function agentName(value) {
+  if (typeof value !== 'string' || !PURPOSE.test(value)) throw refused(400, 'name must be ' + PURPOSE_RULE, 'invalid_name');
+  return value;
+}
+
+/**
+ * How a UART target is compared for reuse. On Windows a COM port (COM3, com3, \\.\COM3) is
+ * compared by its number; every other target, and every target elsewhere, exactly as given.
+ */
+export function uartTargetKey(target, platform = process.platform) {
+  if (platform === 'win32') {
+    const match = /^(?:\\\\\.\\)?COM([0-9]{1,3})$/i.exec(target);
+    if (match) return 'COM' + match[1];
+  }
+  return target;
+}
+
+const ended = pane => pane.status === 'exited' || pane.status === 'error';
+const quoted = text => JSON.stringify(text);
 
 const roleOf = principal => principal === 'human' ? 'human' : 'agent';
 
@@ -57,14 +112,25 @@ export class Workspace {
   #panes = new Map();
   #nextId = 1;
   #watching = new Map(); // agent ID -> Set of pane IDs
+  #keys = new Map(); // organized key -> pane
+  #shown = new Map(); // agent ID -> time of its last show request
+  #revealSeq = 0;
   // Pane IDs are never reused within one server, so this instance prefix plus the ID names one
   // pane run: a restarted server that hands out the same number gets a different run.
   #instance = randomBytes(8).toString('hex');
 
-  constructor({ retain, maxPanes = DEFAULT_MAX_PANES, transports = {}, captureDir = null } = {}) {
+  constructor({
+    retain, maxPanes = DEFAULT_MAX_PANES, maxAgentPanes, policy = 'strict', transports = {}, captureDir = null,
+    now = Date.now, platform = process.platform,
+  } = {}) {
+    if (!POLICIES.includes(policy)) throw new Error('policy must be strict or compat');
     this.retain = retain;
     this.captureDir = captureDir;
-    this.maxPanes = maxPanes;
+    this.maxPanes = maxPanes ?? DEFAULT_MAX_PANES;
+    this.maxAgentPanes = Math.min(maxAgentPanes ?? DEFAULT_MAX_AGENT_PANES, this.maxPanes);
+    this.policy = policy;
+    this.now = now;
+    this.platform = platform;
     this.transports = {
       pty: transports.pty ?? openPty,
       ptyOptions: transports.ptyOptions ?? {},
@@ -72,9 +138,15 @@ export class Workspace {
       sshSpec: transports.sshSpec ?? sshSpec,
       uart: transports.uart ?? openUart,
       uartOptions: transports.uartOptions ?? {},
+      checkUartDevice: transports.checkUartDevice ?? checkSerialDevice,
       can: transports.can ?? openCan,
       eth: transports.eth ?? openEth,
     };
+  }
+
+  /** What GET /api/organization reports: the feature version, the policy and the limits. */
+  organization() {
+    return { version: ORGANIZATION_VERSION, policy: this.policy, maxAgentPanes: this.maxAgentPanes, maxPanes: this.maxPanes };
   }
 
   list() {
@@ -97,6 +169,8 @@ export class Workspace {
       generation: pane.ownership.generation, dirty: pane.ownership.dirty, inputRevision: pane.ownership.inputRevision,
       createdBy: roleOf(pane.createdBy), createdByAgent: pane.createdBy === 'human' ? null : pane.createdBy,
       watched: watchingAgents.length > 0, watchingAgents, status: pane.status, exitCode: pane.exitCode,
+      purpose: pane.purpose, name: pane.name, nameBy: pane.nameBy,
+      ...(pane.reveal ? { reveal: { ...pane.reveal } } : {}),
       ...(CAPTURE_KINDS.includes(pane.kind) ? { target: pane.target } : {}),
       ...(pane.filter ? { filter: pane.filter } : {}),
       ...(pane.eth ? {
@@ -113,10 +187,40 @@ export class Workspace {
     return pane;
   }
 
-  open({ kind, target, baudRate, cols, rows, group, filter, display, decodeAs } = {}, createdBy) {
+  /** Open a pane; see acquire. Returns the pane, new or reused. */
+  open(request, createdBy) {
+    return this.acquire(request, createdBy).pane;
+  }
+
+  /**
+   * Open a pane for `createdBy`, or return the organized pane its key already names:
+   * { pane, reused }. Order: the request is checked without touching devices, the key is
+   * looked up (a reuse changes nothing), then the limits apply, and only a new pane checks
+   * its device and starts its transport. All of it is synchronous, so two requests for one
+   * key cannot both create a pane.
+   */
+  acquire({ kind, target, baudRate, cols, rows, group, filter, display, decodeAs, name } = {}, createdBy) {
     if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh, uart, can or eth');
     group = normalizeGroup(group);
-    if (this.#panes.size >= this.maxPanes) throw httpError(429, 'At most ' + this.maxPanes + ' panes can be open; close one first');
+    const agent = createdBy !== 'human';
+    const named = name !== undefined && name !== null;
+    let purpose = null;
+    let displayName = null;
+    if (agent && (named || this.policy === 'strict')) {
+      // An organized open: a named agent, a purpose and a group, in both policies.
+      if (createdBy === LEGACY_AGENT) {
+        throw refused(400, 'This Loom needs a named agent to open a pane: ' + FIX + '.' + NAME_HINT, 'agent_name_required');
+      }
+      // An empty or blank purpose is a missing one: the same reason and fix as no name at all.
+      if (!named || (typeof name === 'string' && !name.trim())) {
+        throw refused(400, 'Give the pane a purpose and a group, for example: ' + FIX + '.' + NAME_HINT, 'purpose_required');
+      }
+      purpose = agentName(name);
+      if (group === null) throw refused(400, 'Give the pane a non-empty group, for example: ' + FIX + ' (or set LOOM_PANE_GROUP).' + NAME_HINT, 'group_required');
+      displayName = purpose;
+    } else if (named) {
+      displayName = normalizeHumanName(name); // the user's display name; it is not a key
+    }
     cols = size(cols, 80, 'cols');
     rows = size(rows, 24, 'rows');
     let title;
@@ -129,12 +233,13 @@ export class Workspace {
     let eth = null;
     if (kind === 'shell') {
       if (target !== undefined && target !== null && target !== '') throw httpError(400, 'A shell pane takes no target');
+      target = null; // empty, null and omitted are the same shell
       title = 'shell';
     } else if (kind === 'ssh') {
       sshArguments(target);
       title = target;
     } else if (kind === 'uart') {
-      ({ target, baudRate } = validateUart({ target, baudRate }, { checkDevice: this.transports.uartOptions.checkDevice ?? true }));
+      ({ target, baudRate } = validateUart({ target, baudRate }, { checkDevice: false }));
       title = target + ' @ ' + baudRate;
     } else if (kind === 'can') {
       target = validateCan(target);
@@ -146,11 +251,52 @@ export class Workspace {
       const source = target === 'sim' ? 'Ethernet simulation' : spec.file ? spec.file.split(/[\\/]/).pop() : target;
       title = [source, filter, spec.display && 'Y: ' + spec.display].filter(Boolean).join(' · ');
     }
+    // What makes two opens the same connection: never the size or the recording path.
+    const spec = JSON.stringify([kind, kind === 'uart' ? uartTargetKey(target, this.platform) : target ?? null, kind === 'uart' ? baudRate : null,
+      filter ?? null, eth?.display ?? null, eth?.decodeAs ?? []]);
+    const key = purpose === null ? null : JSON.stringify([createdBy, group, purpose]);
+    const existing = key === null ? null : this.#keys.get(key);
+    // Messages name the group as data, never inside a command to paste: a shell would expand a
+    // `$` or backquote in it. The agent repeats the --group it gave.
+    if (existing) {
+      if (ended(existing)) {
+        // An exited or failed pane keeps its purpose whatever connection is asked for now.
+        throw refused(409, 'Pane ' + existing.id + ' still holds purpose ' + purpose + ' in group ' + quoted(group) + ' but has '
+          + (existing.status === 'error' ? 'failed' : 'exited')
+          + (existing.spec !== spec ? ' (it was ' + existing.kind + ' ' + quoted(existing.title) + ', another connection)' : '')
+          + '. Read its output first (loom read ' + existing.id + '), then free it: loom tidy with the same --group as this open '
+          + 'shows it, adding --apply ' + existing.id + ':' + existing.run + ' to that command closes it, or loom close ' + existing.id
+          + '. Or open with another --name', 'name_in_use');
+      }
+      if (existing.spec !== spec) {
+        throw refused(409, 'This agent already opened pane ' + existing.id + ' (purpose ' + purpose + ' in group ' + quoted(group)
+          + ') as ' + existing.kind + ' ' + quoted(existing.title) + ' with another connection; use another --name for this one, or '
+          + 'close pane ' + existing.id + ' first (loom close ' + existing.id + ')', 'spec_mismatch');
+      }
+      return { pane: existing, reused: true };
+    }
+    if (this.#panes.size >= this.maxPanes) {
+      throw refused(429, 'At most ' + this.maxPanes + ' panes can be open; close one first'
+        + (agent ? ' (review yours with loom list --mine; loom tidy with a task\'s --group previews what you can close, then add '
+          + '--apply ID:RUN to close them; or loom close ID)' : ''), 'pane_limit');
+    }
+    if (agent && purpose !== null) {
+      let count = 0;
+      for (const pane of this.#panes.values()) if (pane.createdBy === createdBy) count += 1;
+      if (count >= this.maxAgentPanes) {
+        throw refused(429, 'Agent ' + createdBy + ' already has ' + count + ' panes, the most one agent may keep (exited ones count). '
+          + 'Reuse one with the same --name and --group, or review yours with loom list --mine and free them with '
+          + 'loom tidy and the same --group (a preview; then add --apply ID:RUN) or loom close ID', 'agent_limit');
+      }
+    }
+    if (kind === 'uart' && (this.transports.uartOptions.checkDevice ?? true)) this.transports.checkUartDevice(target);
     const pane = {
       id: this.#nextId, run: this.#instance + '-' + this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
       output: new OutputBuffer(this.retain), ownership: new Ownership(), session: null, cols, rows,
+      purpose, name: displayName, nameBy: displayName === null ? null : createdBy, reveal: null, spec, key,
     };
     this.#panes.set(pane.id, pane);
+    if (key !== null) this.#keys.set(key, pane);
     const live = () => this.#panes.get(pane.id) === pane;
     const events = {
       onData: text => { if (live()) pane.output.append(text); },
@@ -193,7 +339,141 @@ export class Workspace {
       pane.status = 'error';
       pane.output.append(notice('cannot start ' + kind + ': ' + error.message));
     }
+    return { pane, reused: false };
+  }
+
+  // The pane `id` in run `run`: 404 when the ID is unknown, 409 when it names another run.
+  #current(id, run) {
+    const pane = this.get(id);
+    if (typeof run !== 'string' || !run) throw httpError(400, 'run must name the pane run (from list --json)');
+    if (pane.run !== run) throw refused(409, 'Pane ' + id + ' is now run ' + pane.run + ', not ' + run + '; list the panes again', 'run_changed');
     return pane;
+  }
+
+  /**
+   * Change the display name ({ run, name }). The user renames any pane, and an empty name or
+   * null clears it; a user name locks it against agents. A named agent renames only a pane it
+   * opened, to a non-empty slug, while no user name is set and no one else holds input. The
+   * purpose never changes, so the next open of that purpose still finds the pane.
+   */
+  rename(id, principal, request = {}) {
+    for (const field of Object.keys(request)) {
+      if (field !== 'run' && field !== 'name') throw httpError(400, 'A rename takes only run and name');
+    }
+    if (!('name' in request)) throw httpError(400, 'name is required (null clears the user name)');
+    const pane = this.#current(id, request.run);
+    if (principal === 'human') {
+      pane.name = normalizeHumanName(request.name);
+      pane.nameBy = pane.name === null ? null : 'human';
+      return pane;
+    }
+    if (principal === LEGACY_AGENT) throw httpError(403, 'Set LOOM_AGENT to rename panes; the shared legacy agent cannot');
+    if (pane.createdBy !== principal) throw httpError(403, 'An agent renames only panes it opened');
+    const name = agentName(request.name);
+    if (pane.nameBy === 'human' && pane.name !== null) {
+      throw refused(409, 'The user named pane ' + id + ' ' + quoted(pane.name) + '; agents leave that name as it is', 'name_locked');
+    }
+    const holder = pane.ownership.holder;
+    if (holder !== null && holder !== principal) {
+      throw refused(409, (holder === 'human' ? 'The user' : 'Agent ' + holder) + ' owns input on pane ' + id + '; it was not renamed',
+        holder === 'human' ? 'human_owns' : 'agent_owns');
+    }
+    pane.name = name;
+    pane.nameBy = principal;
+    return pane;
+  }
+
+  /**
+   * A named agent asks the user to look at a pane ({ run }). Any pane, at most one request per
+   * agent every SHOW_INTERVAL_MS. Only the pane's `reveal` record changes: { seq, by, at }, with
+   * seq increasing across the server. Input, watches, output and layout stay as they are.
+   */
+  reveal(id, principal, request = {}) {
+    for (const field of Object.keys(request)) {
+      if (field !== 'run') throw httpError(400, 'A show request takes only run');
+    }
+    if (principal === 'human') throw httpError(403, 'Show requests come from agents; the user moves to a pane in the window');
+    if (principal === LEGACY_AGENT) throw httpError(403, 'Set LOOM_AGENT to show panes; the shared legacy agent cannot');
+    const pane = this.#current(id, request.run);
+    const now = this.now();
+    for (const [agent, at] of this.#shown) if (now - at >= SHOW_INTERVAL_MS) this.#shown.delete(agent);
+    const last = this.#shown.get(principal);
+    if (last !== undefined) {
+      throw refused(429, 'Agent ' + principal + ' asked to show a pane ' + (now - last) + ' ms ago; one show request per '
+        + SHOW_INTERVAL_MS / 1000 + ' s', 'rate_limited');
+    }
+    this.#shown.set(principal, now);
+    pane.reveal = { seq: ++this.#revealSeq, by: principal, at: now };
+    return pane;
+  }
+
+  // Why an agent's pane may not be closed by tidy now ([] when it may), and why it may be.
+  #tidyReasons(pane, principal) {
+    const keep = [];
+    if (pane.ownership.holder !== null) keep.push('input_held');
+    if (this.watchers(pane.id).some(agent => agent !== principal)) keep.push('watched');
+    if (pane.ownership.dirty) keep.push('dirty');
+    if (pane.nameBy === 'human' && pane.name !== null) keep.push('name_locked');
+    if (pane.status === 'starting') keep.push('starting');
+    else if (pane.status === 'running' && pane.kind !== 'shell') keep.push('live_connection');
+    const candidate = ended(pane) ? pane.status : pane.status === 'running' && pane.kind === 'shell' ? 'idle_shell' : null;
+    return { keep, candidate };
+  }
+
+  /**
+   * Close what a named agent no longer needs in one of its groups. Without `apply`, a preview:
+   * { group, candidates, kept }, each { id, run, kind, status, title, name, purpose, reason },
+   * and nothing is closed. With `apply` ([{ id, run }, …]) each entry is checked again now and
+   * closed only if it is still a candidate in that run: { group, results: [{ id, run, result:
+   * 'closed' | 'kept' | 'gone', reason }] }. Candidates are the agent's exited or failed panes
+   * and its running shells; a pane is kept while anyone holds its input, another agent watches
+   * it, the user typed in it, the user named it, it is starting, or it is a live SSH, UART, CAN
+   * or ETH connection.
+   */
+  tidy(principal, request = {}) {
+    if (principal === 'human') throw httpError(403, 'tidy is for agents; the user closes panes in the window');
+    if (principal === LEGACY_AGENT) throw httpError(403, 'Set LOOM_AGENT to tidy panes; the shared legacy agent cannot');
+    for (const field of Object.keys(request)) {
+      if (field !== 'group' && field !== 'apply') throw httpError(400, 'tidy takes only group and apply');
+    }
+    const group = normalizeGroup(request.group);
+    if (group === null) throw httpError(400, 'group is required: tidy works on one group of your panes');
+    const entry = (pane, reason) => ({ id: pane.id, run: pane.run, kind: pane.kind, status: pane.status, title: pane.title,
+      name: pane.name, purpose: pane.purpose, reason });
+    if (request.apply === undefined) {
+      const candidates = [];
+      const kept = [];
+      for (const pane of this.#panes.values()) {
+        if (pane.createdBy !== principal || pane.group !== group) continue;
+        const { keep, candidate } = this.#tidyReasons(pane, principal);
+        if (keep.length) kept.push(entry(pane, keep.join(',')));
+        else if (candidate) candidates.push(entry(pane, candidate));
+      }
+      return { group, candidates, kept };
+    }
+    const apply = request.apply;
+    if (!Array.isArray(apply) || apply.length === 0 || apply.length > TIDY_APPLY_MAX) {
+      throw httpError(400, 'apply must list 1 to ' + TIDY_APPLY_MAX + ' { id, run } entries from the preview');
+    }
+    for (const item of apply) {
+      if (item === null || typeof item !== 'object' || !Number.isSafeInteger(item.id) || item.id < 1 || typeof item.run !== 'string' || !item.run) {
+        throw httpError(400, 'apply entries are { id, run } with a pane ID and its run');
+      }
+    }
+    const results = [];
+    for (const { id, run } of apply) {
+      const pane = this.#panes.get(id);
+      const result = (outcome, reason = null) => results.push({ id, run, result: outcome, reason });
+      if (!pane || pane.run !== run) { result('gone'); continue; }
+      if (pane.createdBy !== principal) { result('kept', 'not_yours'); continue; }
+      if (pane.group !== group) { result('kept', 'other_group'); continue; }
+      const { keep, candidate } = this.#tidyReasons(pane, principal);
+      if (keep.length) { result('kept', keep.join(',')); continue; }
+      if (!candidate) { result('kept', pane.status); continue; }
+      this.close(id, principal);
+      result('closed');
+    }
+    return { group, results };
   }
 
   // Handoff barrier: a PTY lease does not change while input accepted under it is still
@@ -263,6 +543,7 @@ export class Workspace {
       }
     }
     this.#panes.delete(id);
+    if (pane.key !== null && this.#keys.get(pane.key) === pane) this.#keys.delete(pane.key);
     for (const ids of this.#watching.values()) ids.delete(id);
     pane.output.wakeAll();
     pane.session?.close();

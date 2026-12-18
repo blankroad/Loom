@@ -6,6 +6,16 @@ import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 export const DEFAULT_PORT = 4317;
+// Pane limits (src/workspace.mjs applies them).
+export const DEFAULT_MAX_PANES = 64;
+export const DEFAULT_MAX_AGENT_PANES = 8;
+// An agent pane's purpose and display name: an ASCII slug (src/workspace.mjs, src/cli.mjs).
+export const PURPOSE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+export const PURPOSE_RULE = '1 to 32 characters of a-z 0-9 . _ -, starting with a letter or digit';
+// 400 reasons for an open the agent policy refuses; the CLI reports them as usage errors (exit 2).
+export const POLICY_REASONS = Object.freeze(['agent_name_required', 'purpose_required', 'group_required', 'invalid_name']);
+// GET /api/organization reports this version; a CLI needs it for --name, rename, show and tidy.
+export const ORGANIZATION_VERSION = 1;
 export const HOST = '127.0.0.1';
 /** The longest output long poll the server holds (?wait=MS is capped to it); the CLI's deadlines follow it. */
 export const MAX_WAIT_MS = 30_000;
@@ -46,9 +56,21 @@ export function serverConfig(env = process.env) {
   if (retain !== undefined && (!Number.isSafeInteger(retain) || retain < 1024)) throw new Error('LOOM_RETAIN must be an integer of at least 1024');
   const maxPanes = env.LOOM_MAX_PANES ? Number(env.LOOM_MAX_PANES) : undefined;
   if (maxPanes !== undefined && (!Number.isSafeInteger(maxPanes) || maxPanes < 1 || maxPanes > 1024)) throw new Error('LOOM_MAX_PANES must be an integer from 1 to 1024');
+  // Agent pane policy: strict (the default) or compat. Empty means unset.
+  const agentPolicy = env.LOOM_AGENT_POLICY || 'strict';
+  if (agentPolicy !== 'strict' && agentPolicy !== 'compat') throw new Error('LOOM_AGENT_POLICY must be strict or compat');
+  // Panes one agent may keep (exited ones count): 1 to the total limit, default 8 or the total if lower.
+  const total = maxPanes ?? DEFAULT_MAX_PANES;
+  const agentText = env.LOOM_MAX_AGENT_PANES;
+  const maxAgentPanes = agentText ? Number(agentText) : Math.min(DEFAULT_MAX_AGENT_PANES, total);
+  if (agentText && (!/^[0-9]+$/.test(agentText) || !Number.isSafeInteger(maxAgentPanes) || maxAgentPanes < 1 || maxAgentPanes > total)) {
+    throw new Error('LOOM_MAX_AGENT_PANES must be an integer from 1 to ' + total + ' (LOOM_MAX_PANES)');
+  }
   return {
     port: Number(portText),
     maxPanes,
+    agentPolicy,
+    maxAgentPanes,
     tokens: { human },
     retain,
     defaultShell: env.LOOM_DEFAULT_SHELL !== '0',

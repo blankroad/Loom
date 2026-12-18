@@ -157,7 +157,7 @@ test('a capture file replays through the decoder and ends the pane', async conte
 });
 
 test('agents open, read and analyze a simulated ETH pane through the CLI', async context => {
-  const loom = await startLoom(context);
+  const loom = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' }); // the legacy agent opens it
   let output = '';
   const stdout = { write: value => { output += value; } };
   const stderr = { write() {} };

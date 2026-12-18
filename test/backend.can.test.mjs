@@ -66,7 +66,7 @@ test('live capture reports missing software and refuses non-CAN links', () => {
 });
 
 test('agents can group, watch and read CAN simulator panes without acquiring input', async context => {
-  const loom = await startLoom(context);
+  const loom = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' }); // the legacy agent opens it
   let output = '';
   const stdout = { write: value => { output += value; } };
   const env = loom.cliEnv(null, { LOOM_PANE_GROUP: 'Bench' });

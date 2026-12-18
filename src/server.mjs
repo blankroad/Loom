@@ -16,7 +16,8 @@ import { Workspace } from './workspace.mjs';
 
 export async function startServer(env = process.env, { log = console.log } = {}) {
   const config = serverConfig(env);
-  const workspace = new Workspace({ retain: config.retain, maxPanes: config.maxPanes, captureDir: config.captureDir });
+  const workspace = new Workspace({ retain: config.retain, maxPanes: config.maxPanes, maxAgentPanes: config.maxAgentPanes,
+    policy: config.agentPolicy, captureDir: config.captureDir });
   const { server, agentServer } = createApp({ workspace, tokens: config.tokens, port: config.port });
   await new Promise((resolve, reject) => {
     server.once('error', reject);

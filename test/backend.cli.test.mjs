@@ -57,8 +57,11 @@ test('the CLI never follows a redirect', async context => {
   assert.deepEqual(requests, ['/api/panes']);
 });
 
+// The legacy agent (no LOOM_AGENT) opens panes only on a compat server.
+const COMPAT = { LOOM_AGENT_POLICY: 'compat' };
+
 test('agent flow: open, take, send without Enter, run once, read plain, release, close', async context => {
-  const loom = await startLoom(context);
+  const loom = await startLoom(context, COMPAT);
   const env = loom.cliEnv();
   const human = await loom.open({ kind: 'shell' });
   const opened = await cli(['open', 'shell'], env);
@@ -107,7 +110,7 @@ test('agent flow: open, take, send without Enter, run once, read plain, release,
 });
 
 test('run --expect times out with status 4', async context => {
-  const loom = await startLoom(context);
+  const loom = await startLoom(context, COMPAT);
   const env = loom.cliEnv();
   const id = Number((await cli(['open', 'shell'], env)).out);
   await cli(['take', String(id)], env);

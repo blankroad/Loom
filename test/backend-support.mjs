@@ -95,7 +95,10 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
   const sessionFile = extraEnv.LOOM_SESSION_FILE ?? join(scratchDir(context, 'loom-session-'), 'session.json');
   const env = { ...process.env, LOOM_PORT: String(port), LOOM_DEFAULT_SHELL: '0', LOOM_CAPTURE_DIR: captures, ...extraEnv,
     LOOM_SESSION_FILE: sessionFile };
-  for (const name of ['LOOM_BROWSER_TOKEN', 'LOOM_AGENT_TOKEN', 'LOOM_URL', 'LOOM_AGENT']) if (!(name in extraEnv)) delete env[name];
+  // The agent pane settings come only from the test, so a test without them checks the defaults.
+  for (const name of ['LOOM_BROWSER_TOKEN', 'LOOM_AGENT_TOKEN', 'LOOM_URL', 'LOOM_AGENT', 'LOOM_AGENT_POLICY', 'LOOM_MAX_AGENT_PANES']) {
+    if (!(name in extraEnv)) delete env[name];
+  }
   if (tokens) env.LOOM_BROWSER_TOKEN = tokens.human;
   const server = child(context, ['src/server.mjs'], env);
   await until(() => server.output().includes('Agent session file'), 'server start (' + server.output().length + ' bytes of output)');

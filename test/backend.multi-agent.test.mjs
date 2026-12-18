@@ -100,8 +100,11 @@ test('child environments never carry a Loom token variable or an agent name', ()
   assert.deepEqual(Object.keys(env).filter(name => name.toUpperCase().startsWith('LOOM_')), ['LOOM_PANE_GROUP', 'LOOM_AGENTS']);
 });
 
+// The legacy agent, and an agent's open without a purpose, work only on a compat server.
+const COMPAT = { LOOM_AGENT_POLICY: 'compat' };
+
 test('views keep legacy fields and add agent IDs and the group label', async context => {
-  const { loom, alice } = await team(context);
+  const { loom, alice } = await team(context, COMPAT);
   const human = await loom.open({ kind: 'shell', group: '  Lab   A ' });
   const legacy = await loom.open({ kind: 'shell' }, 'agent');
   const scoped = await loom.open({ kind: 'shell', group: 'Lab A' }, alice);
@@ -130,7 +133,7 @@ test('views keep legacy fields and add agent IDs and the group label', async con
 
 test('agents never write, take or release under another agent; the user still preempts', async context => {
   const { loom, alice, bob } = await team(context);
-  const { id } = await loom.open({ kind: 'shell' }, alice);
+  const { id } = await loom.open({ kind: 'shell', name: 'work', group: 'team' }, alice);
   await loom.take(id, alice);
   const refused = await loom.take(id, bob, 409);
   assert.equal(refused.reason, 'agent_owns');
@@ -154,7 +157,7 @@ test('agents never write, take or release under another agent; the user still pr
 });
 
 test('close is limited to the creating agent and refused while someone else holds input', async context => {
-  const { loom, alice, bob } = await team(context);
+  const { loom, alice, bob } = await team(context, COMPAT);
   const human = await loom.open({ kind: 'shell' });
   const mine = await loom.open({ kind: 'shell' }, alice);
   const legacy = await loom.open({ kind: 'shell' }, 'agent');
@@ -203,7 +206,7 @@ test('each agent keeps its own watch list; watched is their union', async contex
   const { loom, alice, bob } = await team(context);
   const a = await loom.open({ kind: 'shell' });
   const b = await loom.open({ kind: 'shell' });
-  const c = await loom.open({ kind: 'shell' }, bob);
+  const c = await loom.open({ kind: 'shell', name: 'c', group: 'team' }, bob);
   const watch = (role, ids, status = 200) => loom.api('/watch', { method: 'PUT', role, body: { ids }, status });
 
   // Concurrent replacements from three principals: none overwrites another.
@@ -229,7 +232,7 @@ test('each agent keeps its own watch list; watched is their union', async contex
 });
 
 test('the CLI acts as the agent LOOM_AGENT names', async context => {
-  const { loom } = await team(context);
+  const { loom } = await team(context, COMPAT); // unnamed opens and an explicit empty group
   const asAlice = loom.cliEnv('alice');
   const asBob = loom.cliEnv('bob');
   const asLegacy = loom.cliEnv();
@@ -287,7 +290,7 @@ test('the CLI acts as the agent LOOM_AGENT names', async context => {
 
 test('pane shells see neither Loom token variables nor an agent name from the server environment', async context => {
   const { loom, alice } = await team(context, { LOOM_TEAM_ROOT_TOKEN: 'disposable-root-token-value', LOOM_AGENT: 'server-side' });
-  const { id } = await loom.open({ kind: 'shell' }, alice);
+  const { id } = await loom.open({ kind: 'shell', name: 'probe', group: 'team' }, alice);
   await loom.take(id, alice);
   const probe = windows
     ? "Write-Output ('ENV_' + [bool]$env:LOOM_TEAM_ROOT_TOKEN + '_' + [bool]$env:LOOM_AGENT)\r"

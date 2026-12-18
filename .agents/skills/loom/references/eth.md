@@ -22,7 +22,7 @@ Loom decodes Ethernet itself, so every host shows the same rows. It handles Ethe
 | Live interface | `open eth en5 [--filter BPF]` | tcpdump (Linux/macOS) or Wireshark's dumpcap, plus capture rights. On Windows, give the interface *number* from `dumpcap -D` |
 | Replay a file | `open eth file:/absolute/path.pcapng` | An absolute path to a pcap or pcapng file. A relative path is refused |
 
-Common flags: `--display FILTER`, `--decode-as RULES` and `--group LABEL`. The pane is read-only: `take` exits 1, and `send`/`run` exit 3. It never sends packets or changes the interface. Send diagnostic requests from a visible shell pane, and watch the replies in the ETH pane.
+Common flags: `--display FILTER`, `--decode-as RULES`, and on every agent open `--name PURPOSE --group LABEL` (a default, strict Loom refuses an agent open without them), for example `open eth en5 --filter "tcp port 13400" --display doip --name doip --group diag`. Opening the same purpose and group again returns the same pane only with the same target, capture filter, display filter and Decode As list (in order). Otherwise it is exit 3 (`spec_mismatch`), and you use another `--name` for the other view. A running ETH capture is a live connection that `tidy` keeps; `close ID` it yourself when the task is done with it. The pane is read-only: `take` exits 1, and `send`/`run` exit 3. It never sends packets or changes the interface. Send diagnostic requests from a visible shell pane, and watch the replies in the ETH pane.
 
 Each row is formatted like tshark: `No.  time  src → dst  PROTO  len  info`, for example:
 
