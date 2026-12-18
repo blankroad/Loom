@@ -6,7 +6,7 @@
 import * as L from './layout.js';
 import { creatorName, displayName, ownerName, tabLabel } from './tabs.js';
 
-const KINDS = ['shell', 'ssh', 'uart', 'can', 'eth'];
+const KINDS = ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'];
 const STATUSES = ['starting', 'running', 'exited', 'error'];
 
 /** Where each pane is: id → { key, label, tabIndex, position } (position counts from 1). */

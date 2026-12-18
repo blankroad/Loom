@@ -1,8 +1,11 @@
-// One pane: the same component for local shells, OpenSSH, UART and CAN or Ethernet capture. A thin
-// header carries the stable backend ID, kind, status, input owner, agent markers and a few controls; the body holds
-// the xterm screen and, on demand, the full retained log in the same frame.
+// One pane: the same component for local shells, OpenSSH, UART, CAN or Ethernet capture and
+// documents. A thin header carries the stable backend ID, kind, status, input owner, agent
+// markers and a few controls; the body holds the xterm screen (a document pane: its DocView,
+// lib/docview.js, and no terminal or input queue) and, on demand, the full retained log in the
+// same frame.
 
-import { CAPTURE_KINDS } from './api.js';
+import { CAPTURE_KINDS, READ_ONLY_KINDS } from './api.js';
+import { DocView } from './docview.js';
 import { epochStillValid, leaseEpoch } from './gesture.js';
 import { LogStore } from './logstore.js';
 import { LogView } from './logview.js';
@@ -10,7 +13,19 @@ import { InputQueue, OutputPoller } from './streams.js';
 import { creatorName, creatorTag, displayName, headerText, ownerName, renameValue, watchersOf } from './tabs.js';
 import { TermView } from './termview.js';
 
-const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart', can: 'CAN', eth: 'ETH' };
+const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart', can: 'CAN', eth: 'ETH', doc: 'DOC' };
+
+/**
+ * The question to ask before closing a pane, or null to close at once: a running terminal or
+ * capture ends its process, connection or capture. A document pane only stops watching its file.
+ */
+export function closeQuestion(info) {
+  const running = info?.status === 'running' || info?.status === 'starting';
+  if (!running || info.kind === 'doc') return null;
+  const what = info.kind === 'ssh' ? 'its SSH connection' : info.kind === 'uart' ? 'its serial port'
+    : CAPTURE_KINDS.includes(info.kind) ? 'its capture' : 'its process';
+  return `Close pane #${info.id} and end ${what}?`;
+}
 
 const el = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
@@ -36,12 +51,47 @@ export class PaneView {
     this.disposed = false;
 
     this.buildDom();
+    // A click on the header or the strip of a document leaves the browser focusing the pane
+    // element itself (also after a click inside the document's frame): the document body takes
+    // it, so the page keys and scrolling work again.
+    this.node.addEventListener('focus', () => { if (!this.disposed && !this.logView.visible) this.docView?.focus(); });
+    this.mount(info);
+    this.update(info);
+    this.poller.start();
+  }
+
+  /**
+   * The body of one pane run: its retained log, its output reader, and a terminal with its input
+   * queue and size watch, or (kind doc) a document view and no terminal.
+   */
+  mount(info) {
     this.store = new LogStore();
     this.logView = new LogView(this.store, {
       label: this.label(),
       fileName: () => `loom-pane-${this.id}-${new Date().toISOString().replace(/[:.]/g, '-')}`,
     });
     this.body.append(this.logView.root);
+    this.logBtn.setAttribute('aria-pressed', 'false');
+    // A document pane's output keeps the document's change notices for the log view; the
+    // document itself comes from its own snapshot route.
+    this.poller = new OutputPoller({
+      read: (cursor, signal) => this.ws.api.output(this.id, cursor, signal),
+      onData: (data, meta) => this.output(data, meta),
+      onError: (error, attempt) => this.readError(error, attempt),
+      isHidden: () => document.hidden,
+    });
+
+    if (info.kind === 'doc') {
+      // No terminal, input queue or size to report: a document is read-only.
+      this.term = null;
+      this.input = null;
+      this.resizeObserver = null;
+      this.screen.hidden = true;
+      this.docView = this.makeDocView(info);
+      return;
+    }
+    this.docView = null;
+    this.screen.hidden = false;
 
     this.term = new TermView({
       kind: info.kind,
@@ -59,21 +109,60 @@ export class PaneView {
       send: (data, generation) => this.sendInput(data, generation),
       onDrop: ({ chars, error }) => this.inputDropped(chars, error),
     });
-    this.poller = new OutputPoller({
-      read: (cursor, signal) => ws.api.output(this.id, cursor, signal),
-      onData: (data, meta) => this.output(data, meta),
-      onError: (error, attempt) => this.readError(error, attempt),
-      isHidden: () => document.hidden,
-    });
 
     this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
     this.resizeObserver.observe(this.screen);
-    this.update(info);
-    this.poller.start();
+  }
+
+  /** Take down the body of the previous run (see mount): nothing of it reads, writes or sends again. */
+  unmount() {
+    // A release question of the previous run is answered Cancel: it releases nothing, and no
+    // input UI of that run stays over the new body.
+    this.cancelRelease();
+    this.poller.stop();
+    this.input?.close();
+    if (this.fitFrame) cancelAnimationFrame(this.fitFrame);
+    this.fitFrame = 0;
+    clearTimeout(this.resizeTimer);
+    this.sentSize = '';
+    this.resizeObserver?.disconnect();
+    this.logView.dispose();
+    this.logView.root.remove();
+    this.term?.dispose();
+    this.docView?.dispose();
+    this.term = null;
+    this.input = null;
+    this.resizeObserver = null;
+    this.docView = null;
+    this.termTitle = '';
   }
 
   label() {
     return `#${this.id} ${displayName(this.info)}`;
+  }
+
+  /** The document body of one pane run, in the pane body after the log view. */
+  makeDocView(info) {
+    const view = new DocView(info, {
+      api: this.ws.api,
+      isVisible: () => this.ws.docVisible?.(this.id) ?? !document.hidden,
+      authFailed: () => this.ws.authFailed(),
+      gone: () => this.ws.refresh(),
+      notify: text => this.ws.notify(text, 'warn'),
+    });
+    view.root.hidden = this.logView.visible;
+    this.body.append(view.root);
+    return view;
+  }
+
+  /** The pane can be seen again (its tab or the window): a document asks once for the newest. */
+  wake() {
+    this.docView?.wake();
+  }
+
+  /** The pane is hidden (its tab or the window): a document cancels its request. */
+  sleep() {
+    this.docView?.hide();
   }
 
   buildDom() {
@@ -158,11 +247,31 @@ export class PaneView {
   update(info) {
     const before = this.info;
     this.info = { ...this.info, ...info };
+    // The same pane ID in another run as another kind of body (the server numbers panes from 1
+    // again after a restart): a document where a terminal was, or the other way round. The pane
+    // keeps its element, so its place in its tab; the old body and its late replies go.
+    const remounted = this.info.run !== before.run && (this.info.kind === 'doc') !== (before.kind === 'doc');
+    if (remounted) {
+      this.unmount();
+      this.mount(this.info);
+      this.poller.start();
+      this.scheduleFit();
+    }
     const status = this.info.status;
     const ended = status === 'exited' || status === 'error';
-    if (ended && !(before.status === 'exited' || before.status === 'error')) this.poller.finish();
+    if (ended && (remounted || !(before.status === 'exited' || before.status === 'error'))) this.poller.finish();
     // Unsent keys typed under an older lease are dropped, never carried into the new one.
-    if (this.info.generation !== before.generation || this.info.owner !== 'human') this.input.expire(this.info.generation);
+    if (this.info.generation !== before.generation || this.info.owner !== 'human') this.input?.expire(this.info.generation);
+    if (this.docView) {
+      // Another run of this pane ID is another document view: the old one and its late replies
+      // go, the new one takes the same place in the pane (and so in its tab).
+      if (this.info.run !== this.docView.run) {
+        this.docView.dispose();
+        this.docView = this.makeDocView(this.info);
+      } else {
+        this.docView.update(this.info);
+      }
+    }
     this.renderHeader();
     this.ended.hidden = !ended;
     if (ended) {
@@ -170,14 +279,15 @@ export class PaneView {
       this.endedText.textContent = status === 'error'
         ? 'Session failed to run' + (code != null ? ` (code ${code})` : '')
         : 'Session ended' + (code != null ? ` · exit ${code}` : '');
-      this.reopenBtn.hidden = !this.ws.canReopen(this.id);
+      this.reopenBtn.hidden = this.info.kind === 'doc' || !this.ws.canReopen(this.id);
     }
   }
 
   renderHeader() {
     const { kind, title, owner, status, dirty } = this.info;
-    const readOnly = CAPTURE_KINDS.includes(kind);
-    const captureLabel = `Read-only ${KIND_LABEL[kind]} capture`;
+    const readOnly = READ_ONLY_KINDS.includes(kind);
+    const isDoc = kind === 'doc';
+    const captureLabel = isDoc ? 'Read-only document: it takes no input' : `Read-only ${KIND_LABEL[kind]} capture`;
     const watchers = watchersOf(this.info);
     const creator = creatorName(this.info);
     this.node.dataset.kind = kind;
@@ -215,7 +325,7 @@ export class PaneView {
     this.watchEl.title = watchers.length
       ? `Observed by ${watchers.join(', ')} (observation does not take input)` : '';
     const label = ownerName(this.info) ?? 'free';
-    this.ownerBtn.textContent = readOnly ? 'RX only' : '⌨ ' + label;
+    this.ownerBtn.textContent = isDoc ? 'read only' : readOnly ? 'RX only' : '⌨ ' + label;
     this.ownerBtn.dataset.owner = owner ?? 'none';
     this.ownerBtn.title = readOnly ? captureLabel
       : owner === 'human'
@@ -225,10 +335,10 @@ export class PaneView {
         : 'Nobody has input. Keys are not sent until you take it: click or press Ctrl+Shift+X.';
     this.ownerBtn.setAttribute('aria-label', readOnly ? captureLabel : `Pane ${this.id} input: ${label}`);
     this.ownerBtn.disabled = readOnly || status === 'exited' || status === 'error';
-    this.term.setInputEnabled(owner === 'human');
+    this.term?.setInputEnabled(owner === 'human');
     this.node.setAttribute('aria-label', `Pane ${this.id}, ${shown.name}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}`
       + (creator ? `, opened by ${creator === 'agent' ? 'the agent' : 'agent ' + creator}` : '')
-      + `, ${readOnly ? 'read-only capture' : 'input ' + label}`
+      + `, ${isDoc ? 'read-only document' : readOnly ? 'read-only capture' : 'input ' + label}`
       + (watchers.length ? `, watched by ${watchers.join(' ')}` : ''));
     this.closeBtn.title = creator ? `Close agent pane #${this.id}` : `Close pane #${this.id}`;
     this.closeBtn.setAttribute('aria-label', this.closeBtn.title);
@@ -290,13 +400,15 @@ export class PaneView {
 
   focusContent() {
     if (this.logView.visible) this.logView.focus();
+    else if (this.docView) this.docView.focus();
     else this.term.focus();
   }
 
   toggleLog(force) {
     const on = force ?? !this.logView.visible;
     this.logView.show(on);
-    this.screen.hidden = on;
+    if (this.docView) this.docView.root.hidden = on;
+    else this.screen.hidden = on;
     this.logBtn.setAttribute('aria-pressed', String(on));
     if (!on) this.scheduleFit();
     this.focusContent();
@@ -306,6 +418,13 @@ export class PaneView {
 
   output(data, { reset, first }) {
     if (this.disposed) return;
+    if (!this.term) {
+      // A document pane: its change notices go to the log only.
+      if (reset) this.store.gap(first ? 'earlier output was not retained by the server' : 'output skipped: the server no longer retained part of this stream');
+      if (data) this.store.append(data);
+      this.logView.changed();
+      return;
+    }
     if (reset && !first) {
       this.term.reset();
       this.store.gap('output skipped: the server no longer retained part of this stream');
@@ -372,7 +491,7 @@ export class PaneView {
 
   /** Ask how to release a pane the user typed in. Resolves 'ready', 'plain' or null. */
   askRelease() {
-    this.releaseAsk?.remove();
+    this.cancelRelease();
     return new Promise(resolve => {
       const ready = el('button', { type: 'button', textContent: 'Ready · release' });
       const plain = el('button', { type: 'button', textContent: 'Release, keep protected' });
@@ -382,12 +501,15 @@ export class PaneView {
         el('div', {}, ready, plain, cancel));
       box.setAttribute('role', 'alertdialog');
       box.setAttribute('aria-label', `Release input for pane ${this.id}`);
-      const done = answer => {
+      const done = (answer, refocus = true) => {
+        if (this.releaseAsk !== box) return;
         box.remove();
         this.releaseAsk = null;
+        this.releaseCancel = null;
         resolve(answer);
-        this.focusContent();
+        if (refocus) this.focusContent();
       };
+      this.releaseCancel = () => done(null, false);
       ready.addEventListener('click', () => done('ready'));
       plain.addEventListener('click', () => done('plain'));
       cancel.addEventListener('click', () => done(null));
@@ -396,6 +518,14 @@ export class PaneView {
       this.body.append(box);
       plain.focus();
     });
+  }
+
+  /** Close a pending release question as Cancel (its run's body is going): nothing is released. */
+  cancelRelease() {
+    if (this.releaseCancel) this.releaseCancel();
+    else this.releaseAsk?.remove();
+    this.releaseAsk = null;
+    this.releaseCancel = null;
   }
 
   inputDropped(chars, error) {
@@ -409,7 +539,7 @@ export class PaneView {
   // ---- size ----
 
   scheduleFit() {
-    if (this.fitFrame || this.disposed) return;
+    if (this.fitFrame || this.disposed || !this.term) return;
     this.fitFrame = requestAnimationFrame(() => {
       this.fitFrame = 0;
       if (this.screen.hidden) return;
@@ -422,6 +552,7 @@ export class PaneView {
 
   /** Tell the backend the display size; debounced, independent of input ownership. */
   pushSize() {
+    if (!this.term) return;
     const { cols, rows } = this.term.size;
     const key = `${cols}x${rows}`;
     if (key === this.sentSize || cols < 2 || rows < 1) return;
@@ -439,14 +570,16 @@ export class PaneView {
 
   dispose() {
     this.disposed = true;
+    this.cancelRelease();
     this.poller.stop();
-    this.input.close();
+    this.input?.close();
     clearTimeout(this.resizeTimer);
     clearTimeout(this.highlightTimer);
     if (this.fitFrame) cancelAnimationFrame(this.fitFrame);
-    this.resizeObserver.disconnect();
+    this.resizeObserver?.disconnect();
     this.logView.dispose();
-    this.term.dispose();
+    this.term?.dispose();
+    this.docView?.dispose();
     this.node.remove();
   }
 }

@@ -261,3 +261,59 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .release-ask { position: absolute; left: 8px; right: 8px; top: 8px; z-index: 6; padding: 8px 10px; background: var(--head); border: 1px solid var(--warn); border-radius: 5px; box-shadow: 0 6px 20px rgb(0 0 0 / .5); }
 .release-ask p { margin: 0 0 6px; }
 .release-ask div { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* document panes (lib/docview.js): the source strip stays above the scrolling body, so neither
+   the document's own CSS (inside its frame) nor a long title can cover it. The path loses its
+   start first; the file name keeps its end. */
+.docview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.doc-strip { flex: none; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 1px; padding: 2px 6px; font-size: 11px; line-height: 15px; background: #10161d; border-bottom: 1px solid var(--line); }
+.doc-strip > * { min-width: 0; white-space: nowrap; }
+.doc-label { flex: none; font-weight: 650; color: var(--text); }
+.doc-by { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; color: var(--agent); }
+.doc-path { flex: 1 1 12em; display: flex; overflow: hidden; color: var(--muted); font-family: var(--mono); font-size: 10.5px; }
+.doc-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; display: flex; justify-content: flex-end; }
+.doc-file { flex: 0 0 auto; max-width: 100%; overflow: hidden; display: flex; justify-content: flex-end; color: var(--text); font-weight: 600; }
+.doc-state { flex: 0 1 auto; white-space: normal; overflow-wrap: anywhere; color: var(--muted); }
+.doc-by::before, .doc-path::before, .doc-state::before { content: "·"; color: var(--muted); margin-right: 6px; font-family: system-ui, sans-serif; font-weight: 400; }
+.doc-state[data-level="warn"] { color: #0b0f14; background: var(--warn); font-weight: 700; padding: 0 4px; border-radius: 3px; }
+.doc-state[data-level="warn"]::before { content: none; }
+.doc-state[data-level="bad"] { color: var(--bad); font-weight: 700; }
+.doc-body { flex: 1; min-height: 0; overflow: auto; position: relative; background: #0b0f14; scrollbar-width: thin; scrollbar-color: #2b3642 transparent; }
+.doc-body:focus-visible { outline: 2px solid var(--human); outline-offset: -2px; }
+.doc-empty { margin: 0; padding: 10px 12px; color: var(--muted); }
+.docview[data-level="bad"] .doc-empty { color: var(--bad); }
+.doc-frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; background: #fff; color-scheme: light; }
+
+/* Markdown documents: fixed tags and md-* classes only (lib/markdown.js) */
+.md { padding: 8px 12px 16px; max-width: 980px; font: 13px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); overflow-wrap: anywhere; }
+.md > :first-child { margin-top: 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 1.1em 0 .45em; line-height: 1.3; font-weight: 650; }
+.md h1 { font-size: 1.55em; padding-bottom: .2em; border-bottom: 1px solid var(--line); }
+.md h2 { font-size: 1.3em; padding-bottom: .15em; border-bottom: 1px solid var(--line); }
+.md h3 { font-size: 1.12em; }
+.md h4, .md h5, .md h6 { font-size: 1em; color: var(--muted); }
+.md p, .md ul, .md ol, .md blockquote, .md .md-code, .md .md-table { margin: 0 0 .75em; }
+.md ul, .md ol { padding-left: 1.6em; }
+.md li > ul, .md li > ol { margin-bottom: 0; }
+.md blockquote { padding: 0 0 0 .9em; border-left: 3px solid #3a4a5a; color: #b8c2cc; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.md code { font: 12px var(--mono); background: #18212b; padding: 0 .3em; border-radius: 3px; }
+.md pre { margin: 0; padding: 8px 10px; background: #111821; border: 1px solid var(--line); border-radius: 4px; overflow: auto; white-space: pre; }
+.md pre code { background: none; padding: 0; font: 12px/1.45 var(--mono); }
+.md-lang { display: inline-block; font: 10px var(--mono); color: var(--muted); padding: 0 4px; margin-bottom: 2px; }
+.md-table { overflow-x: auto; }
+.md table { border-collapse: collapse; font-size: 12.5px; }
+.md th, .md td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top; }
+.md th { background: #151d26; font-weight: 650; }
+.md tbody tr:nth-child(even) td { background: #0f151c; }
+.md .md-al-left { text-align: left; }
+.md .md-al-center { text-align: center; }
+.md .md-al-right { text-align: right; }
+.md a { color: var(--agent); }
+.md-url { font: 10.5px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.md-task { font-family: var(--mono); }
+.md-img { color: var(--muted); font-style: italic; }
+.md-limit { margin: .75em 0; }
+.md-limit-note { margin: 0 0 4px; padding: 3px 8px; color: #0b0f14; background: var(--warn); border-radius: 3px; font-weight: 650; }
+span.md-limit { margin: 0; }
+span.md-limit .md-limit-note { margin: 0; padding: 0 4px; font-size: .85em; }

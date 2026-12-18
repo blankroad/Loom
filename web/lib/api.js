@@ -84,11 +84,22 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
     input: (id, data, generation) => request(pane(id) + '/input', { method: 'POST', body: { data, generation } }),
     resize: (id, cols, rows) => request(pane(id) + '/resize', { method: 'POST', body: { cols, rows } }),
     close: id => request(pane(id), { method: 'DELETE' }),
+    /**
+     * The current document of a doc pane in run `run`: {run, version, format, state, stale,
+     * readAt, text}. 409 (reason run_changed) when the pane is now another run.
+     */
+    doc: (id, run, signal) => request(pane(id) + '/doc?run=' + encodeURIComponent(String(run)), { signal }),
   };
 }
 
 /** Read-only traffic capture panes: they display frames and never take input. */
 export const CAPTURE_KINDS = ['can', 'eth'];
+
+/** Panes that never take input: captures and documents. */
+export const READ_ONLY_KINDS = [...CAPTURE_KINDS, 'doc'];
+
+/** Whether a pane of this kind has a terminal the user can take input for. */
+export const takesInput = kind => !READ_ONLY_KINDS.includes(kind);
 
 /** Client-side check before asking the backend; the backend validates again. */
 export function validateSpec(spec) {

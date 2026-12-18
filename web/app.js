@@ -12,11 +12,11 @@
 // now. An agent's show request (`loom show ID`) switches to the pane only while the user is not
 // busy (lib/reveal.js); otherwise it leaves a notice that stays and a badge on the tab.
 
-import { CAPTURE_KINDS, createApi, forgetToken, loadToken, validateSpec } from './lib/api.js';
+import { CAPTURE_KINDS, createApi, forgetToken, loadToken, takesInput, validateSpec } from './lib/api.js';
 import * as F from './lib/find.js';
 import * as L from './lib/layout.js';
 import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
-import { PaneView } from './lib/pane.js';
+import { closeQuestion, PaneView } from './lib/pane.js';
 import * as R from './lib/reveal.js';
 import * as T from './lib/tabs.js';
 import { loadTerminalFont } from './lib/termview.js';
@@ -127,12 +127,15 @@ class Workspace {
     for (const [badge, entry] of this.showBadges) if (L.contains(tab.tree, entry.id)) this.showBadges.delete(badge);
     if (key !== this.activeKey) {
       const previous = this.activeKey ? this.tabByKey(this.activeKey) : null;
-      if (previous) previous.viewports = this.saveViewports(previous);
+      if (previous) {
+        previous.viewports = this.saveViewports(previous);
+        for (const view of this.members(previous)) view.sleep();
+      }
       this.activeKey = key;
       for (const each of this.tabs) each.page.hidden = each !== tab;
       // An empty tab the user named but never used goes away once they leave it.
       if (previous?.draft && !previous.tree) this.removeTab(previous);
-      for (const view of this.members(tab)) view.scheduleFit();
+      for (const view of this.members(tab)) { view.scheduleFit(); view.wake(); }
       this.restoreViewports(tab);
       this.clampAll();
       this.persist();
@@ -145,13 +148,18 @@ class Workspace {
     return L.ids(tab?.tree).map(id => this.views.get(id)).filter(Boolean);
   }
 
+  /** A pane the user can see now: in the active tab of a window that is not hidden. Documents ask only then. */
+  docVisible(id) {
+    return !document.hidden && this.tabOf(id)?.key === this.activeKey;
+  }
+
   saveViewports(tab) {
-    return new Map(this.members(tab).map(view => [view.id, view.term.saveViewport()]));
+    return new Map(this.members(tab).map(view => [view.id, view.term?.saveViewport()]));
   }
 
   restoreViewports(tab) {
     if (!tab.viewports) return;
-    for (const [id, state] of tab.viewports) this.views.get(id)?.term.restoreViewport(state);
+    for (const [id, state] of tab.viewports) this.views.get(id)?.term?.restoreViewport(state);
     tab.viewports = null;
   }
 
@@ -175,7 +183,7 @@ class Workspace {
     const to = this.tabByKey(key);
     const view = this.views.get(id);
     if (!from || !to || from === to || !view) return;
-    const viewport = view.term.saveViewport();
+    const viewport = view.term?.saveViewport();
     from.tree = L.remove(from.tree, id);
     if (from.focused === id) from.focused = L.ids(from.tree)[0] ?? null;
     to.tree = this.placeAside(to, id);
@@ -184,7 +192,7 @@ class Workspace {
     if (!from.tree && from.key !== T.MAIN) this.removeTab(from);
     else this.render(from);
     this.focus(id, { content: true });
-    view.term.restoreViewport(viewport);
+    view.term?.restoreViewport(viewport);
   }
 
   // ---- persistence ----
@@ -269,9 +277,11 @@ class Workspace {
     } else {
       // New panes go to their tab without moving the active pane or switching tabs.
       for (const info of fresh) {
-        this.views.set(info.id, new PaneView(info, this));
+        const view = new PaneView(info, this);
+        this.views.set(info.id, view);
         const tab = this.assign(info);
         touched.add(tab);
+        view.wake(); // placed now: a document in the active tab asks at once
         // A new pane that also carries a new show request gets one notice, the show notice.
         if (info.createdBy === 'agent' && !this.newReveal(info)) {
           const where = tab === this.tab ? '' : ` in tab ${T.tabLabel(tab)}`;
@@ -415,6 +425,7 @@ class Workspace {
       if (tab.focused == null) tab.focused = L.ids(tab.tree)[0] ?? null;
       this.render(tab);
     }
+    for (const view of this.members(this.tab)) view.wake();
     const focus = this.tab.focused;
     if (focus != null) this.views.get(focus)?.focusContent();
   }
@@ -442,7 +453,7 @@ class Workspace {
     this.unauthorized = true;
     forgetToken();
     clearTimeout(this.listTimer);
-    for (const view of this.views.values()) view.poller.stop();
+    for (const view of this.views.values()) { view.poller.stop(); view.docView?.stop(); }
     showAuth('The server rejected this browser session. Open the URL printed by the Loom server again.');
   }
 
@@ -514,7 +525,7 @@ class Workspace {
     }
     this.render(tab);
     this.focus(info.id, { content: true });
-    if (takeInput && !CAPTURE_KINDS.includes(info.kind)) this.takeWhenRunning(info.id);
+    if (takeInput && takesInput(info.kind)) this.takeWhenRunning(info.id);
     return info;
   }
 
@@ -533,7 +544,7 @@ class Workspace {
   async takeWhenRunning(id, attempts = 40) {
     for (let i = 0; i < attempts; i++) {
       const view = this.views.get(id);
-      if (!view || view.info.status === 'exited' || view.info.status === 'error') return;
+      if (!view || !takesInput(view.info.kind) || view.info.status === 'exited' || view.info.status === 'error') return;
       if (view.info.owner === 'human') return;
       if (view.info.status === 'running' && view.info.owner == null) {
         try {
@@ -553,7 +564,8 @@ class Workspace {
 
   estimateSize(base, dir) {
     const view = this.views.get(base);
-    if (view) {
+    // Beside a document (no terminal grid) a new pane is sized from the layout.
+    if (view?.term) {
       const { cols, rows } = view.term.size;
       if (dir === 'right') return { cols: Math.max(20, Math.floor((cols - 1) / 2)), rows };
       if (dir === 'down') return { cols, rows: Math.max(5, Math.floor((rows - 2) / 2)) };
@@ -565,12 +577,13 @@ class Workspace {
 
   canReopen(id) {
     const view = this.views.get(id);
-    return !!view && (view.info.kind === 'shell' || this.specs.has(id) || typeof view.info.target === 'string');
+    // A document pane follows its file; there is nothing to reopen.
+    return !!view && view.info.kind !== 'doc' && (view.info.kind === 'shell' || this.specs.has(id) || typeof view.info.target === 'string');
   }
 
   reopen(id) {
     const view = this.views.get(id);
-    if (!view) return;
+    if (!view || !this.canReopen(id)) return;
     const spec = this.specs.get(id) ?? (view.info.kind === 'shell' ? { kind: 'shell' }
       : { kind: view.info.kind, target: view.info.target, ...(view.info.baudRate ? { baudRate: view.info.baudRate } : {}),
         ...(view.info.filter ? { filter: view.info.filter } : {}), ...(view.info.display ? { display: view.info.display } : {}),
@@ -581,12 +594,9 @@ class Workspace {
   async close(id, { confirmRunning = true } = {}) {
     const view = this.views.get(id);
     if (!view) return;
-    const running = view.info.status === 'running' || view.info.status === 'starting';
-    if (confirmRunning && running) {
-      const what = view.info.kind === 'ssh' ? 'its SSH connection' : view.info.kind === 'uart' ? 'its serial port'
-        : CAPTURE_KINDS.includes(view.info.kind) ? 'its capture' : 'its process';
-      if (!window.confirm(`Close pane #${id} and end ${what}?`)) return;
-    }
+    // A document pane closes without a question: it only stops watching its file.
+    const question = closeQuestion(view.info);
+    if (confirmRunning && question && !window.confirm(question)) return;
     try {
       await this.api.close(id);
     } catch (error) {
@@ -633,7 +643,7 @@ class Workspace {
    */
   async toggleInput(id) {
     const view = this.views.get(id);
-    if (!view || CAPTURE_KINDS.includes(view.info.kind) || this.leaseBusy?.has(id)) return;
+    if (!view || !takesInput(view.info.kind) || this.leaseBusy?.has(id)) return;
     (this.leaseBusy ??= new Set()).add(id);
     const releasing = view.info.owner === 'human';
     const clickedGeneration = view.info.generation;
@@ -657,7 +667,8 @@ class Workspace {
       let ready = false;
       if (captured.dirty) {
         const answer = await view.askRelease();
-        if (!answer) return;
+        // Cancelled, or the pane is another run now (its body was rebuilt): nothing is released.
+        if (!answer || this.views.get(id) !== view || view.info.run !== captured.run) return;
         ready = answer === 'ready';
       }
       const pane = await this.api.release(id, captured, { ready });
@@ -735,7 +746,7 @@ class Workspace {
     if (!tab) return;
     const active = document.activeElement;
     const members = this.members(tab);
-    const viewports = new Map(members.map(view => [view.id, view.term.saveViewport()]));
+    const viewports = new Map(members.map(view => [view.id, view.term?.saveViewport()]));
     for (const view of members) view.node.style.flex = '';
     const build = (node, path) => {
       if (!node) {
@@ -754,7 +765,7 @@ class Workspace {
       return box;
     };
     tab.page.replaceChildren(build(tab.tree, ''));
-    for (const [id, state] of viewports) this.views.get(id)?.term.restoreViewport(state);
+    for (const [id, state] of viewports) this.views.get(id)?.term?.restoreViewport(state);
     if (active && active !== document.body && active.isConnected && document.activeElement !== active) {
       active.focus({ preventScroll: true });
     }
@@ -1111,6 +1122,14 @@ class Workspace {
     window.addEventListener('wheel', active, { capture: true, passive: true });
     window.addEventListener('compositionstart', () => { this.composing = true; active(); }, true);
     window.addEventListener('compositionend', () => { this.composing = false; active(); }, true);
+    // A window hidden: its documents cancel their requests. Shown again: the visible ones ask
+    // once for the newest now rather than on the next list.
+    document.addEventListener('visibilitychange', () => {
+      for (const view of this.members(this.tab)) {
+        if (document.hidden) view.sleep();
+        else view.wake();
+      }
+    });
   }
 
   runShortcut(action) {
