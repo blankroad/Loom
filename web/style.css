@@ -101,7 +101,7 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .empty { display: grid; place-items: center; color: var(--muted); }
 
 /* pane: same component for shell, SSH and UART */
-.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--pane); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; position: relative; }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--pane); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; position: relative; container: pane / inline-size; }
 .pane[data-focused] { border-color: var(--focus); }
 .pane[data-owner="agent"] { border-color: #3c6a99; }
 .pane[data-owner="agent"][data-focused] { border-color: var(--agent); }
@@ -119,15 +119,58 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .pstatus { font-size: 10px; color: var(--warn); }
 .pstatus[data-status="exited"], .pstatus[data-status="error"] { color: var(--bad); }
 .tag { font-size: 9.5px; padding: 0 4px; border-radius: 3px; line-height: 14px; }
-.tag-agent { color: #0b0f14; background: var(--agent); font-weight: 700; }
+/* The creator tag's parts sit in the header row itself. When room runs out the head of a long
+   ID goes first, then a tail longer than 8 characters (.clip) loses characters from its start
+   down to its last 8; a short ID is never cut. The whole ID is in the tag's tooltip. */
+.tag-agent { display: contents; }
+.tag-agent > span { color: #0b0f14; background: var(--agent); font-weight: 700; font-size: 9.5px; line-height: 14px; white-space: nowrap; }
+.tag-mark { flex: none; padding: 0 0.5ch 0 4px; border-radius: 3px 0 0 3px; }
+.tag-head { min-width: 0; flex: 0 20 auto; overflow: hidden; text-overflow: ellipsis; margin-left: -5px; }
+.tag-tail { flex: none; padding-right: 4px; border-radius: 0 3px 3px 0; margin-left: -5px; }
+.tag-tail.clip { display: flex; justify-content: flex-end; overflow: hidden; min-width: 8ch; flex: 0 5 auto; }
+.pbreak { display: none; }
+/* A long agent ID in the input button gives way before the pane's name; the tooltip has it whole. */
+.owner { min-width: 5ch; max-width: 26ch; overflow: hidden; text-overflow: ellipsis; flex: 0 3 auto; }
+/* A narrow pane: two header rows, so the name, move and close keep their room. Row one: number,
+   name, rename, move, close. Row two: status, creator, draft and watch marks, then input holder
+   and log. The dimmed kind and title go; they stay in the tooltip and the finder. */
+@container pane (max-width: 440px) {
+  .phead { flex-wrap: wrap; height: auto; min-height: 20px; row-gap: 2px; padding-top: 2px; padding-bottom: 2px; }
+  .pbreak { display: block; flex-basis: 100%; height: 0; order: 1; }
+  .pdetail { display: none; }
+  /* Rows break on each item's smallest size, then the name and the ID head grow back to fit. */
+  .ptitle { min-width: 6ch; flex: 1000 1 0; max-width: max-content; }
+  .tag-head { flex: 1 20 0; max-width: max-content; }
+  .prename { min-width: 6ch; flex: 0 1 160px; }
+  .pstatus, .tag-agent > span, .tag-dirty, .tag-watch { order: 2; }
+  .owner { order: 2; margin-left: auto; }
+  .log { order: 2; }
+  /* Row two never wraps into a third row: its items start from zero width (so they never force
+     a break) and grow back to their text, cut with an ellipsis when the row is short. The cap
+     on two rows keeps at least one terminal line in the lowest split (MIN_PANE_H, 64px). */
+  .phead { max-height: 38px; }
+  .pstatus, .tag-dirty, .tag-watch { flex: 1 1 0; min-width: 0; max-width: max-content; overflow: hidden; text-overflow: ellipsis; }
+  .tag-tail.clip { flex: 1 5 0; max-width: max-content; }
+  .owner { flex: 1 1 0; min-width: 5ch; max-width: max-content; overflow: hidden; text-overflow: ellipsis; }
+  .log { flex: none; }
+}
+/* The narrowest panes (down to MIN_PANE_W): rename moves to row two, the kind label and the log button go (the log
+   shortcut Ctrl+Shift+L stays), and the creator ID keeps only its last characters. */
+@container pane (max-width: 200px) {
+  .tag-tail.clip { min-width: 4ch; }
+  .owner { min-width: 3ch; }
+  .phead { column-gap: 3px; }
+  .rename { order: 2; }
+  .log, .grip .kind { display: none; }
+}
 .tag-watch { color: var(--agent); background: #16263a; }
 .spacer { flex: 1; }
 .owner[data-owner="human"] { color: var(--human); }
 .owner[data-owner="agent"] { color: var(--agent); }
 .owner[data-owner="none"] { color: var(--muted); }
 .icon[aria-pressed="true"] { color: var(--human); background: #1c2c26 !important; }
-.move { width: 30px; color: var(--muted); appearance: none; text-align: center; }
-.close { font-size: 13px !important; color: var(--muted); }
+.move { width: 30px; color: var(--muted); appearance: none; text-align: center; flex: none; }
+.close { font-size: 13px !important; color: var(--muted); flex: none; }
 .close:hover { color: var(--bad); }
 .pbody { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .screen { flex: 1; min-height: 0; padding: 2px 0 0 4px; background: #0b0f14; overflow: hidden; }
@@ -178,6 +221,40 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
   .newpane input { width: 120px; }
   .tab .towner, .tab .twatch { display: none; }
 }
+
+/* pane names: the name first, kind and target dimmed; inline name editor */
+.pdetail { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 3 auto; color: var(--muted); font-size: 10px; }
+.prename { height: 16px; min-height: 16px; width: 160px; padding: 0 4px; font-size: 11px; }
+.phead .rename { color: var(--muted); }
+.pane[data-highlight] { animation: loom-highlight 1.6s ease-out; }
+@keyframes loom-highlight { 0%, 40% { box-shadow: inset 0 0 0 2px var(--warn); border-color: var(--warn); } 100% { box-shadow: none; } }
+.pane-name { width: 120px !important; font-family: inherit !important; }
+
+/* show requests: a badge on the tab, notices that stay */
+.tshow { font-size: 10px; color: #0b0f14; background: var(--warn); padding: 0 4px; border-radius: 3px; }
+.notice.show { border-left-color: var(--warn); }
+
+/* tab menu */
+.menu { position: fixed; z-index: 40; display: flex; flex-direction: column; padding: 3px; background: var(--head); border: 1px solid var(--line); border-radius: 5px; box-shadow: 0 6px 20px rgb(0 0 0 / .5); }
+.menu button { text-align: left; border-color: transparent; background: transparent; }
+
+/* pane finder */
+.finder { position: absolute; right: 8px; top: 32px; z-index: 35; width: min(720px, calc(100vw - 16px)); max-height: min(70vh, 560px); display: flex; flex-direction: column; gap: 4px; padding: 6px; background: var(--head); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 8px 24px rgb(0 0 0 / .55); }
+.find-bar { display: flex; gap: 4px; }
+.find-bar input { flex: 1; min-height: 24px; }
+.find-bar .dismiss { border: 0; background: transparent; color: var(--muted); }
+.find-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.find-filters select { max-width: 150px; }
+.find-count { color: var(--muted); margin-left: auto; }
+.find-results { list-style: none; margin: 0; padding: 0; overflow: auto; min-height: 0; flex: 1; border-top: 1px solid var(--line); }
+.find-results li { display: grid; grid-template-columns: 3.5em minmax(8em, 2fr) 3.5em minmax(6em, 1.4fr) 4.5em minmax(4em, 1fr) minmax(4em, 1fr); gap: 6px; padding: 2px 4px; cursor: pointer; border-radius: 3px; white-space: nowrap; }
+.find-results li > span { overflow: hidden; text-overflow: ellipsis; }
+.find-results li[aria-selected="true"] { background: #1f3040; outline: 1px solid var(--agent); }
+.find-results li:hover { background: #1a2531; }
+.find-results .fid { font: 600 11px var(--mono); color: var(--human); }
+.find-results .fkind, .find-results .fby, .find-results .finput { color: var(--muted); }
+.find-results li[data-status="exited"] .fstatus, .find-results li[data-status="error"] .fstatus { color: var(--bad); }
+.find-hint { margin: 0; color: var(--muted); font-size: 10.5px; }
 
 /* lease markers and the release question */
 .tag-dirty { color: #0b0f14; background: var(--warn); }

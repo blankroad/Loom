@@ -65,6 +65,16 @@ function agentName(value) {
   return value;
 }
 
+// An agent's purpose or name must say what the work is. A kind of pane or a vague word alone,
+// with or without a number ("shell", "uart2", "pane-3"), tells the user nothing on the screen.
+// The user's own names are not checked.
+export const GENERIC_NAME = /^(shell|ssh|uart|serial|can|eth|ethernet|terminal|term|pane|tab|console|session|tmp|temp|misc|default|new|main|agent|work|task)([-_.]?\d+)?$/;
+
+function genericName(name) {
+  return refused(400, 'The name ' + JSON.stringify(name) + ' says what kind of pane it is, not what it is for. Name the task and '
+    + 'its target in lowercase, for example: fw-build, uart-boot-log, doip-capture', 'generic_name');
+}
+
 /**
  * How a UART target is compared for reuse. On Windows a COM port (COM3, com3, \\.\COM3) is
  * compared by its number; every other target, and every target elsewhere, exactly as given.
@@ -129,6 +139,8 @@ export class Workspace {
     this.maxPanes = maxPanes ?? DEFAULT_MAX_PANES;
     this.maxAgentPanes = Math.min(maxAgentPanes ?? DEFAULT_MAX_AGENT_PANES, this.maxPanes);
     this.policy = policy;
+    // The name rule in force for new agent purposes and agent renames (GENERIC_NAME).
+    this.genericName = GENERIC_NAME;
     this.now = now;
     this.platform = platform;
     this.transports = {
@@ -275,6 +287,8 @@ export class Workspace {
       }
       return { pane: existing, reused: true };
     }
+    // Checked only for a new pane: a purpose already held is still found by its name.
+    if (purpose !== null && this.genericName.test(purpose)) throw genericName(purpose);
     if (this.#panes.size >= this.maxPanes) {
       throw refused(429, 'At most ' + this.maxPanes + ' panes can be open; close one first'
         + (agent ? ' (review yours with loom list --mine; loom tidy with a task\'s --group previews what you can close, then add '
@@ -370,6 +384,7 @@ export class Workspace {
     if (principal === LEGACY_AGENT) throw httpError(403, 'Set LOOM_AGENT to rename panes; the shared legacy agent cannot');
     if (pane.createdBy !== principal) throw httpError(403, 'An agent renames only panes it opened');
     const name = agentName(request.name);
+    if (this.genericName.test(name)) throw genericName(name);
     if (pane.nameBy === 'human' && pane.name !== null) {
       throw refused(409, 'The user named pane ' + id + ' ' + quoted(pane.name) + '; agents leave that name as it is', 'name_locked');
     }

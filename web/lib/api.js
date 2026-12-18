@@ -7,9 +7,10 @@ import { releaseBody } from './gesture.js';
 const TOKEN_KEY = 'loom.browserToken';
 
 export class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, reason = null) {
     super(message);
     this.status = status;
+    this.reason = reason;
   }
 }
 
@@ -58,7 +59,7 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
     try { payload = await reply.json(); } catch { /* non-JSON error page */ }
     if (!reply.ok) {
       const message = payload && typeof payload.error === 'string' ? payload.error : `HTTP ${reply.status}`;
-      throw new ApiError(reply.status, message);
+      throw new ApiError(reply.status, message, payload && typeof payload.reason === 'string' ? payload.reason : null);
     }
     return payload ?? {};
   }
@@ -66,7 +67,10 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
   const pane = id => '/panes/' + encodeURIComponent(String(id));
   return {
     list: signal => request('/panes', { signal }).then(r => (Array.isArray(r.panes) ? r.panes : [])),
+    /** `spec.name`, when given, is the user's display name for the new pane. */
     open: spec => request('/panes', { method: 'POST', body: spec }).then(r => r.pane),
+    /** The user's display name for one pane run; null or '' clears it (the purpose shows again). */
+    rename: (id, run, name) => request(pane(id), { method: 'PATCH', body: { run, name } }).then(r => r.pane),
     output: (id, cursor, signal) => request(pane(id) + '/output?cursor=' + encodeURIComponent(String(cursor)), { signal }),
     take: id => request(pane(id) + '/control', { method: 'POST', body: { action: 'take' } }).then(r => r.pane),
     /**

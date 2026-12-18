@@ -6,6 +6,7 @@
 //   Ctrl+Shift+L            toggle the pane's full log view
 //   Ctrl+Shift+X            take or release keyboard input for the focused pane
 //   Ctrl+Shift+[ / ]        previous / next workspace tab
+//   Ctrl+Shift+F            find a pane in any tab and go to it
 
 const ARROWS = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
 
@@ -17,7 +18,9 @@ export const SHORTCUT_HELP = [
   ['Ctrl+Shift+L', 'toggle full log view'],
   ['Ctrl+Shift+X', 'take / release input'],
   ['Ctrl+Shift+[ / ]', 'previous / next tab'],
+  ['Ctrl+Shift+F', 'find a pane in any tab'],
   ['Arrow keys on tabs', 'switch tab (Enter goes to its pane)'],
+  ['Context menu on a tab', 'close its finished agent panes'],
   ['Ctrl+Shift+C / V', 'copy / paste in terminal'],
 ];
 
@@ -37,6 +40,7 @@ export function shortcut(event) {
   const code = event.code || '';
   if (code === 'KeyL' || event.key === 'L' || event.key === 'l') return { type: 'log' };
   if (code === 'KeyX' || event.key === 'X' || event.key === 'x') return { type: 'input' };
+  if (code === 'KeyF' || event.key === 'F' || event.key === 'f') return { type: 'find' };
   if (code === 'BracketLeft' || event.key === '{') return { type: 'tab', step: -1 };
   if (code === 'BracketRight' || event.key === '}') return { type: 'tab', step: 1 };
   return null;

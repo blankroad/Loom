@@ -232,12 +232,12 @@ test('C4 a different spec under the same key is 409 and keeps the pane; CAN defa
   conflict({ kind: 'ssh', target: 'pi@board-b', name: 'board', group: 'g' });
   assert.equal(ws.acquire({ kind: 'ssh', target: 'pi@board-a', name: 'board', group: 'g' }, 'alice').pane, ssh);
 
-  const uart = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'console', group: 'g' }, 'alice').pane;
-  assert.equal(ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', baudRate: 115200, name: 'console', group: 'g' }, 'alice').reused, true,
+  const uart = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'boot-console', group: 'g' }, 'alice').pane;
+  assert.equal(ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', baudRate: 115200, name: 'boot-console', group: 'g' }, 'alice').reused, true,
     'the default baud is applied before comparing');
-  conflict({ kind: 'uart', target: '/dev/ttyFAKE0', baudRate: 9600, name: 'console', group: 'g' });
-  conflict({ kind: 'uart', target: '/dev/ttyFAKE1', name: 'console', group: 'g' });
-  conflict({ kind: 'shell', name: 'console', group: 'g' }, 'alice');
+  conflict({ kind: 'uart', target: '/dev/ttyFAKE0', baudRate: 9600, name: 'boot-console', group: 'g' });
+  conflict({ kind: 'uart', target: '/dev/ttyFAKE1', name: 'boot-console', group: 'g' });
+  conflict({ kind: 'shell', name: 'boot-console', group: 'g' }, 'alice');
 
   const eth = { kind: 'eth', target: 'en0', filter: 'udp port 13400', display: 'doip', decodeAs: ['udp:64681=doip', 'tcp:30501=someip'], name: 'cap', group: 'g' };
   const capture = ws.acquire(eth, 'alice').pane;
@@ -268,8 +268,8 @@ test('C4 Windows COM names compare by number whatever the case or device prefix;
 
   const fake = fakes();
   const ws = new Workspace({ transports: fake.transports, platform: 'win32' });
-  const first = ws.acquire({ kind: 'uart', target: 'com3', name: 'console', group: 'g' }, 'alice').pane;
-  assert.equal(ws.acquire({ kind: 'uart', target: '\\\\.\\COM3', name: 'console', group: 'g' }, 'alice').pane, first);
+  const first = ws.acquire({ kind: 'uart', target: 'com3', name: 'boot-console', group: 'g' }, 'alice').pane;
+  assert.equal(ws.acquire({ kind: 'uart', target: '\\\\.\\COM3', name: 'boot-console', group: 'g' }, 'alice').pane, first);
   assert.equal(fake.log.uart, 1);
 });
 
@@ -303,10 +303,10 @@ test('C5 an exited or failed pane keeps its key (409) until tidy or its creator 
 
   // UART: the device is checked only when a pane is created, so a pane reconnecting while the
   // device is unplugged is reused (same ID, no second open).
-  const serial = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'console', group: 'fw' }, 'alice').pane;
+  const serial = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'boot-console', group: 'fw' }, 'alice').pane;
   fake.unplug();
   sessionOf(fake.log, serial).events.onStatus('starting');
-  const again = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'console', group: 'fw' }, 'alice');
+  const again = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'boot-console', group: 'fw' }, 'alice');
   assert.deepEqual([again.reused, again.pane.id, again.pane.status, fake.log.uart], [true, serial.id, 'starting', 1]);
   assert.throws(() => ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'other', group: 'fw' }, 'alice'),
     error => error.status === 400 && /No serial device/.test(error.message), 'a new pane still needs the device');
@@ -410,7 +410,7 @@ test('C7 rename: own panes for agents, any pane for the user, locks, holders, st
       fetch(org.url + '/api/panes/' + pane.id, { method: 'PATCH', headers: { Authorization: 'Bearer ' + org.human, 'Content-Type': 'application/json' },
         body: JSON.stringify({ run: pane.run, name: 'User ' + round }) }),
       socketRequest(org.socket, '/api/panes/' + pane.id, { method: 'PATCH', headers: { 'X-Loom-Agent': 'alice', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ run: pane.run, name: 'agent-' + round }) }),
+        body: JSON.stringify({ run: pane.run, name: 'flash-' + round }) }),
     ]);
     assert.equal(user.status, 200);
     assert.ok([200, 409].includes(agent.status));
@@ -446,7 +446,7 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   const exited = make(organized('exited', 'fw'));
   exit(exited);
   const idle = make(organized('idle', 'fw'));
-  const uart = make({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'console', group: 'fw' });
+  const uart = make({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'boot-console', group: 'fw' });
   const ssh = make({ kind: 'ssh', target: 'pi@board', name: 'board', group: 'fw' });
   const held = make(organized('held', 'fw'));
   ws.take(held.id, 'alice');
@@ -493,7 +493,7 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   // Apply closes only what is named.
   const applied = await cli(['tidy', '--group', 'fw', '--apply', exited.id + ':' + exited.run], org.cliEnv('alice'));
   assert.equal(applied.code, 0, applied.err);
-  assert.equal(applied.out, 'closed\t' + exited.id + ':' + exited.run + '\t-\n');
+  assert.equal(applied.out, 'closed\t' + exited.id + ':' + exited.run + '\texited\n');
   assert.equal(count(), total - 1);
   assert.ok(ws.list().some(pane => pane.id === idle.id), 'an unnamed candidate stays');
 
@@ -519,7 +519,7 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   assert.ok(ws.list().some(pane => pane.id === replacement.id));
   // Repeating an apply deletes nothing more.
   const twice = await cli(['tidy', '--group', 'fw', '--apply', idle.id + ':' + idle.run, idle.id + ':' + idle.run], org.cliEnv('alice'));
-  assert.equal(twice.out, 'closed\t' + idle.id + ':' + idle.run + '\t-\ngone\t' + idle.id + ':' + idle.run + '\t-\n');
+  assert.equal(twice.out, 'closed\t' + idle.id + ':' + idle.run + '\tidle\ngone\t' + idle.id + ':' + idle.run + '\t-\n');
   for (const pane of [uart, ssh, held, watched, dirty, locked, starting, selfWatched, otherGroup, bobs, users, replacement]) {
     assert.ok(ws.list().some(entry => entry.id === pane.id), 'pane ' + pane.id + ' kept');
   }
@@ -585,7 +585,7 @@ test('C11 list filters AND together; plain output keeps its 8 columns; --details
   const h1 = ws.acquire({ kind: 'shell', group: '  펌웨어   검증 ' }, 'human').pane;
   const a1 = ws.acquire({ kind: 'shell', name: 'build', group }, 'alice').pane;
   ws.take(a1.id, 'alice');
-  const a2 = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'console', group: 'fw' }, 'alice').pane;
+  const a2 = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'boot-console', group: 'fw' }, 'alice').pane;
   const b1 = ws.acquire({ kind: 'ssh', target: 'pi@board', name: 'board', group: 'fw' }, 'bob').pane;
   ws.take(b1.id, 'bob');
   const l1 = ws.acquire({ kind: 'shell' }, 'agent').pane;
@@ -781,7 +781,7 @@ test('fix1 #4 a group with spaces and a literal $ is never put in a command to p
   assert.doesNotMatch(reopen.err, /--group ["']?fw/);
   const applied = await cli(['tidy', '--group', group, '--apply', pair], env);
   assert.equal(applied.code, 0, applied.err);
-  assert.equal(applied.out, 'closed\t' + pair + '\t-\n');
+  assert.equal(applied.out, 'closed\t' + pair + '\tbuild\n');
   const limited = new Workspace({ transports: fakes().transports, maxAgentPanes: 1 });
   limited.acquire(organized('one', group), 'alice');
   assert.throws(() => limited.acquire(organized('two', group), 'alice'),
@@ -833,4 +833,110 @@ test('C13 pane shells inherit neither policy variable', async context => {
   await until(async () => (await loom.output(id)).length > 0, 'prompt');
   await loom.write(id, probe, 'alice');
   await loom.waitFor(id, windows ? 'ENV_False_False' : 'ENV_none_none');
+});
+
+// ---- ORG-M2 G1: an agent names the task, not the kind of pane -------------------------------------
+
+test('G1 an agent purpose or rename that only names a kind or a vague word is 400 generic_name; the user may use it', async context => {
+  const org = await serve(context);
+  const alice = org.cliEnv('alice');
+  const examples = /fw-build.*uart-boot-log.*doip-capture/;
+  for (const name of ['shell', 'uart2', 'pane-3']) {
+    const result = await cli(['open', 'shell', '--name', name, '--group', 'fw'], alice);
+    assert.equal(result.code, 2, name + ': ' + result.err);
+    assert.match(result.err, examples, name);
+    assert.equal(result.out, '');
+  }
+  for (const name of ['shell', 'ssh', 'uart', 'serial', 'can0', 'eth', 'ethernet', 'terminal', 'term', 'pane', 'tab', 'console',
+    'session', 'tmp', 'temp', 'misc', 'default', 'new', 'main', 'agent', 'work', 'task', 'shell-2', 'shell_2', 'shell.2', 'tab10']) {
+    const reply = await org.api('/panes', { method: 'POST', role: 'alice', body: organized(name, 'fw'), status: 400 });
+    assert.equal(reply.reason, 'generic_name', name);
+    assert.match(reply.error, examples, name);
+  }
+  assert.deepEqual(org.workspace.list(), [], 'nothing was opened');
+  // Names that say what the work is pass, also when they start with a kind.
+  const ok = await cli(['open', 'shell', '--name', 'fw-build', '--group', 'fw'], alice);
+  assert.equal(ok.code, 0, ok.err);
+  const id = Number(ok.out);
+  for (const name of ['shell-build', 'uart-boot-log', 'can-trace', 'task-a', 'main-loop', 'eth-sim', 'shell-2b']) {
+    await org.open(organized(name, 'fw'), 'alice');
+  }
+  // rename: the same rule for agents, none for the user.
+  const run = org.view(id).run;
+  const refused = await org.api('/panes/' + id, { method: 'PATCH', role: 'alice', body: { run, name: 'shell' }, status: 400 });
+  assert.equal(refused.reason, 'generic_name');
+  assert.match(refused.error, examples);
+  const cliRename = await cli(['rename', String(id), 'term1'], alice);
+  assert.equal(cliRename.code, 2, cliRename.err);
+  assert.match(cliRename.err, examples);
+  assert.deepEqual([org.view(id).name, org.view(id).nameBy], ['fw-build', 'alice'], 'the refused renames changed nothing');
+  const human = await org.api('/panes/' + id, { method: 'PATCH', role: 'human', body: { run, name: 'shell' } });
+  assert.deepEqual([human.pane.name, human.pane.nameBy, human.pane.purpose], ['shell', 'human', 'fw-build']);
+  const userPane = await org.open({ kind: 'shell', name: 'shell' }, 'human');
+  assert.equal(userPane.name, 'shell', 'the user names a pane as they like');
+  assert.equal((await cli(['rename', String(id), 'flash-log'], alice)).code, 3, 'and that name stays locked');
+});
+
+test('G1 a pane that already holds a generic purpose is still found by it', async () => {
+  const fake = fakes();
+  const ws = new Workspace({ transports: fake.transports });
+  // A pane opened before this rule: the rule in force is swapped out for that open only.
+  const rule = ws.genericName;
+  ws.genericName = /(?!)/;
+  const old = ws.acquire(organized('shell', 'fw'), 'alice').pane;
+  ws.genericName = rule;
+  const again = ws.acquire(organized('shell', 'fw'), 'alice');
+  assert.deepEqual([again.pane, again.reused], [old, true], 'reuse is not refused');
+  assert.equal(fake.log.pty, 1);
+  assert.throws(() => ws.acquire(organized('shell', 'other'), 'alice'), error => error.status === 400 && error.reason === 'generic_name',
+    'a new pane with that purpose is');
+  sessionOf(fake.log, old).events.onExit(0);
+  assert.throws(() => ws.acquire(organized('shell', 'fw'), 'alice'), error => error.status === 409 && error.reason === 'name_in_use',
+    'an exited one still holds its purpose');
+});
+
+// ---- ORG-M2 G2: tidy shows the display name ---------------------------------------------------------
+
+test('G2 tidy preview and apply lines end with the display name: name, then purpose, then title', async context => {
+  const org = await serve(context, { workspace: { policy: 'compat' } });
+  const ws = org.workspace;
+  const exit = pane => sessionOf(org.log, pane).events.onExit(0);
+  const built = ws.acquire(organized('fw-build', 'fw'), 'alice').pane; // name = purpose
+  exit(built);
+  const renamed = ws.acquire(organized('idle-shell', 'fw'), 'alice').pane;
+  ws.rename(renamed.id, 'alice', { run: renamed.run, name: 'flash-log' });
+  const cleared = ws.acquire(organized('test-run', 'fw'), 'alice').pane;
+  ws.rename(cleared.id, 'human', { run: cleared.run, name: 'Temp' });
+  ws.rename(cleared.id, 'human', { run: cleared.run, name: null }); // the user cleared it: the purpose shows
+  exit(cleared);
+  const locked = ws.acquire(organized('board-log', 'fw'), 'alice').pane;
+  ws.rename(locked.id, 'human', { run: locked.run, name: 'Boot 로그' });
+  const unnamed = ws.acquire({ kind: 'shell', group: 'fw' }, 'alice').pane; // compat: no purpose, the title shows
+  const env = org.cliEnv('alice');
+
+  const preview = await cli(['tidy', '--group', 'fw'], env);
+  assert.equal(preview.code, 0, preview.err);
+  const lines = preview.out.trimEnd().split('\n').map(line => line.split('\t'));
+  assert.ok(lines.every(columns => columns.length === 6), 'six columns as before: ' + preview.out);
+  const last = Object.fromEntries(lines.map(columns => [Number(columns[1].split(':')[0]), [columns[0], columns.at(-1)]]));
+  assert.deepEqual(last, {
+    [built.id]: ['candidate', 'fw-build'], [renamed.id]: ['candidate', 'flash-log'], [cleared.id]: ['candidate', 'test-run'],
+    [unnamed.id]: ['candidate', 'shell'], [locked.id]: ['keep', 'Boot 로그'],
+  });
+  assert.equal(lines.find(columns => columns[1].startsWith(locked.id + ':'))[4], 'name_locked', 'the reason column stays');
+
+  const pairs = [built, renamed, locked].map(pane => pane.id + ':' + pane.run);
+  const applied = await cli(['tidy', '--group', 'fw', '--apply', ...pairs, pairs[0], built.id + ':nope'], env);
+  assert.equal(applied.code, 0, applied.err);
+  assert.equal(applied.out, [
+    'closed\t' + pairs[0] + '\tfw-build',
+    'closed\t' + pairs[1] + '\tflash-log',
+    'kept\t' + pairs[2] + '\tBoot 로그',
+    'gone\t' + pairs[0] + '\t-',
+    'gone\t' + built.id + ':nope\t-',
+  ].join('\n') + '\n');
+  assert.ok(applied.out.trimEnd().split('\n').every(line => line.split('\t').length === 3), 'three columns as before');
+  assert.equal(applied.err, 'loom: kept ' + pairs[2] + ': name_locked\n', 'the reason of a kept pane, with its ID:RUN');
+  const json = JSON.parse((await cli(['tidy', '--group', 'fw', '--json'], env)).out);
+  assert.deepEqual(Object.keys(json), ['group', 'candidates', 'kept'], '--json is the server reply as before');
 });

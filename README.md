@@ -59,20 +59,20 @@ An empty value is the same as unset. `up` passes the server settings to a Loom i
 
 #### Organized agent panes
 
-Agents open panes by purpose: `loom open shell --name build --group fw`. The same agent, purpose and group return the same pane (`reused pane N` on stderr) while it runs with the same connection. So an agent reopens by purpose instead of piling up shells. A default Loom is strict, and refuses an agent open without a name, a purpose or a group (exit 2, with the fixed command). Set `LOOM_AGENT_POLICY=compat` on the server only for scripts that can't be changed yet.
+Agents open panes by purpose: `loom open shell --name fw-build --group fw`. The same agent, purpose and group return the same pane (`reused pane N` on stderr) while it runs with the same connection. So an agent reopens by purpose instead of piling up shells. A default Loom is strict, and refuses an agent open without a name, a purpose or a group (exit 2, with the fixed command). Set `LOOM_AGENT_POLICY=compat` on the server only for scripts that can't be changed yet. A purpose names the task and its target, such as `fw-build`, `uart-boot-log` or `doip-capture`. The server refuses an agent purpose or rename that is only a kind or a vague word, with or without a number (`shell`, `uart2`, `pane-3`, `console`, `work`; exit 2, `generic_name`). The user's own names are not checked.
 
 ```sh
 export LOOM_AGENT=builder
-ID=$(loom open shell --name build --group fw)
+ID=$(loom open shell --name fw-build --group fw)
 loom list --mine --details               # 8 columns plus name: and purpose:
 loom list --kind uart --input free        # filters combine: --kind --group --by/--mine --status --input --name
-loom rename $ID flash                     # display name; the purpose stays build
+loom rename $ID flash-log                 # display name; the purpose stays fw-build
 loom show $ID                             # ask the user to look at it
 loom tidy --group fw                      # preview: candidates and kept panes with reasons
 loom tidy --group fw --apply 4:RUN-OF-4   # close only the ID:RUN pairs given, after checking each again
 ```
 
-`tidy` closes only your own exited panes and idle shells that nobody else holds or watches, that the user didn't type in or name, and only the `ID:RUN` pairs passed to `--apply`. Live SSH, UART, CAN and ETH connections are kept. An exited pane keeps its purpose until it is tidied or closed, so its output stays readable. Each agent keeps at most 8 panes, exited ones included. `show` records a request on the pane (`reveal` in `list --json`), prints `pane N: show request SEQ recorded` and changes nothing else. It doesn't mean the user saw the pane. The window's response to it comes in a later release. A new `loom` that talks to an older Loom refuses `--name`, `rename`, `show` and `tidy` without changing anything, and asks you to update and restart Loom. The [CLI reference](.agents/skills/loom/references/cli.md#organized-panes-policy-reuse-limits-tidy) has the full rules.
+`tidy` closes only your own exited panes and idle shells that nobody else holds or watches, that the user didn't type in or name, and only the `ID:RUN` pairs passed to `--apply`. Live SSH, UART, CAN and ETH connections are kept. An exited pane keeps its purpose until it is tidied or closed, so its output stays readable. Each agent keeps at most 8 panes, exited ones included. `show` records a request on the pane (`reveal` in `list --json`), prints `pane N: show request SEQ recorded` and changes nothing else on the server. It doesn't mean the user saw the pane. The window reacts as described in [Use the workspace](#use-the-workspace). `tidy` lines end with the pane's display name. A new `loom` that talks to an older Loom refuses `--name`, `rename`, `show` and `tidy` without changing anything, and asks you to update and restart Loom. The [CLI reference](.agents/skills/loom/references/cli.md#organized-panes-policy-reuse-limits-tidy) has the full rules.
 
 `LOOM_URL` and `LOOM_AGENT_TOKEN` were removed; the CLI and server ignore them with a warning.
 
@@ -125,7 +125,11 @@ The icon source is `desktop/icon/loom.svg`. After you edit it, run `node desktop
 
 - Open a shell, SSH alias, or UART port. Connect to SSH through the host OpenSSH config with its usual known-hosts and authentication rules. For UART enter the OS device path or COM port and baud rate.
 - Resize by dragging the divider or selecting it and using arrow keys. Drag a pane's title bar to swap or dock it, or use its swap control. Panes retain their numbers when moved. Agent-created panes appear when the view discovers them.
-- Use the workspace tabs to switch between terminal groups and leave their shells, SSH sessions and UART connections running. Each agent's observation list and input lease are shown by its name. Terminal groups are optional for standalone use.
+- Use the workspace tabs to switch between terminal groups and leave their shells, SSH sessions and UART connections running. Each agent's observation list and input lease are shown by its name. Terminal groups are optional for standalone use. A tab's tooltip lists the names of its panes.
+- Each pane header shows the pane's name first, then its kind and target dimmed. The name is the one you gave, else the agent's name or purpose (`fw-build`, `uart-boot-log`), else the target as before. A pane an agent opened always carries an **A NAME** tag with that agent's full ID, whatever the pane is named; when room runs out the start of a long ID shrinks and its last part stays, so two workers of one role stay apart (hover for the whole ID). A narrow pane puts its header on two rows: number, name, ✎, move and close first, then status, the agent tag, input and log; the input button separately shows who holds input. To name a pane, press the ✎ button in its header (keyboard: Tab to it, Enter), type, and press Enter. Enter saves what is in the field, so keeping the agent's name and pressing Enter makes it yours. Escape cancels. Saving an empty name clears your name, and the agent's purpose shows again. Your name locks the pane against agent renames and shows in every window after its next refresh. To name a pane as you open it, fill in **name (optional)** in the toolbar.
+- **Panes** in the toolbar, or Ctrl+Shift+F, opens the pane finder. Type any part of a pane's `#ID`, name, purpose, target, group or tab, and narrow it by kind, group, creator, status and input holder. Each result shows the tab the pane is in now, overflow tabs such as `fw · 2` and panes you moved included, and its place in that tab. Up and Down choose, Enter or a click goes there and highlights the pane, and Escape closes the finder and returns to where you were. A pane closed in the meantime is not jumped to.
+- When an agent runs `loom show ID`, a window that is idle switches to that pane's tab and highlights the pane. A window counts as idle when you hold no pane's input, no text field, dialog, menu, name editor or input-method composition is in use, no key or click came in the last 3 s, and it did not switch on its own in the last 5 s. Otherwise you get a notice, *Agent NAME asks you to look at #ID …*, with a **Show** button that stays until you dismiss it, and a badge on the pane's tab, the active tab included, until you visit it or press Show. Each request keeps its own notice, a later one on the same pane too; past four the oldest fold, and their tab badge stays. A reload never replays earlier requests. A notice whose pane has since closed shows "pane closed" and goes nowhere.
+- Right-click a tab (or press the context-menu key or Shift+F10 on it) for **Close finished agent panes (N)**. After you confirm the listed panes, it closes the exited and failed panes that agents opened in that tab. Running panes and your own panes stay, and an emptied group tab goes away as usual.
 - An agent can open a pane, read its output, and observe multiple IDs. Watching and input ownership are separate. Take over the keyboard with the pane's input control. Agent actions cannot displace the user's input ownership. After typing, use the ready handoff once you have checked the prompt or device state.
 - A stalled shell or SSH process may still have accepted input waiting to drain. In that case Loom pauses ownership changes until the pending input clears. A serial reconnect clears ownership so someone can take input again on the reopened device.
 - Keep the Loom server running to retain local processes and connections across browser reloads and agent turns. A lost SSH transport ends the local session. Reopen through your configured SSH target and use a remote terminal multiplexer if you need to reattach to a surviving remote workload.
@@ -152,7 +156,7 @@ Choose **CAN** in the pane picker and leave the target blank for the simulator, 
 
 ```sh
 loom open can --name can-sim --group bench
-loom open can can0 --name can0 --group bench
+loom open can can0 --name can0-trace --group bench
 loom read 2 --follow
 ```
 

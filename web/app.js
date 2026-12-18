@@ -5,11 +5,19 @@
 // `group` label gets its own tab, overflowing into further tabs when it has more live
 // agent-created panes than fit (lib/tabs.js). Every tab keeps its own page in the DOM; inactive
 // pages are only hidden, so terminals keep their sessions, output polling and scrollback.
+//
+// Names: every view of a pane (header, menus, notices, finder, tab tooltip) shows
+// T.displayName: the user's or agent's name, else the purpose, the title, the kind. The finder
+// (Panes button, Ctrl+Shift+F) searches every tab and goes to where a pane is in this window
+// now. An agent's show request (`loom show ID`) switches to the pane only while the user is not
+// busy (lib/reveal.js); otherwise it leaves a notice that stays and a badge on the tab.
 
 import { CAPTURE_KINDS, createApi, forgetToken, loadToken, validateSpec } from './lib/api.js';
+import * as F from './lib/find.js';
 import * as L from './lib/layout.js';
 import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
 import { PaneView } from './lib/pane.js';
+import * as R from './lib/reveal.js';
 import * as T from './lib/tabs.js';
 import { loadTerminalFont } from './lib/termview.js';
 
@@ -19,6 +27,8 @@ const LIST_INTERVAL_MS = 1000;
 const DIVIDER_PX = 4;
 const MIN_PANE_W = 140;
 const MIN_PANE_H = 64;
+const MAX_NOTICES = 4;
+const MAX_SHOW_NOTICES = 4;
 
 const $ = selector => document.querySelector(selector);
 const el = (tag, props = {}, ...children) => {
@@ -54,12 +64,25 @@ class Workspace {
     this.listTimer = 0;
     this.listing = null;
     this.online = true;
+    // Show requests: what this window has seen (id → "run:seq"), its open notices (id → notice),
+    // and the user's activity that decides whether a request may switch tabs.
+    this.revealSeen = new Map();
+    this.showNotices = new Map(); // notice key (pane:run:seq) → its DOM
+    this.showList = []; // open show requests, oldest first
+    this.showBadges = new Map(); // pane:run → { id, run } asked and not yet answered (lib/reveal.js pollShows)
+    this.lastInputAt = 0;
+    this.lastSwitchAt = 0;
+    this.composing = false;
+    this.finder = null;
+    this.tabMenu = null;
     this.root = $('#layout');
     this.tabBar = $('#tabs');
     this.restoreLayout();
     this.bindToolbar();
     this.bindTabs();
     this.bindKeys();
+    this.bindActivity();
+    this.bindFinder();
     new ResizeObserver(() => this.clampAll()).observe(this.root);
   }
 
@@ -100,6 +123,8 @@ class Workspace {
   activate(key, { content = true } = {}) {
     const tab = this.tabByKey(key);
     if (!tab) return;
+    // Visiting a tab answers the show requests of its panes.
+    for (const [badge, entry] of this.showBadges) if (L.contains(tab.tree, entry.id)) this.showBadges.delete(badge);
     if (key !== this.activeKey) {
       const previous = this.activeKey ? this.tabByKey(this.activeKey) : null;
       if (previous) previous.viewports = this.saveViewports(previous);
@@ -221,9 +246,15 @@ class Workspace {
     }
 
     const fresh = [];
+    let renamed = false;
     for (const info of live) {
       const view = this.views.get(info.id);
-      if (view) { view.update(info); continue; }
+      if (view) {
+        const before = T.displayName(view.info);
+        view.update(info);
+        renamed ||= T.displayName(view.info) !== before;
+        continue;
+      }
       // A pane this browser is creating is placed by openPane once its POST returns.
       if (this.creating && info.createdBy === 'human') continue;
       fresh.push(info);
@@ -241,16 +272,128 @@ class Workspace {
         this.views.set(info.id, new PaneView(info, this));
         const tab = this.assign(info);
         touched.add(tab);
-        if (info.createdBy === 'agent') {
+        // A new pane that also carries a new show request gets one notice, the show notice.
+        if (info.createdBy === 'agent' && !this.newReveal(info)) {
           const where = tab === this.tab ? '' : ` in tab ${T.tabLabel(tab)}`;
-          this.notify(`${T.creatorName(info) === 'agent' ? 'Agent' : 'Agent ' + T.creatorName(info)} opened pane #${info.id} (${info.title || info.kind})${where}.`, 'info', {
-            action: 'Show', run: () => this.focus(info.id, { content: true }),
+          const by = T.creatorName(info);
+          this.notify(`${by === 'agent' ? 'Agent' : 'Agent ' + by} opened pane #${info.id} ${T.displayName(info)} (${info.kind})${where}.`, 'info', {
+            action: 'Show', run: () => this.goTo(info.id),
           });
         }
       }
     }
     for (const tab of touched) if (tab && this.tabs.includes(tab)) this.render(tab);
+    if (renamed && !touched.size) this.refreshPeers();
+    this.reactToReveals(live, firstList, new Set(fresh.map(info => info.id)));
     this.renderTabs();
+    if (this.finder) this.renderFinder();
+  }
+
+  // ---- show requests ----
+
+  newReveal(info) {
+    return Number.isSafeInteger(info.reveal?.seq) && this.revealSeen.get(info.id) !== `${info.run}:${info.reveal.seq}`;
+  }
+
+  /** What decides whether a show request may switch tabs now (lib/reveal.js decideReveal). */
+  busyState() {
+    const active = this.tab;
+    return {
+      humanHolds: [...this.views.values()].some(view => view.info.owner === 'human'),
+      typing: R.isTypingTarget(document.activeElement),
+      overlay: this.overlayOpen(),
+      composing: this.composing,
+      draftTab: !!active?.draft && !active.tree,
+      now: Date.now(),
+      lastInputAt: this.lastInputAt,
+      lastSwitchAt: this.lastSwitchAt,
+    };
+  }
+
+  /** A palette, dialog, menu, panel or name editor the user has open. */
+  overlayOpen() {
+    if (this.finder || this.tabMenu) return true;
+    if (!$('#help-panel').hidden || !$('#new-tab-name').hidden) return true;
+    for (const view of this.views.values()) if (view.renaming || view.releaseAsk) return true;
+    return false;
+  }
+
+  reactToReveals(live, baseline, freshIds) {
+    const { actions, seen } = R.planReveals(live, { seen: this.revealSeen, baseline, ...this.busyState() });
+    this.revealSeen = seen;
+    const known = actions.filter(request => this.views.has(request.id));
+    const opened = id => freshIds.has(id) ? ' (just opened)' : '';
+    for (const request of known.filter(entry => entry.action === 'switch')) {
+      this.lastSwitchAt = Date.now();
+      this.goTo(request.id);
+      this.notify(`Agent ${request.by} showed you #${request.id} ${T.displayName(this.views.get(request.id).info)}${opened(request.id)}.`, 'info');
+    }
+    // Notices and badges for the rest, and for panes that closed or restarted since (lib/reveal.js).
+    const result = R.pollShows({ list: this.showList, badges: this.showBadges }, known, this.currentInfos(), MAX_SHOW_NOTICES);
+    this.showList = result.list;
+    this.showBadges = result.badges;
+    for (const request of result.dropped) this.removeNoticeItem(R.noticeKey(request));
+    for (const request of result.added) {
+      const tab = this.tabOf(request.id);
+      this.showNotice(request, `Agent ${request.by} asks you to look at #${request.id} ${T.displayName(this.views.get(request.id).info)}${opened(request.id)}`
+        + (tab && tab.key !== this.activeKey ? ` in tab ${T.tabLabel(tab)}.` : '.'));
+    }
+    for (const request of result.closed) this.markClosed(R.noticeKey(request));
+  }
+
+  /** Go to a pane: its tab in this window, focus and a brief highlight. */
+  goTo(id) {
+    const view = this.views.get(id);
+    if (!view) return false;
+    this.focus(id, { content: true });
+    view.highlight();
+    return true;
+  }
+
+  /**
+   * The notice of a request pollShows added: it stays until dismissed or used, and its Show
+   * acts on that pane run only. A later request on the same pane has its own notice.
+   */
+  showNotice(request, text) {
+    const key = R.noticeKey(request);
+    const item = el('div', { className: 'notice show' });
+    const button = el('button', { type: 'button', textContent: 'Show' });
+    const dismiss = el('button', { type: 'button', textContent: '×', className: 'dismiss' });
+    dismiss.setAttribute('aria-label', 'Dismiss');
+    item.append(el('span', { textContent: text }), button, dismiss);
+    this.showNotices.set(key, { item, button, request });
+    button.addEventListener('click', () => {
+      if (R.showState(this.currentInfos(), request) !== 'ok') { this.markClosed(key); return; }
+      this.showBadges.delete(R.badgeKey(request));
+      this.forgetNotice(key);
+      this.goTo(request.id);
+      this.renderTabs();
+    });
+    dismiss.addEventListener('click', () => this.forgetNotice(key));
+    $('#notices').append(item);
+  }
+
+  /** Dismissed or used: the notice goes; its badge is the caller's business. */
+  forgetNotice(key) {
+    this.removeNoticeItem(key);
+    this.showList = R.removeNotice(this.showList, key);
+  }
+
+  removeNoticeItem(key) {
+    this.showNotices.get(key)?.item.remove();
+    this.showNotices.delete(key);
+  }
+
+  /** A notice whose pane closed or restarted can no longer move anywhere. Badges are pollShows'. */
+  markClosed(key) {
+    const notice = this.showNotices.get(key);
+    if (!notice || notice.button.disabled) return;
+    notice.button.disabled = true;
+    notice.button.textContent = 'pane closed';
+  }
+
+  currentInfos() {
+    return new Map([...this.views.values()].map(view => [view.id, view.info]));
   }
 
   /** First listing: rebuild saved tabs with live panes, then place the rest by group label. */
@@ -313,6 +456,9 @@ class Workspace {
     if (kind === 'eth' && $('#filter').value.trim()) spec.filter = $('#filter').value.trim();
     if (kind === 'eth' && $('#display').value.trim()) spec.display = $('#display').value.trim();
     if (kind === 'uart') spec.baudRate = Number($('#baud').value);
+    // The user's name for the new pane (optional); the server keeps it as the display name.
+    const name = $('#pane-name').value.trim();
+    if (name) spec.name = name;
     return spec;
   }
 
@@ -348,6 +494,8 @@ class Workspace {
     } finally {
       this.creating--;
     }
+    // The name was for this pane: the next one starts unnamed.
+    if (spec.name && $('#pane-name').value.trim() === spec.name) $('#pane-name').value = '';
     if (!info || !Number.isSafeInteger(info.id) || this.views.has(info.id)) return info;
     if (!this.tabs.includes(tab)) {
       // The tab went away while the request was out (an unused named tab the user left).
@@ -521,6 +669,24 @@ class Workspace {
       this.refresh();
     } finally {
       this.leaseBusy.delete(id);
+    }
+  }
+
+  /** The user's name for a pane (null clears it), bound to the pane run the header shows. */
+  async renamePane(id, name) {
+    const view = this.views.get(id);
+    if (!view) return;
+    try {
+      const pane = await this.api.rename(id, view.info.run, name);
+      if (pane && this.views.get(id) === view) view.update(pane);
+      this.refreshPeers();
+      this.renderTabs();
+      if (this.finder) this.renderFinder();
+    } catch (error) {
+      if (error?.status === 401) return this.authFailed();
+      const why = error?.reason === 'run_changed' ? 'the pane was restarted; nothing was renamed' : error?.message;
+      this.notify(`Could not rename #${id}: ${why}`, 'warn');
+      this.refresh();
     }
   }
 
@@ -708,9 +874,15 @@ class Workspace {
         count: el('span', { className: 'tcount' }),
         owner: el('span', { className: 'towner' }),
         watch: el('span', { className: 'twatch' }),
+        show: el('span', { className: 'tshow' }),
       };
-      button.append(tab.parts.label, tab.parts.count, tab.parts.owner, tab.parts.watch);
+      button.append(tab.parts.label, tab.parts.count, tab.parts.owner, tab.parts.watch, tab.parts.show);
       button.addEventListener('click', () => this.activate(tab.key, { content: true }));
+      // Right-click, the context-menu key or Shift+F10: this tab's actions.
+      button.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        this.openTabMenu(tab, event);
+      });
       button.addEventListener('dragover', event => {
         if (this.dragging == null || this.tabOf(this.dragging) === tab) return;
         event.preventDefault();
@@ -742,13 +914,87 @@ class Workspace {
     parts.owner.hidden = !summary.owners.length;
     parts.watch.textContent = summary.watchers.length ? '◉ ' + summary.watchers.join(' ') : '';
     parts.watch.hidden = !summary.watchers.length;
+    // Panes of this tab with an unanswered show request; a badge follows its pane to another tab.
+    const asked = new Set([...this.showBadges.values()].map(entry => entry.id).filter(id => L.contains(tab.tree, id))).size;
+    parts.show.textContent = asked ? '● ' + asked : '';
+    parts.show.hidden = !asked;
+    const members = this.members(tab).map(view => view.info);
     const details = [`${label}: ${summary.count} pane${summary.count === 1 ? '' : 's'}`];
+    if (members.length) details.push(T.paneNamesText(members));
     if (tab.group != null) details.push(`group “${tab.group}”`);
     if (summary.owners.length) details.push(`input held by ${summary.owners.join(', ')}`);
     if (summary.watchers.length) details.push(`watched by ${summary.watchers.join(', ')}`);
-    button.title = details.join(' · ');
+    if (asked) details.push(`${asked} show request${asked === 1 ? '' : 's'} from agents`);
+    button.title = details.join(' · ') + '\nRight-click for tab actions';
     button.setAttribute('aria-label', details.join(', '));
     return button;
+  }
+
+  // ---- tab menu: close finished agent panes ----
+
+  openTabMenu(tab, event) {
+    this.closeTabMenu();
+    const finished = T.finishedAgentPanes(this.members(tab).map(view => view.info));
+    const item = el('button', { type: 'button', textContent: `Close finished agent panes (${finished.length})`, disabled: !finished.length });
+    item.setAttribute('role', 'menuitem');
+    item.title = finished.length ? 'Exited or failed panes that agents opened in this tab. Running panes and your panes stay.'
+      : 'No exited or failed agent panes in this tab';
+    const menu = el('div', { className: 'menu' }, item);
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', `Tab ${T.tabLabel(tab)} actions`);
+    const rect = tab.button.getBoundingClientRect();
+    const fromKeys = !event.clientX && !event.clientY;
+    menu.style.left = `${Math.round(fromKeys ? rect.left : event.clientX)}px`;
+    menu.style.top = `${Math.round(fromKeys ? rect.bottom + 2 : event.clientY)}px`;
+    const close = () => this.closeTabMenu(tab.button);
+    item.addEventListener('click', () => { this.closeTabMenu(); this.closeFinished(tab); });
+    menu.addEventListener('keydown', key => {
+      if (key.key === 'Escape' || key.key === 'Tab') { key.preventDefault(); close(); }
+    });
+    const outside = pointer => { if (!menu.contains(pointer.target)) this.closeTabMenu(); };
+    document.addEventListener('pointerdown', outside, true);
+    this.tabMenu = { menu, outside };
+    document.body.append(menu);
+    if (finished.length) item.focus();
+    else { menu.tabIndex = -1; menu.focus(); }
+  }
+
+  closeTabMenu(returnTo = null) {
+    if (!this.tabMenu) return;
+    document.removeEventListener('pointerdown', this.tabMenu.outside, true);
+    this.tabMenu.menu.remove();
+    this.tabMenu = null;
+    returnTo?.focus();
+  }
+
+  /**
+   * Close the exited or failed panes agents opened in one tab, after the user confirms the list.
+   * Each is checked again (same run, still finished) and closed the way the × button does.
+   */
+  async closeFinished(tab) {
+    const finished = T.finishedAgentPanes(this.members(tab).map(view => view.info)).map(info => ({ ...info }));
+    if (!finished.length) { this.notify(`No finished agent panes in tab ${T.tabLabel(tab)}.`, 'info'); return; }
+    const list = finished.map(info => `#${info.id} ${T.displayName(info)} (${info.status}, ${T.creatorName(info)})`).join('\n');
+    if (!window.confirm(`Close ${finished.length} finished agent pane${finished.length === 1 ? '' : 's'} in tab ${T.tabLabel(tab)}?\n\n${list}`)) return;
+    let closed = 0;
+    const failed = [];
+    for (const info of finished) {
+      const now = this.views.get(info.id)?.info;
+      if (!now || now.run !== info.run || !T.finishedAgentPanes([now]).length) { failed.push(`#${info.id} changed, kept`); continue; }
+      try {
+        await this.api.close(info.id);
+      } catch (error) {
+        if (error?.status === 401) return this.authFailed();
+        if (error?.status !== 404) { failed.push(`#${info.id}: ${error.message}`); continue; }
+      }
+      this.closed.add(info.id);
+      const left = this.drop(info.id);
+      if (left) this.render(left);
+      closed += 1;
+    }
+    this.renderTabs();
+    this.notify(`Closed ${closed} finished agent pane${closed === 1 ? '' : 's'}` + (failed.length ? `; not closed: ${failed.join('; ')}` : '') + '.',
+      failed.length ? 'warn' : 'info');
   }
 
   // ---- toolbar, tabs and keys ----
@@ -778,11 +1024,13 @@ class Workspace {
     syncKind();
     $('#split-right').addEventListener('click', () => this.openPane(this.spec(), { dir: 'right', takeInput: true }));
     $('#split-down').addEventListener('click', () => this.openPane(this.spec(), { dir: 'down', takeInput: true }));
-    for (const input of [$('#target'), $('#filter'), $('#display')]) {
+    for (const input of [$('#target'), $('#filter'), $('#display'), $('#pane-name')]) {
       input.addEventListener('keydown', event => {
+        if (event.isComposing || event.keyCode === 229) return; // Enter that ends an IME composition
         if (event.key === 'Enter') { event.preventDefault(); this.openPane(this.spec(), { dir: 'right', takeInput: true }); }
       });
     }
+    $('#find').addEventListener('click', () => this.openFinder());
     const help = $('#help');
     help.title = SHORTCUT_HELP.map(([keys, what]) => `${keys}: ${what}`).join('\n');
     help.addEventListener('click', () => {
@@ -847,6 +1095,8 @@ class Workspace {
     window.addEventListener('keydown', event => {
       const action = shortcut(event);
       if (!action) return;
+      // While the finder is open its fields keep their keys; Ctrl+Shift+F returns to its search.
+      if (this.finder && action.type !== 'find') return;
       event.preventDefault();
       event.stopPropagation();
       this.runShortcut(action);
@@ -854,7 +1104,20 @@ class Workspace {
     this.bindDrag();
   }
 
+  /** The user's own key and pointer input, and IME composition: show requests wait for quiet. */
+  bindActivity() {
+    const active = () => { this.lastInputAt = Date.now(); };
+    for (const type of ['keydown', 'pointerdown']) window.addEventListener(type, active, true);
+    window.addEventListener('wheel', active, { capture: true, passive: true });
+    window.addEventListener('compositionstart', () => { this.composing = true; active(); }, true);
+    window.addEventListener('compositionend', () => { this.composing = false; active(); }, true);
+  }
+
   runShortcut(action) {
+    if (action.type === 'find') {
+      this.openFinder();
+      return;
+    }
     if (action.type === 'tab') {
       const at = this.tabs.indexOf(this.tab);
       const next = this.tabs[(at + action.step + this.tabs.length) % this.tabs.length];
@@ -949,6 +1212,143 @@ class Workspace {
     });
   }
 
+  // ---- pane finder ----
+
+  bindFinder() {
+    const box = $('#finder');
+    const query = $('#find-query');
+    this.findFilters = ['kind', 'group', 'by', 'status', 'input'].map(name => ({ name, select: $('#find-' + name) }));
+    // Up, Down and Enter belong to the search field and the result list; the filters and the
+    // close button keep their own keys (lib/find.js finderKey).
+    const keys = event => {
+      const place = event.target === query ? 'query' : event.target.closest?.('#find-results') ? 'results'
+        : event.target.tagName === 'SELECT' ? 'filter' : event.target.id === 'find-close' ? 'close' : 'other';
+      const action = F.finderKey(event, place);
+      if (!action) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (action === 'close') this.closeFinder(true);
+      else if (action === 'next' || action === 'previous') this.moveFinder(action === 'next' ? 1 : -1);
+      else {
+        const row = this.finder?.shown[this.finder.selected];
+        if (row) this.chooseFound(row);
+      }
+    };
+    box.addEventListener('keydown', keys);
+    query.addEventListener('input', () => this.renderFinder({ reset: true }));
+    for (const { select } of this.findFilters) select.addEventListener('change', () => this.renderFinder({ reset: true }));
+    $('#find-results').addEventListener('click', event => {
+      const option = event.target.closest?.('[data-pane]');
+      const row = option && this.finder?.shown.find(entry => entry.id === Number(option.dataset.pane));
+      if (row) this.chooseFound(row);
+    });
+    $('#find-close').addEventListener('click', () => this.closeFinder(true));
+    document.addEventListener('pointerdown', event => {
+      if (this.finder && !box.contains(event.target) && !$('#find').contains(event.target)) this.closeFinder(false);
+    }, true);
+  }
+
+  openFinder() {
+    const query = $('#find-query');
+    if (!this.finder) {
+      this.closeTabMenu();
+      this.finder = { returnTo: document.activeElement, shown: [], selected: -1 };
+      $('#finder').hidden = false;
+      $('#find').setAttribute('aria-expanded', 'true');
+      this.renderFinder({ reset: true });
+    }
+    query.focus();
+    query.select();
+  }
+
+  closeFinder(restore) {
+    if (!this.finder) return;
+    const { returnTo } = this.finder;
+    this.finder = null;
+    $('#finder').hidden = true;
+    $('#find').setAttribute('aria-expanded', 'false');
+    if (restore && returnTo?.isConnected) returnTo.focus();
+  }
+
+  /** Rebuild the filter choices and the result list; the selection follows its pane. */
+  renderFinder({ reset = false } = {}) {
+    const finder = this.finder;
+    if (!finder) return;
+    const rows = F.rowsFor([...this.views.values()].map(view => view.info), this.tabs);
+    const values = F.filterValues(rows);
+    const chosen = {};
+    for (const { name, select } of this.findFilters) {
+      const options = values[name].map(value => (typeof value === 'string' ? { value, label: value } : value));
+      // A chosen value stays a choice while it has no pane, so a poll never resets the filter.
+      if (select.value && !options.some(option => option.value === select.value)) options.push({ value: select.value, label: select.value });
+      // Rebuilt only when the choices change, so a poll never closes an open drop-down.
+      const signature = JSON.stringify(options);
+      if (select.dataset.signature !== signature) {
+        const keep = select.value;
+        select.replaceChildren(el('option', { value: '', textContent: `any ${select.dataset.label}` }),
+          ...options.map(option => el('option', { value: option.value, textContent: option.label })));
+        select.value = keep;
+        select.dataset.signature = signature;
+      }
+      chosen[name] = select.value;
+    }
+    const previous = finder.shown[finder.selected]?.id;
+    finder.shown = F.matchRows(rows, { query: $('#find-query').value, ...chosen });
+    const kept = reset ? -1 : finder.shown.findIndex(row => row.id === previous);
+    finder.selected = kept >= 0 ? kept : finder.shown.length ? 0 : -1;
+    const list = $('#find-results');
+    const signature = JSON.stringify([finder.shown, finder.selected, rows.length]);
+    if (!reset && list.dataset.signature === signature) return;
+    list.dataset.signature = signature;
+    list.replaceChildren(...finder.shown.map((row, at) => {
+      const where = row.tabLabel == null ? 'no tab' : `${row.tabLabel} · ${row.position}`;
+      const option = el('li', { id: 'find-option-' + row.id },
+        el('span', { className: 'fid', textContent: '#' + row.id }),
+        el('span', { className: 'fname', textContent: row.name }),
+        el('span', { className: 'fkind', textContent: row.kind }),
+        el('span', { className: 'fwhere', textContent: where }),
+        el('span', { className: 'fstatus', textContent: row.status ?? '' }),
+        el('span', { className: 'finput', textContent: '⌨ ' + row.input }),
+        el('span', { className: 'fby', textContent: 'by ' + (row.by === 'human' ? 'you' : row.by) }));
+      option.dataset.pane = String(row.id);
+      option.dataset.status = row.status ?? '';
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(at === finder.selected));
+      option.title = [row.purpose && `purpose ${row.purpose}`, row.title, row.group && `group “${row.group}”`].filter(Boolean).join(' · ');
+      return option;
+    }));
+    $('#find-count').textContent = `${finder.shown.length} of ${rows.length} pane${rows.length === 1 ? '' : 's'}`;
+    this.syncFinderSelection();
+  }
+
+  moveFinder(step) {
+    const finder = this.finder;
+    if (!finder) return;
+    finder.selected = F.moveSelection(finder.selected, step, finder.shown.length);
+    const list = $('#find-results');
+    for (const option of list.children) option.setAttribute('aria-selected', String(option.dataset.pane === String(finder.shown[finder.selected]?.id)));
+    this.syncFinderSelection();
+  }
+
+  syncFinderSelection() {
+    const row = this.finder?.shown[this.finder.selected];
+    const query = $('#find-query');
+    if (row) query.setAttribute('aria-activedescendant', 'find-option-' + row.id);
+    else query.removeAttribute('aria-activedescendant');
+    if (row) document.getElementById('find-option-' + row.id)?.scrollIntoView({ block: 'nearest' });
+  }
+
+  /** Go to the chosen pane, if it is still the same pane run; otherwise say so and stay. */
+  chooseFound(row) {
+    if (!F.stillThere(this.currentInfos(), row)) {
+      this.notify(`Pane #${row.id} ${row.name} was closed or restarted; nothing was opened.`, 'warn');
+      this.renderFinder();
+      return;
+    }
+    this.closeFinder(false);
+    this.goTo(row.id);
+  }
+
   // ---- notices ----
 
   notify(text, level = 'info', action) {
@@ -965,7 +1365,9 @@ class Workspace {
     dismiss.addEventListener('click', () => item.remove());
     item.append(dismiss);
     box.append(item);
-    while (box.children.length > 4) box.firstElementChild.remove();
+    // Show notices stay until dismissed and are trimmed on their own (showNotice).
+    const passing = [...box.children].filter(node => !node.classList.contains('show'));
+    for (const old of passing.slice(0, Math.max(0, passing.length - MAX_NOTICES))) old.remove();
     setTimeout(() => item.remove(), level === 'error' ? 12000 : 6000);
   }
 }

@@ -133,7 +133,7 @@ test('views keep legacy fields and add agent IDs and the group label', async con
 
 test('agents never write, take or release under another agent; the user still preempts', async context => {
   const { loom, alice, bob } = await team(context);
-  const { id } = await loom.open({ kind: 'shell', name: 'work', group: 'team' }, alice);
+  const { id } = await loom.open({ kind: 'shell', name: 'lease-probe', group: 'team' }, alice);
   await loom.take(id, alice);
   const refused = await loom.take(id, bob, 409);
   assert.equal(refused.reason, 'agent_owns');

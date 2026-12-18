@@ -7,7 +7,7 @@ import { epochStillValid, leaseEpoch } from './gesture.js';
 import { LogStore } from './logstore.js';
 import { LogView } from './logview.js';
 import { InputQueue, OutputPoller } from './streams.js';
-import { creatorName, ownerName, watchersOf } from './tabs.js';
+import { creatorName, creatorTag, displayName, headerText, ownerName, renameValue, watchersOf } from './tabs.js';
 import { TermView } from './termview.js';
 
 const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart', can: 'CAN', eth: 'ETH' };
@@ -73,7 +73,7 @@ export class PaneView {
   }
 
   label() {
-    return `#${this.id} ${this.info.title || this.info.kind}`;
+    return `#${this.id} ${displayName(this.info)}`;
   }
 
   buildDom() {
@@ -83,23 +83,33 @@ export class PaneView {
     this.kind = el('span', { className: 'kind' });
     this.grip.append(this.number, this.kind);
     this.titleEl = el('span', { className: 'ptitle' });
+    this.detailEl = el('span', { className: 'pdetail', hidden: true });
+    this.renameInput = el('input', { className: 'prename', hidden: true, autocomplete: 'off', spellcheck: false, maxLength: 64 });
+    this.renameBtn = el('button', { type: 'button', className: 'icon rename', textContent: '✎' });
     this.statusEl = el('span', { className: 'pstatus' });
-    this.agentMade = el('span', { className: 'tag tag-agent', textContent: 'A', hidden: true });
+    // "A" and the creating agent's ID: a head that may shrink and a tail that never does.
+    this.agentHead = el('span', { className: 'tag-head' });
+    this.agentTail = el('span', { className: 'tag-tail' });
+    this.agentMade = el('span', { className: 'tag tag-agent', hidden: true },
+      el('span', { className: 'tag-mark', textContent: 'A' }), this.agentHead, this.agentTail);
     this.agentMade.title = 'Opened by the agent';
     this.dirtyEl = el('span', { className: 'tag tag-dirty', textContent: 'draft', hidden: true });
     this.dirtyEl.title = 'You typed here and have not marked the terminal ready. The agent cannot take input until you release it as ready.';
     this.watchEl = el('span', { className: 'tag tag-watch', textContent: 'watched', hidden: true });
     this.watchEl.title = 'The agent is observing this pane (observation does not take input)';
     this.ownerBtn = el('button', { type: 'button', className: 'owner' });
-    this.logBtn = el('button', { type: 'button', className: 'icon', textContent: 'log' });
+    this.logBtn = el('button', { type: 'button', className: 'icon log', textContent: 'log' });
     this.logBtn.setAttribute('aria-pressed', 'false');
     this.logBtn.title = 'Full log view (Ctrl+Shift+L)';
     this.moveSel = el('select', { className: 'move' });
     this.moveSel.title = 'Swap with another pane (Ctrl+Shift+Alt+Arrow) or move to another tab';
     this.closeBtn = el('button', { type: 'button', className: 'icon close', textContent: '×' });
+    // One row in a wide pane. A narrow pane (style.css @container pane) wraps at the break:
+    // number, name, rename, move and close stay on the first row; status, creator, marks,
+    // input holder and log go to the second.
     this.head = el('header', { className: 'phead' },
-      this.grip, this.titleEl, this.statusEl, this.agentMade, this.dirtyEl, this.watchEl,
-      el('span', { className: 'spacer' }), this.ownerBtn, this.logBtn, this.moveSel, this.closeBtn);
+      this.grip, this.titleEl, this.detailEl, this.renameInput, this.renameBtn, this.statusEl, this.agentMade, this.dirtyEl, this.watchEl,
+      el('span', { className: 'spacer' }), this.ownerBtn, this.logBtn, this.moveSel, this.closeBtn, el('span', { className: 'pbreak' }));
 
     this.screen = el('div', { className: 'screen' });
     this.endedText = el('span');
@@ -115,9 +125,21 @@ export class PaneView {
     this.node.addEventListener('focusin', () => this.ws.focus(this.id, { fromDom: true }));
     this.node.addEventListener('pointerdown', () => this.ws.focus(this.id, { fromDom: true }), true);
     this.head.addEventListener('pointerdown', event => {
-      if (event.target.closest('button,select')) return;
+      if (event.target.closest('button,select,input')) return;
       queueMicrotask(() => this.focusContent());
     });
+    this.renameBtn.addEventListener('click', () => this.startRename());
+    this.renameInput.addEventListener('keydown', event => {
+      // Enter that ends an IME composition only commits the composed text.
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); this.finishRename(true); }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.finishRename(false); }
+    });
+    // Leaving the field cancels. A re-render moves the field and gives its focus back at once,
+    // so look again after that before giving up the edit.
+    this.renameInput.addEventListener('blur', () => setTimeout(() => {
+      if (this.renaming && document.activeElement !== this.renameInput) this.finishRename(false, { refocus: false });
+    }, 0));
     this.ownerBtn.addEventListener('click', () => this.ws.toggleInput(this.id));
     this.logBtn.addEventListener('click', () => this.toggleLog());
     this.moveSel.addEventListener('change', () => {
@@ -164,13 +186,28 @@ export class PaneView {
     this.node.toggleAttribute('data-watched', watchers.length > 0);
     this.number.textContent = '#' + this.id;
     this.kind.textContent = KIND_LABEL[kind] ?? kind;
-    this.titleEl.textContent = title || kind;
-    this.titleEl.title = (title || kind) + (this.termTitle ? ` — ${this.termTitle}` : '');
+    // The name first; kind and target dimmed after it. The edit field keeps its value and focus
+    // while polls update the rest of the header.
+    const shown = headerText(this.info);
+    this.titleEl.textContent = shown.name;
+    this.titleEl.title = [shown.name, shown.detail].filter(Boolean).join(' — ') + (this.termTitle ? ` — ${this.termTitle}` : '');
+    this.titleEl.hidden = !!this.renaming;
+    this.detailEl.textContent = shown.detail ?? '';
+    this.detailEl.hidden = !!this.renaming || !shown.detail;
+    this.renameBtn.hidden = !!this.renaming;
+    this.renameBtn.title = this.info.nameBy === 'human' && this.info.name ? `Rename pane #${this.id} (your name; clear it to show the agent's purpose)` : `Name pane #${this.id}`;
+    this.renameBtn.setAttribute('aria-label', `Rename pane ${this.id}, now ${shown.name}`);
+    this.renameInput.setAttribute('aria-label', `Name for pane ${this.id}. Enter saves, Escape cancels, empty clears your name`);
     this.statusEl.dataset.status = status;
     this.statusEl.textContent = status === 'running' ? '' : status;
     this.statusEl.title = status;
-    this.agentMade.hidden = !creator;
-    this.agentMade.title = creator === 'agent' || !creator ? 'Opened by the agent' : `Opened by agent ${creator}`;
+    // Who opened it stays in the header whatever the pane is named; input has its own button.
+    const made = creatorTag(this.info);
+    this.agentMade.hidden = !made;
+    this.agentHead.textContent = made?.head ?? '';
+    this.agentTail.textContent = made?.tail ?? '';
+    this.agentTail.classList.toggle('clip', Boolean(made?.clip));
+    this.agentMade.title = made?.title ?? '';
     this.dirtyEl.hidden = !dirty;
     this.watchEl.hidden = !watchers.length;
     // Legacy servers report only a boolean: keep the old wording for it.
@@ -189,7 +226,9 @@ export class PaneView {
     this.ownerBtn.setAttribute('aria-label', readOnly ? captureLabel : `Pane ${this.id} input: ${label}`);
     this.ownerBtn.disabled = readOnly || status === 'exited' || status === 'error';
     this.term.setInputEnabled(owner === 'human');
-    this.node.setAttribute('aria-label', `Pane ${this.id}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}, ${readOnly ? 'read-only capture' : 'input ' + label}`
+    this.node.setAttribute('aria-label', `Pane ${this.id}, ${shown.name}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}`
+      + (creator ? `, opened by ${creator === 'agent' ? 'the agent' : 'agent ' + creator}` : '')
+      + `, ${readOnly ? 'read-only capture' : 'input ' + label}`
       + (watchers.length ? `, watched by ${watchers.join(' ')}` : ''));
     this.closeBtn.title = creator ? `Close agent pane #${this.id}` : `Close pane #${this.id}`;
     this.closeBtn.setAttribute('aria-label', this.closeBtn.title);
@@ -199,7 +238,7 @@ export class PaneView {
   setPeers(peers, tabs = []) {
     const options = [el('option', { value: '', textContent: '⇄' })];
     for (const peer of peers) {
-      if (peer.id !== this.id) options.push(el('option', { value: String(peer.id), textContent: `swap with #${peer.id} ${peer.info.title || peer.info.kind}` }));
+      if (peer.id !== this.id) options.push(el('option', { value: String(peer.id), textContent: `swap with #${peer.id} ${displayName(peer.info)}` }));
     }
     if (tabs.length) {
       const group = el('optgroup', { label: 'Move to tab' });
@@ -213,6 +252,40 @@ export class PaneView {
 
   setFocused(on) {
     this.node.toggleAttribute('data-focused', on);
+  }
+
+  /** Briefly mark the pane the user was taken to (finder, Show, an agent's show request). */
+  highlight() {
+    this.node.removeAttribute('data-highlight');
+    void this.node.offsetWidth; // restart the animation
+    this.node.setAttribute('data-highlight', '');
+    clearTimeout(this.highlightTimer);
+    this.highlightTimer = setTimeout(() => this.node.removeAttribute('data-highlight'), 1600);
+  }
+
+  /** Inline name editor: Enter saves (empty clears the user's name), Escape cancels. */
+  startRename() {
+    if (!this.renaming) {
+      this.renaming = true;
+      this.renameStart = this.info.name ?? '';
+      this.renameInput.value = this.renameStart;
+      this.renameInput.placeholder = displayName(this.info);
+      this.renameInput.hidden = false;
+      this.renderHeader();
+    }
+    this.renameInput.focus();
+    this.renameInput.select();
+  }
+
+  /** Enter saves what is in the field, also an unchanged agent name (it becomes yours). */
+  finishRename(save, { refocus = true } = {}) {
+    if (!this.renaming) return;
+    const name = renameValue(save, this.renameInput.value);
+    this.renaming = false;
+    this.renameInput.hidden = true;
+    this.renderHeader();
+    if (refocus) this.renameBtn.focus();
+    if (name !== undefined) this.ws.renamePane(this.id, name);
   }
 
   focusContent() {
@@ -369,6 +442,7 @@ export class PaneView {
     this.poller.stop();
     this.input.close();
     clearTimeout(this.resizeTimer);
+    clearTimeout(this.highlightTimer);
     if (this.fitFrame) cancelAnimationFrame(this.fitFrame);
     this.resizeObserver.disconnect();
     this.logView.dispose();

@@ -84,6 +84,48 @@ test('shortcuts need Ctrl+Shift or Alt+Shift; plain terminal keys pass through',
   assert.equal(k('ArrowLeft', { ctrlKey: true, shiftKey: true, metaKey: true }), null);
 });
 
+test('Ctrl+Shift+F opens the pane finder; the other shortcuts read as before', () => {
+  const k = (key, mods = {}) => shortcut({ type: 'keydown', key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods });
+  assert.deepEqual(k('F', { ctrlKey: true, shiftKey: true, code: 'KeyF' }), { type: 'find' });
+  assert.deepEqual(k('f', { ctrlKey: true, shiftKey: true }), { type: 'find' }, 'without a code');
+  assert.deepEqual(k('ㄹ', { ctrlKey: true, shiftKey: true, code: 'KeyF' }), { type: 'find' }, 'a Korean layout gives the key code');
+  assert.equal(k('f', { ctrlKey: true }), null, 'Ctrl+F stays with the terminal');
+  assert.equal(k('F', { shiftKey: true, code: 'KeyF' }), null);
+  assert.equal(k('F', { ctrlKey: true, shiftKey: true, altKey: true, code: 'KeyF' }), null);
+  assert.equal(k('F', { ctrlKey: true, shiftKey: true, metaKey: true, code: 'KeyF' }), null);
+  assert.equal(shortcut({ type: 'keyup', key: 'F', code: 'KeyF', ctrlKey: true, shiftKey: true }), null);
+  // Unchanged: every earlier shortcut.
+  assert.deepEqual(k('Enter', { ctrlKey: true, shiftKey: true }), { type: 'new' });
+  assert.deepEqual(k('L', { ctrlKey: true, shiftKey: true, code: 'KeyL' }), { type: 'log' });
+  assert.deepEqual(k('X', { ctrlKey: true, shiftKey: true, code: 'KeyX' }), { type: 'input' });
+  assert.deepEqual(k('{', { ctrlKey: true, shiftKey: true, code: 'BracketLeft' }), { type: 'tab', step: -1 });
+  assert.deepEqual(k('}', { ctrlKey: true, shiftKey: true, code: 'BracketRight' }), { type: 'tab', step: 1 });
+  assert.deepEqual(k('ArrowDown', { ctrlKey: true, shiftKey: true }), { type: 'focus', dir: 'down' });
+  assert.deepEqual(k('ArrowLeft', { ctrlKey: true, shiftKey: true, altKey: true }), { type: 'swap', dir: 'left' });
+  assert.deepEqual(k('ArrowUp', { altKey: true, shiftKey: true }), { type: 'resize', dir: 'up' });
+  assert.equal(k('C', { ctrlKey: true, shiftKey: true, code: 'KeyC' }), null, 'copy stays with the terminal');
+  assert.equal(k('V', { ctrlKey: true, shiftKey: true, code: 'KeyV' }), null, 'paste stays with the terminal');
+});
+
+test('api renames by run and opens with an optional name', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, method: init.method, body: init.body === undefined ? undefined : JSON.parse(init.body) });
+    return { ok: true, status: 200, json: async () => ({ pane: { id: 3, name: 'x' } }) };
+  };
+  const api = createApi({ token: 'tok', fetchImpl });
+  assert.deepEqual(await api.rename(3, 'run-3', 'Boot console'), { id: 3, name: 'x' });
+  await api.rename(3, 'run-3', null);
+  await api.open({ kind: 'shell', name: 'fw build', cols: 80, rows: 24 });
+  assert.deepEqual(calls, [
+    { url: '/api/panes/3', method: 'PATCH', body: { run: 'run-3', name: 'Boot console' } },
+    { url: '/api/panes/3', method: 'PATCH', body: { run: 'run-3', name: null } },
+    { url: '/api/panes', method: 'POST', body: { kind: 'shell', name: 'fw build', cols: 80, rows: 24 } },
+  ]);
+  const refused = createApi({ token: 't', fetchImpl: async () => ({ ok: false, status: 409, json: async () => ({ error: 'run changed', reason: 'run_changed' }) }) });
+  await assert.rejects(refused.rename(3, 'old', 'n'), e => e.status === 409 && e.message === 'run changed' && e.reason === 'run_changed');
+});
+
 test('log store strips escapes across chunk boundaries and keeps line times', () => {
   const log = new LogStore();
   log.append('\x1b[32mgre', 1000);

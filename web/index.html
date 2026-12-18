@@ -38,12 +38,30 @@
         <option selected>115200</option><option>230400</option><option>460800</option><option>921600</option>
         <option>1000000</option><option>1500000</option><option>2000000</option><option>3000000</option>
       </select>
+      <input id="pane-name" class="pane-name" autocomplete="off" spellcheck="false" placeholder="name (optional)" aria-label="Name for the new pane (optional): what it is for" maxlength="64">
       <button id="split-right" type="button" title="Open beside the focused pane, in this tab">Split →</button>
       <button id="split-down" type="button" title="Open below the focused pane, in this tab">Split ↓</button>
     </div>
+    <button id="find" type="button" title="Find a pane in any tab and go to it (Ctrl+Shift+F)" aria-expanded="false" aria-controls="finder" aria-haspopup="dialog">Panes</button>
     <button id="help" type="button" aria-expanded="false" aria-controls="help-panel">Keys</button>
   </header>
   <div id="help-panel" class="help-panel" hidden></div>
+  <div id="finder" class="finder" role="dialog" aria-label="Find a pane" hidden>
+    <div class="find-bar">
+      <input id="find-query" autocomplete="off" spellcheck="false" placeholder="#ID, name, purpose, target, group or tab" aria-label="Search panes" role="combobox" aria-expanded="true" aria-controls="find-results" aria-autocomplete="list">
+      <button id="find-close" type="button" class="dismiss" aria-label="Close the pane finder">×</button>
+    </div>
+    <div class="find-filters" role="group" aria-label="Filters">
+      <select id="find-kind" data-label="kind" aria-label="Kind"></select>
+      <select id="find-group" data-label="group" aria-label="Group"></select>
+      <select id="find-by" data-label="creator" aria-label="Opened by"></select>
+      <select id="find-status" data-label="status" aria-label="Status"></select>
+      <select id="find-input" data-label="input" aria-label="Input held by"></select>
+      <span id="find-count" class="find-count" role="status"></span>
+    </div>
+    <ul id="find-results" class="find-results" role="listbox" tabindex="0" aria-label="Panes: ID, name, kind, tab and place in it, status, input, opened by"></ul>
+    <p class="find-hint">↑ ↓ choose · Enter goes to the pane · Esc closes</p>
+  </div>
   <main id="layout" class="layout" aria-label="Terminal panes"></main>
   <div id="notices" class="notices" role="status" aria-live="polite"></div>
   <div id="auth" class="auth" hidden>

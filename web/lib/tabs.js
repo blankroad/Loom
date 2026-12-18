@@ -144,6 +144,72 @@ export function creatorName(info) {
   return typeof info.createdByAgent === 'string' && info.createdByAgent ? info.createdByAgent : 'agent';
 }
 
+const text = value => (typeof value === 'string' && value.trim() ? value : null);
+
+/**
+ * The one name every view of a pane shows: the name the user or the agent gave, else the
+ * purpose the agent opened it for, else its title, else its kind. Older servers send none of
+ * the first two, so their panes keep showing the title.
+ */
+export function displayName(info) {
+  if (!info) return '';
+  return text(info.name) ?? text(info.purpose) ?? text(info.title) ?? String(info.kind ?? '');
+}
+
+/**
+ * Pane header text: the display name, then `kind · title` dimmed when the pane has a name or a
+ * purpose. Without either it reads as before: the title alone.
+ */
+export function headerText(info) {
+  const name = displayName(info);
+  if (!text(info?.name) && !text(info?.purpose)) return { name, detail: null };
+  return { name, detail: [info.kind, text(info.title)].filter(Boolean).join(' · ') };
+}
+
+/**
+ * The header tag of a pane an agent opened: the agent marker and the creating agent's full ID,
+ * shown whatever the pane is named. None on the user's panes. The ID comes in two parts: a
+ * head that may shrink in a narrow header and a tail that never does, so two allocator workers
+ * of one role ('loom-ROLE-' + job ID) stay apart. The tail is the last '-' or '_' word of up
+ * to 16 characters, else the last 12 characters; an ID of up to 16 is all tail. `clip`: the
+ * tail is longer than 8 characters, so a narrow header may cut its start down to the last 8;
+ * a shorter tail is never cut.
+ */
+export function creatorTag(info) {
+  const creator = creatorName(info);
+  if (!creator) return null;
+  const word = creator.match(/[-_]([^-_]{1,16})$/)?.[1];
+  const tail = creator.length <= 16 ? creator : word ?? creator.slice(-12);
+  return {
+    id: creator,
+    head: creator.slice(0, creator.length - tail.length),
+    tail,
+    clip: tail.length > 8,
+    title: creator === 'agent' ? 'Opened by the agent' : 'Opened by agent ' + creator,
+  };
+}
+
+/**
+ * What the name editor sends: undefined when cancelled (no request), otherwise the field's text,
+ * trimmed, even when it equals the agent's name (it becomes the user's own); empty is null.
+ */
+export function renameValue(save, value) {
+  if (!save) return undefined;
+  return String(value ?? '').trim() || null;
+}
+
+/** Display names for a tab's tooltip: at most `max`, then how many more. */
+export function paneNamesText(infos, max = 8) {
+  const names = infos.filter(Boolean).map(displayName);
+  const shown = names.slice(0, max).join(', ');
+  return names.length > max ? `${shown} and ${names.length - max} more` : shown;
+}
+
+/** Panes an agent opened that have exited or failed: what "close finished agent panes" closes. */
+export function finishedAgentPanes(infos) {
+  return infos.filter(info => info?.createdBy === 'agent' && ended(info));
+}
+
 /** Owner and watcher summary for a tab's live panes. */
 export function summarize(infos) {
   const owners = new Set();
