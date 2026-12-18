@@ -6,11 +6,14 @@
 // agent-created panes than fit (lib/tabs.js). Every tab keeps its own page in the DOM; inactive
 // pages are only hidden, so terminals keep their sessions, output polling and scrollback.
 //
-// Names: every view of a pane (header, menus, notices, finder, tab tooltip) shows
-// T.displayName: the user's or agent's name, else the purpose, the title, the kind. The finder
-// (Panes button, Ctrl+Shift+F) searches every tab and goes to where a pane is in this window
-// now. An agent's show request (`loom show ID`) switches to the pane only while the user is not
-// busy (lib/reveal.js); otherwise it leaves a notice that stays and a badge on the tab.
+// Names: every view of a pane (header, menus, notices, pane list, finder, tab tooltip) shows
+// T.displayName: the user's or agent's name, else the purpose, the title, the kind. The pane
+// list (Panes button, Ctrl+Shift+B; lib/sidebar.js) groups every tab's panes by kind, group or
+// creator beside the layout, or over it in a narrow window, and a row goes to the pane. The
+// finder (Find button, the list's Find panes, Ctrl+Shift+F) searches every tab and goes to where
+// a pane is in this window now. An agent's show request (`loom show ID`) switches to the pane
+// only while the user is not busy (lib/reveal.js); otherwise it leaves a notice that stays and a
+// badge on the tab and the pane's row.
 
 import { CAPTURE_KINDS, createApi, forgetToken, loadToken, takesInput, validateSpec } from './lib/api.js';
 import * as F from './lib/find.js';
@@ -18,6 +21,7 @@ import * as L from './lib/layout.js';
 import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
 import { closeQuestion, PaneView } from './lib/pane.js';
 import * as R from './lib/reveal.js';
+import * as S from './lib/sidebar.js';
 import * as T from './lib/tabs.js';
 import { loadTerminalFont } from './lib/termview.js';
 
@@ -31,6 +35,9 @@ const MAX_NOTICES = 4;
 const MAX_SHOW_NOTICES = 4;
 
 const $ = selector => document.querySelector(selector);
+// The browser's store, or null where reading it throws (blocked storage): the list then keeps its
+// state for this page only (lib/sidebar.js loadState, saveState).
+const sideStore = () => { try { return window.localStorage; } catch { return null; } };
 const el = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
   node.append(...children);
@@ -75,6 +82,11 @@ class Workspace {
     this.composing = false;
     this.finder = null;
     this.tabMenu = null;
+    // The pane list: the saved choices (open, mode, collapsed groups) and what is only this
+    // page's: the peek of a narrow window, the window width, the items on screen and the
+    // keyboard's place in the tree. Ready before the first render (lib/sidebar.js).
+    this.side = { ...S.loadState(sideStore()), peek: false, wide: true, groups: [], items: [], collapsedSet: new Set(), signature: null, cursor: null };
+    this.sideEls = null;
     this.root = $('#layout');
     this.tabBar = $('#tabs');
     this.restoreLayout();
@@ -83,6 +95,7 @@ class Workspace {
     this.bindKeys();
     this.bindActivity();
     this.bindFinder();
+    this.bindSidebar();
     new ResizeObserver(() => this.clampAll()).observe(this.root);
   }
 
@@ -322,7 +335,7 @@ class Workspace {
 
   /** A palette, dialog, menu, panel or name editor the user has open. */
   overlayOpen() {
-    if (this.finder || this.tabMenu) return true;
+    if (this.finder || this.tabMenu || this.side.peek) return true;
     if (!$('#help-panel').hidden || !$('#new-tab-name').hidden) return true;
     for (const view of this.views.values()) if (view.renaming || view.releaseAsk) return true;
     return false;
@@ -720,6 +733,7 @@ class Workspace {
       tab.focused = id;
       view.setFocused(true);
       this.persist();
+      this.renderSidebar();
     }
     if (content && !fromDom) view.focusContent();
   }
@@ -873,6 +887,9 @@ class Workspace {
       this.tabBar.replaceChildren(...buttons);
       if (focusedTab?.isConnected && document.activeElement !== focusedTab) focusedTab.focus();
     }
+    // Every change that redraws the tabs (listing, tab switch, placement, names, input, badges)
+    // also reaches the pane list; it skips the work when nothing it shows changed.
+    this.renderSidebar();
   }
 
   renderTab(tab) {
@@ -945,6 +962,7 @@ class Workspace {
 
   openTabMenu(tab, event) {
     this.closeTabMenu();
+    this.closePeek();
     const finished = T.finishedAgentPanes(this.members(tab).map(view => view.info));
     const item = el('button', { type: 'button', textContent: `Close finished agent panes (${finished.length})`, disabled: !finished.length });
     item.setAttribute('role', 'menuitem');
@@ -1137,6 +1155,10 @@ class Workspace {
       this.openFinder();
       return;
     }
+    if (action.type === 'sidebar') {
+      this.goToSidebar();
+      return;
+    }
     if (action.type === 'tab') {
       const at = this.tabs.indexOf(this.tab);
       const next = this.tabs[(at + action.step + this.tabs.length) % this.tabs.length];
@@ -1263,15 +1285,24 @@ class Workspace {
     });
     $('#find-close').addEventListener('click', () => this.closeFinder(true));
     document.addEventListener('pointerdown', event => {
-      if (this.finder && !box.contains(event.target) && !$('#find').contains(event.target)) this.closeFinder(false);
+      if (this.finder && !box.contains(event.target) && !$('#find').contains(event.target) && !$('#side-find').contains(event.target)) this.closeFinder(false);
     }, true);
   }
 
+  /**
+   * Open the finder (the Find button, the list's Find panes, Ctrl+Shift+F) or return to its
+   * search. Opened from a peek, the peek closes first and Escape returns to the Panes toggle.
+   */
   openFinder() {
     const query = $('#find-query');
     if (!this.finder) {
       this.closeTabMenu();
-      this.finder = { returnTo: document.activeElement, shown: [], selected: -1 };
+      let returnTo = document.activeElement;
+      if (this.side.peek) {
+        if (this.sideEls.aside.contains(returnTo)) returnTo = this.sideEls.toggle;
+        this.closePeek();
+      }
+      this.finder = { returnTo, shown: [], selected: -1 };
       $('#finder').hidden = false;
       $('#find').setAttribute('aria-expanded', 'true');
       this.renderFinder({ reset: true });
@@ -1286,7 +1317,10 @@ class Workspace {
     this.finder = null;
     $('#finder').hidden = true;
     $('#find').setAttribute('aria-expanded', 'false');
-    if (restore && returnTo?.isConnected) returnTo.focus();
+    if (!restore || !returnTo?.isConnected) return;
+    // A hidden element takes no focus: from a list that is hidden now, return to its toggle.
+    if (returnTo.getClientRects().length) returnTo.focus();
+    else if (returnTo.closest?.('#sidebar')) this.sideEls.toggle.focus();
   }
 
   /** Rebuild the filter choices and the result list; the selection follows its pane. */
@@ -1366,6 +1400,298 @@ class Workspace {
     }
     this.closeFinder(false);
     this.goTo(row.id);
+  }
+
+  // ---- pane list (lib/sidebar.js) ----
+
+  bindSidebar() {
+    const els = {
+      aside: $('#sidebar'), toggle: $('#side-toggle'), tree: $('#side-tree'), mode: $('#side-mode'),
+      count: $('#side-count'), empty: $('#side-empty'), find: $('#side-find'),
+    };
+    this.sideEls = els;
+    // One boundary for CSS and JS: docked at and above it, a peek below (lib/sidebar.js WIDE_QUERY).
+    const media = window.matchMedia(S.WIDE_QUERY);
+    this.side.wide = media.matches;
+    media.addEventListener('change', () => this.sideWidth(media.matches));
+    // A keyboard press of the toggle (no pointer: detail 0) goes on into the tree.
+    els.toggle.addEventListener('click', event => this.toggleSidebar({ keyboard: event.detail === 0 }));
+    els.mode.value = this.side.mode;
+    els.mode.addEventListener('change', () => {
+      this.side.mode = S.MODES.includes(els.mode.value) ? els.mode.value : 'kind';
+      this.side.cursor = null;
+      this.saveSide();
+      this.renderSidebar();
+    });
+    els.find.addEventListener('click', () => this.openFinder());
+    els.tree.addEventListener('click', event => {
+      const item = this.sideItem(event.target);
+      if (!item) return;
+      if (item.type === 'group') {
+        this.toggleGroup(item.key);
+        this.focusSideItem(item.key);
+      } else this.chooseSideRow(item.row);
+    });
+    els.tree.addEventListener('keydown', event => this.sideKey(event));
+    els.tree.addEventListener('focusin', event => {
+      const item = this.sideItem(event.target);
+      if (item && item.key !== this.side.cursor) { this.side.cursor = item.key; this.syncRoving(); }
+    });
+    // Escape anywhere in a peek (the mode choice, Find panes) closes it and returns to the toggle.
+    els.aside.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || !this.side.peek) return;
+      event.preventDefault();
+      this.closePeek();
+      els.toggle.focus();
+    });
+    // A peek closes on a pointer outside it and the toggle (the click itself goes on to its
+    // target) and when the focus leaves for somewhere else on the page.
+    document.addEventListener('pointerdown', event => {
+      if (this.side.peek && !els.aside.contains(event.target) && !els.toggle.contains(event.target)) this.closePeek();
+    }, true);
+    // With the focus on the toggle (a pointer opened the peek), Escape closes it there and
+    // Tab or Shift+Tab, which always leave both the toggle and the list, close it as they go.
+    els.toggle.addEventListener('keydown', event => {
+      const action = S.toggleKey(event, this.side);
+      if (!action) return;
+      if (action === 'close') event.preventDefault();
+      this.closePeek();
+    });
+    const leaves = event => {
+      const to = event.relatedTarget;
+      if (this.side.peek && to && !els.aside.contains(to) && !els.toggle.contains(to)) this.closePeek();
+    };
+    els.aside.addEventListener('focusout', leaves);
+    els.toggle.addEventListener('focusout', leaves);
+    this.renderSidebar();
+  }
+
+  saveSide() {
+    S.saveState(sideStore(), this.side);
+  }
+
+  sideShown() {
+    return S.shown(this.side, this.side.wide);
+  }
+
+  /** The Panes toggle: a wide window flips the saved open choice; a narrow one opens or closes a peek. */
+  toggleSidebar({ keyboard = false } = {}) {
+    const was = this.sideShown();
+    const inside = this.sideEls.aside.contains(document.activeElement);
+    if (!was && !this.side.wide) this.beforePeek();
+    Object.assign(this.side, S.toggled(this.side, this.side.wide));
+    if (this.side.wide) this.saveSide();
+    this.renderSidebar();
+    if (!was && keyboard) this.focusTree();
+    else if (was && inside) this.sideEls.toggle.focus();
+  }
+
+  /** Ctrl+Shift+B: open the list if needed and go into it; pressed in the list, back to the pane. */
+  goToSidebar() {
+    if (this.sideShown() && this.sideEls.aside.contains(document.activeElement)) {
+      if (this.side.peek) this.closePeek();
+      const view = this.views.get(this.focusedId);
+      if (view) view.focusContent();
+      else this.sideEls.toggle.focus();
+      return;
+    }
+    if (!this.sideShown()) {
+      if (this.side.wide) { this.side.open = true; this.saveSide(); } else { this.beforePeek(); this.side.peek = true; }
+      this.renderSidebar();
+    }
+    this.focusTree({ start: true });
+  }
+
+  /** A peek opens over the panes: the panels it could cover close first. */
+  beforePeek() {
+    this.closeTabMenu();
+    const help = $('#help-panel');
+    if (!help.hidden) { help.hidden = true; $('#help').setAttribute('aria-expanded', 'false'); }
+  }
+
+  closePeek() {
+    if (!this.side.peek) return;
+    this.side.peek = false;
+    this.renderSidebar();
+  }
+
+  /** The window crossed the boundary: a peek goes, the saved open choice decides again. */
+  sideWidth(wide) {
+    const inside = this.sideEls.aside.contains(document.activeElement);
+    this.side.wide = wide;
+    Object.assign(this.side, S.widthChanged(this.side));
+    this.renderSidebar();
+    if (inside && !this.sideShown()) this.sideEls.toggle.focus();
+  }
+
+  toggleGroup(key, collapse = !this.side.collapsedSet.has(key)) {
+    this.side = S.setCollapsed(this.side, this.side.mode, key, collapse);
+    this.saveSide();
+    this.renderSidebar();
+  }
+
+  sideItem(target) {
+    const node = target?.closest?.('[role="treeitem"]');
+    if (!node || !this.sideEls.tree.contains(node)) return null;
+    return this.side.items.find(item => item.key === node.dataset.key) ?? null;
+  }
+
+  sideNode(key) {
+    return [...this.sideEls.tree.querySelectorAll('[role="treeitem"]')].find(node => node.dataset.key === key) ?? null;
+  }
+
+  /** One item of the tree is in the tab order: the keyboard's place, else the current pane, else the first. */
+  syncRoving() {
+    const nodes = [...this.sideEls.tree.querySelectorAll('[role="treeitem"]')];
+    const visible = new Set(this.side.items.map(item => item.key));
+    const current = nodes.find(node => node.getAttribute('aria-current') === 'true' && visible.has(node.dataset.key));
+    const chosen = (visible.has(this.side.cursor) && nodes.find(node => node.dataset.key === this.side.cursor))
+      || current || nodes.find(node => visible.has(node.dataset.key));
+    for (const node of nodes) node.tabIndex = node === chosen ? 0 : -1;
+  }
+
+  /** Focus a tree item; `reveal` false keeps the list's scroll (a redraw keeping the focus). */
+  focusSideItem(key, { reveal = true } = {}) {
+    const node = key == null ? null : this.sideNode(key);
+    if (!node) { this.sideEls.mode.focus(); return; }
+    this.side.cursor = key;
+    this.syncRoving();
+    node.focus({ preventScroll: true });
+    if (reveal) node.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  /** Into the tree: its last place (the first time, the current pane's row), or from the shortcut the current pane. */
+  focusTree({ start = false } = {}) {
+    const keys = new Set(this.side.items.map(item => item.key));
+    const key = !start && keys.has(this.side.cursor) ? this.side.cursor
+      : S.startKey(this.side.groups, this.side.collapsedSet, this.focusedId);
+    this.focusSideItem(key);
+  }
+
+  sideKey(event) {
+    const item = this.sideItem(event.target);
+    const action = S.treeKey(event, item, { expanded: item?.type === 'group' && !this.side.collapsedSet.has(item.key) });
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const items = this.side.items;
+    const at = items.indexOf(item);
+    if (action === 'go') { this.chooseSideRow(item.row); return; }
+    if (action === 'escape') {
+      if (this.side.peek) { this.closePeek(); this.sideEls.toggle.focus(); }
+      else this.views.get(this.focusedId)?.focusContent();
+      return;
+    }
+    if (action === 'toggle' || action === 'expand' || action === 'collapse') {
+      this.toggleGroup(item.key, action === 'toggle' ? undefined : action === 'collapse');
+      this.focusSideItem(item.key);
+      return;
+    }
+    this.focusSideItem(items[S.moveIndex(items, at, action)]?.key ?? item.key);
+  }
+
+  /**
+   * A row: go to its pane if it is still the same run and placed in a tab (lib/sidebar.js
+   * goCheck), otherwise say so and stay. Going there answers the show request of that pane run
+   * (its badge goes, in this tab too); the notices stay until used or dismissed.
+   */
+  chooseSideRow(row) {
+    const verdict = S.goCheck(row, this.currentInfos(), id => this.tabOf(id)?.key ?? null);
+    if (verdict !== 'ok') {
+      this.notify(verdict === 'stale' ? `Pane #${row.id} ${row.name} was closed or restarted; nothing was opened.`
+        : `Pane #${row.id} ${row.name} is not in a tab yet; nothing was opened.`, 'warn');
+      this.renderSidebar({ force: true });
+      return;
+    }
+    if (this.side.peek) this.closePeek();
+    this.showBadges.delete(R.badgeKey(row));
+    this.goTo(row.id);
+    this.renderTabs();
+  }
+
+  /**
+   * Draw the list: skipped while it is hidden and when nothing it shows changed. A redraw keeps
+   * the list's scroll and, when the focus was in the tree, the focused item or the nearest one
+   * (lib/sidebar.js fallbackKey); it never takes the focus from elsewhere.
+   */
+  renderSidebar({ force = false } = {}) {
+    const els = this.sideEls;
+    if (!els) return;
+    const side = this.side;
+    const shown = this.sideShown();
+    els.aside.hidden = !shown;
+    els.aside.toggleAttribute('data-peek', shown && !side.wide);
+    els.toggle.setAttribute('aria-expanded', String(shown));
+    if (els.mode.value !== side.mode) els.mode.value = side.mode;
+    if (!shown) { side.signature = null; return; }
+    const rows = F.rowsFor([...this.views.values()].map(view => view.info), this.tabs);
+    const groups = S.groupsFor(rows, side.mode);
+    const collapsed = new Set(side.collapsed[side.mode]);
+    const items = S.visibleItems(groups, collapsed);
+    const badged = new Set([...this.showBadges.keys()]);
+    const current = this.focusedId;
+    const signature = JSON.stringify([side.mode, groups.map(group => [group.key, group.label, group.rows]), [...collapsed],
+      this.activeKey, current, [...badged], this.listed]);
+    if (!force && signature === side.signature) return;
+    side.signature = signature;
+    const before = side.items;
+    const active = document.activeElement;
+    const focusKey = els.tree.contains(active) ? active.closest?.('[role="treeitem"]')?.dataset.key ?? null : null;
+    const scroll = els.tree.scrollTop;
+    Object.assign(side, { groups, items, collapsedSet: collapsed });
+    els.tree.replaceChildren(...groups.map(group => this.sideGroupNode(group, collapsed.has(group.key), { badged, current })));
+    els.tree.scrollTop = scroll;
+    els.tree.setAttribute('aria-label', `Panes by ${S.MODE_TITLES[side.mode].toLowerCase()}`);
+    els.count.textContent = String(rows.length);
+    els.count.title = `${rows.length} pane${rows.length === 1 ? '' : 's'} in every tab`;
+    els.empty.hidden = rows.length > 0;
+    els.empty.textContent = this.listed ? 'No panes. Open one from the toolbar.' : 'Connecting to the Loom server…';
+    const keys = new Set(items.map(item => item.key));
+    if (side.cursor != null && !keys.has(side.cursor)) side.cursor = S.fallbackKey(before, items, side.cursor);
+    this.syncRoving();
+    // The focused item, if still listed, keeps the focus and the user's scroll; a replacement is shown.
+    const next = S.refocus(before, items, focusKey);
+    if (next) this.focusSideItem(next.key, { reveal: next.reveal });
+  }
+
+  sideGroupNode(group, collapsed, { badged, current }) {
+    const node = el('li', { className: 'side-item', tabIndex: -1 });
+    node.dataset.key = group.key;
+    node.setAttribute('role', 'treeitem');
+    node.setAttribute('aria-level', '1');
+    node.setAttribute('aria-expanded', String(!collapsed));
+    node.setAttribute('aria-label', `${group.label}, ${group.count} pane${group.count === 1 ? '' : 's'}`);
+    const head = el('div', { className: 'side-group' },
+      el('span', { className: 'side-caret', textContent: collapsed ? '▸' : '▾' }),
+      el('span', { className: 'side-glabel', textContent: group.label }),
+      el('span', { className: 'side-gcount', textContent: String(group.count) }));
+    head.firstChild.setAttribute('aria-hidden', 'true');
+    head.title = `${group.label}: ${group.count} pane${group.count === 1 ? '' : 's'} · click or Enter to ${collapsed ? 'open' : 'close'}`;
+    const list = el('ul', { hidden: collapsed });
+    list.setAttribute('role', 'group');
+    list.append(...group.rows.map(row => this.sideRowNode(row, { show: badged.has(R.badgeKey(row)), current })));
+    node.append(head, list);
+    return node;
+  }
+
+  sideRowNode(row, { show, current }) {
+    const text = S.rowText(row, this.side.mode, { show });
+    const here = row.tabKey != null && row.tabKey === this.activeKey;
+    const node = el('li', { className: 'side-row', tabIndex: -1, title: text.title },
+      el('span', { className: 'side-line1' },
+        el('span', { className: 'side-id', textContent: '#' + row.id }),
+        el('span', { className: 'side-name', textContent: row.name }),
+        ...(show ? [el('span', { className: 'side-show', textContent: 'Show' })] : [])),
+      el('span', { className: 'side-line2', textContent: text.detail }));
+    node.dataset.key = S.paneKey(row);
+    node.dataset.pane = String(row.id);
+    node.dataset.status = row.status ?? '';
+    node.toggleAttribute('data-here', here);
+    node.setAttribute('role', 'treeitem');
+    node.setAttribute('aria-level', '2');
+    node.setAttribute('aria-label', text.label);
+    if (here && row.id === current) node.setAttribute('aria-current', 'true');
+    return node;
   }
 
   // ---- notices ----

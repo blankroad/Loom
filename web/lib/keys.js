@@ -7,6 +7,7 @@
 //   Ctrl+Shift+X            take or release keyboard input for the focused pane
 //   Ctrl+Shift+[ / ]        previous / next workspace tab
 //   Ctrl+Shift+F            find a pane in any tab and go to it
+//   Ctrl+Shift+B            go to the pane list (opens it when closed; again: back to the pane)
 
 const ARROWS = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
 
@@ -19,6 +20,8 @@ export const SHORTCUT_HELP = [
   ['Ctrl+Shift+X', 'take / release input'],
   ['Ctrl+Shift+[ / ]', 'previous / next tab'],
   ['Ctrl+Shift+F', 'find a pane in any tab'],
+  ['Ctrl+Shift+B', 'go to the pane list (again: back to the pane)'],
+  ['Arrow keys in the pane list', 'move; → ← open and close a group; Enter goes to the pane'],
   ['Arrow keys on tabs', 'switch tab (Enter goes to its pane)'],
   ['Context menu on a tab', 'close its finished agent panes'],
   ['Ctrl+Shift+C / V', 'copy / paste in terminal'],
@@ -41,6 +44,8 @@ export function shortcut(event) {
   if (code === 'KeyL' || event.key === 'L' || event.key === 'l') return { type: 'log' };
   if (code === 'KeyX' || event.key === 'X' || event.key === 'x') return { type: 'input' };
   if (code === 'KeyF' || event.key === 'F' || event.key === 'f') return { type: 'find' };
+  // The list key waits while an IME composes, so it never ends a composition.
+  if (code === 'KeyB' || event.key === 'B' || event.key === 'b') return event.isComposing || event.keyCode === 229 ? null : { type: 'sidebar' };
   if (code === 'BracketLeft' || event.key === '{') return { type: 'tab', step: -1 };
   if (code === 'BracketRight' || event.key === '}') return { type: 'tab', step: 1 };
   return null;

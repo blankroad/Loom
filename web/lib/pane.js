@@ -550,15 +550,20 @@ export class PaneView {
     });
   }
 
-  /** Tell the backend the display size; debounced, independent of input ownership. */
+  /**
+   * Tell the backend the display size; debounced, independent of input ownership. Each call
+   * replaces a report still waiting, so the last size wins: a size that went A → B → A within
+   * the delay sends nothing (the backend has A), and A → B → C sends C once.
+   */
   pushSize() {
     if (!this.term) return;
     const { cols, rows } = this.term.size;
-    const key = `${cols}x${rows}`;
-    if (key === this.sentSize || cols < 2 || rows < 1) return;
+    if (cols < 2 || rows < 1) return;
     const status = this.info.status;
     if (status === 'exited' || status === 'error') return;
     clearTimeout(this.resizeTimer);
+    const key = `${cols}x${rows}`;
+    if (key === this.sentSize) return;
     this.resizeTimer = setTimeout(() => {
       this.sentSize = key;
       this.ws.api.resize(this.id, cols, rows).catch(error => {

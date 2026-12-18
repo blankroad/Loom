@@ -164,3 +164,64 @@ test('mouse and focus report modes are recognised for suppression', () => {
   assert.equal(onlyReportingModes([1049, 1004]), false);
   assert.equal(onlyReportingModes([]), false);
 });
+
+// ---- terminal size reports (lib/pane.js pushSize), with fake timers ----
+
+async function sizeHarness(t) {
+  const { PaneView } = await import('../lib/pane.js');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  let fail = null;
+  const pane = {
+    id: 7, info: { status: 'running' }, sentSize: '', resizeTimer: 0,
+    term: { size: { cols: 80, rows: 24 } },
+    ws: { api: { resize: (id, cols, rows) => { sent.push(`${id}:${cols}x${rows}`); return fail ? Promise.reject(fail) : Promise.resolve(); } }, authFailed() {} },
+  };
+  const size = (cols, rows) => { pane.term.size = { cols, rows }; PaneView.prototype.pushSize.call(pane); };
+  return { pane, sent, size, tick: ms => t.mock.timers.tick(ms), failNext: error => { fail = error; } };
+}
+
+test('size reports: back to the size already sent before the delay ends sends nothing (A → B → A)', async t => {
+  const { sent, size, tick } = await sizeHarness(t);
+  size(161, 41);
+  tick(120);
+  assert.deepEqual(sent, ['7:161x41'], 'A is sent');
+  size(133, 41); // B waits
+  tick(50);
+  size(161, 41); // back to A within the delay
+  tick(500);
+  assert.deepEqual(sent, ['7:161x41'], 'B is dropped and A is not sent again: the backend keeps A');
+});
+
+test('size reports: A → B → C within the delay sends only C, once', async t => {
+  const { sent, size, tick } = await sizeHarness(t);
+  size(161, 41);
+  tick(120);
+  size(133, 41);
+  tick(50);
+  size(100, 30);
+  tick(500);
+  assert.deepEqual(sent, ['7:161x41', '7:100x30']);
+});
+
+test('size reports: a failed report is sent again on the next change to that size; invalid sizes and ended panes send nothing', async t => {
+  const { pane, sent, size, tick, failNext } = await sizeHarness(t);
+  failNext(new Error('offline'));
+  size(161, 41);
+  tick(120);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pane.sentSize, '', 'a failed report is forgotten');
+  failNext(null);
+  size(161, 41);
+  tick(120);
+  assert.deepEqual(sent, ['7:161x41', '7:161x41']);
+  size(1, 41);
+  size(161, 0);
+  tick(500);
+  assert.equal(sent.length, 2, 'no report for a size xterm cannot have');
+  pane.info.status = 'exited';
+  size(90, 20);
+  tick(500);
+  assert.equal(sent.length, 2, 'an ended pane gets no report');
+});

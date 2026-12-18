@@ -15,6 +15,7 @@
 </head>
 <body>
   <header class="topbar">
+    <button id="side-toggle" class="side-toggle" type="button" aria-controls="sidebar" aria-expanded="true" title="Show or hide the pane list (Ctrl+Shift+B goes to it)">Panes</button>
     <span class="brand" aria-hidden="true">∥</span>
     <h1>Loom</h1>
     <span id="conn" class="conn" role="status" hidden></span>
@@ -42,7 +43,7 @@
       <button id="split-right" type="button" title="Open beside the focused pane, in this tab">Split →</button>
       <button id="split-down" type="button" title="Open below the focused pane, in this tab">Split ↓</button>
     </div>
-    <button id="find" type="button" title="Find a pane in any tab and go to it (Ctrl+Shift+F)" aria-expanded="false" aria-controls="finder" aria-haspopup="dialog">Panes</button>
+    <button id="find" type="button" title="Find a pane in any tab and go to it (Ctrl+Shift+F)" aria-expanded="false" aria-controls="finder" aria-haspopup="dialog">Find</button>
     <button id="help" type="button" aria-expanded="false" aria-controls="help-panel">Keys</button>
   </header>
   <div id="help-panel" class="help-panel" hidden></div>
@@ -62,7 +63,25 @@
     <ul id="find-results" class="find-results" role="listbox" tabindex="0" aria-label="Panes: ID, name, kind, tab and place in it, status, input, opened by"></ul>
     <p class="find-hint">↑ ↓ choose · Enter goes to the pane · Esc closes</p>
   </div>
-  <main id="layout" class="layout" aria-label="Terminal panes"></main>
+  <div class="work">
+    <aside id="sidebar" class="sidebar" aria-label="Pane list">
+      <div class="side-head">
+        <span class="side-title">Panes</span>
+        <span id="side-count" class="side-count"></span>
+        <button id="side-find" type="button" title="Search every tab by #ID, name, purpose, target, group or tab (Ctrl+Shift+F)" aria-controls="finder" aria-haspopup="dialog">Find panes</button>
+      </div>
+      <label class="side-mode">Group by
+        <select id="side-mode" aria-label="Group panes by">
+          <option value="kind">Kind</option>
+          <option value="group">Group</option>
+          <option value="creator">Opened by</option>
+        </select>
+      </label>
+      <ul id="side-tree" class="side-tree" role="tree" aria-label="Panes by kind"></ul>
+      <p id="side-empty" class="side-empty" hidden></p>
+    </aside>
+    <main id="layout" class="layout" aria-label="Terminal panes"></main>
+  </div>
   <div id="notices" class="notices" role="status" aria-live="polite"></div>
   <div id="auth" class="auth" hidden>
     <div>

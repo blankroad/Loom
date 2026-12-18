@@ -302,3 +302,22 @@ test('Ctrl+Shift+[ and ] switch tabs; plain brackets reach the terminal', () => 
   assert.equal(shortcut({ type: 'keydown', key: '[', code: 'BracketLeft', ctrlKey: true }), null);
   assert.equal(shortcut(key('BracketLeft', { altKey: true })), null);
 });
+
+test('Ctrl+Shift+B goes to the pane list, also from a terminal; IME composition and other modifiers are left alone', async () => {
+  const { SHORTCUT_HELP } = await import('../lib/keys.js');
+  const key = (extra = {}) => ({ type: 'keydown', key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, ...extra });
+  assert.deepEqual(shortcut(key()), { type: 'sidebar' });
+  assert.deepEqual(shortcut(key({ key: 'b', code: '' })), { type: 'sidebar' }, 'no code: by key');
+  assert.deepEqual(shortcut(key({ target: { className: 'xterm-helper-textarea' } })), { type: 'sidebar' }, 'from a focused terminal');
+  assert.equal(shortcut(key({ isComposing: true })), null);
+  assert.equal(shortcut(key({ keyCode: 229 })), null);
+  assert.equal(shortcut(key({ altKey: true })), null);
+  assert.equal(shortcut(key({ metaKey: true })), null);
+  assert.equal(shortcut(key({ shiftKey: false })), null, 'Ctrl+B reaches the terminal');
+  assert.equal(shortcut(key({ ctrlKey: false })), null);
+  assert.equal(shortcut(key({ type: 'keyup' })), null);
+  assert.ok(SHORTCUT_HELP.some(([keys, what]) => keys === 'Ctrl+Shift+B' && /pane list/.test(what)));
+  // The window listens in the capture phase, so the key arrives before xterm takes it.
+  const app = (await import('node:fs/promises')).readFile(new URL('../app.js', import.meta.url), 'utf8');
+  assert.match((await app).replace(/\r\n/g, '\n'), /window\.addEventListener\('keydown', event => \{\n\s+const action = shortcut\(event\);[\s\S]*?\}, true\);/);
+});
