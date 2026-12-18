@@ -12,7 +12,8 @@
 // the agent's own name. Request bodies never reach a command line except as a validated SSH
 // destination or UART path. The pane policy (strict or compat), reuse by purpose and group,
 // rename, show requests and tidy are the workspace's (src/workspace.mjs); GET /api/organization
-// tells a client which of them this server has.
+// tells a client which of them this server has, and which pane kinds it opens. A document pane's
+// text comes only from GET /api/panes/ID/doc?run=RUN, never from the static web paths.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
@@ -148,7 +149,12 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     }
     if (parts.length === 1 && parts[0] === 'tidy') {
       if (method !== 'POST') throw httpError(405, 'Use POST');
-      return send(res, 200, workspace.tidy(who, await body(req)));
+      const result = workspace.tidy(who, await body(req));
+      // An apply replies once the panes it closed have finished closing; a preview closes nothing
+      // and waits for nothing. Other closes in progress are not this request's.
+      const closed = (result.results ?? []).filter(entry => entry.result === 'closed').map(entry => entry.id);
+      if (closed.length) await workspace.closed(closed);
+      return send(res, 200, result);
     }
     if (parts.length === 1 && parts[0] === 'watch') {
       if (method !== 'PUT') throw httpError(405, 'Use PUT');
@@ -166,7 +172,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
         return send(res, 200, { pane: workspace.view(workspace.rename(id, who, await body(req))) });
       }
       if (method !== 'DELETE') throw httpError(405, 'Use DELETE or PATCH');
-      workspace.close(id, who);
+      await workspace.close(id, who); // listed no more at once; the reply waits for the transport to finish
       return send(res, 200, { ok: true });
     }
     if (action === 'output') {
@@ -188,6 +194,12 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       output.run = pane.run; // which pane run the cursor belongs to (loom search checks every page)
       if (ended() && output.cursor === pane.output.end) output.done = true;
       return send(res, 200, output);
+    }
+    if (action === 'doc') {
+      // A document pane's current text (JSON, no-store, nosniff). The query names the pane run only;
+      // the file is the one the pane was opened with.
+      if (method !== 'GET') throw httpError(405, 'Use GET');
+      return send(res, 200, workspace.docSnapshot(id, url.searchParams.get('run')));
     }
     if (method !== 'POST') throw httpError(405, 'Use POST');
     workspace.get(id); // 404 before reading the body

@@ -5,6 +5,8 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
+import { resolveDocRoot } from './transports/doc.mjs';
+
 export const DEFAULT_PORT = 4317;
 // Pane limits (src/workspace.mjs applies them).
 export const DEFAULT_MAX_PANES = 64;
@@ -76,6 +78,9 @@ export function serverConfig(env = process.env) {
     defaultShell: env.LOOM_DEFAULT_SHELL !== '0',
     // ETH panes record every packet here as pcapng (one file per pane).
     captureDir: env.LOOM_CAPTURE_DIR || join(homedir(), '.loom', 'captures'),
+    // Document panes open files only in this folder and below it when it is set (an absolute path to
+    // an existing folder, resolved once here); unset or empty: any folder.
+    docRoot: resolveDocRoot(env.LOOM_DOC_ROOT),
     sessionFile: resolve(sessionFile(env)),
     agentAddress: agentAddress(env),
   };

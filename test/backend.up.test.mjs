@@ -30,6 +30,8 @@ test('up: workspace environment decides whether an app bundle can be used', () =
   assert.equal(customWorkspace({ LOOM_SESSION_FILE: '/tmp/x/session.json' }), true);
   assert.equal(customWorkspace({ LOOM_AGENT_TOKEN: 'a'.repeat(32) }), false, 'a removed variable names no workspace');
   assert.equal(customWorkspace({ LOOM_CAPTURE_DIR: '/tmp/caps' }), true);
+  assert.equal(customWorkspace({ LOOM_DOC_ROOT: '/tmp/reports' }), true, 'a document folder is a server setting up passes on');
+  assert.equal(customWorkspace({ LOOM_DOC_ROOT: '' }), false);
 });
 
 test('up: the packaged app this CLI runs from is started first', () => {

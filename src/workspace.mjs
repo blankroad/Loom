@@ -27,11 +27,15 @@ import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs'
 import { checkSerialDevice, openUart, validateUart } from './transports/uart.mjs';
 import { openCan, validateCan } from './transports/can.mjs';
 import { openEth, validateEth } from './transports/eth.mjs';
+import { checkDocFile, docPathProblem, docRealPath, openDoc } from './transports/doc.mjs';
 
-export const KINDS = ['shell', 'ssh', 'uart', 'can', 'eth'];
+export const KINDS = ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'];
 // Capture panes display traffic and never take input.
 export const CAPTURE_KINDS = ['can', 'eth'];
+// Panes nobody types in: the capture panes and document panes (src/transports/doc.mjs).
+export const READ_ONLY_KINDS = [...CAPTURE_KINDS, 'doc'];
 function refuseCaptureInput(pane) {
+  if (pane.kind === 'doc') throw httpError(403, 'A document pane is read-only');
   if (CAPTURE_KINDS.includes(pane.kind)) throw httpError(403, pane.kind.toUpperCase() + ' capture is read-only');
 }
 export { DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES };
@@ -68,7 +72,7 @@ function agentName(value) {
 // An agent's purpose or name must say what the work is. A kind of pane or a vague word alone,
 // with or without a number ("shell", "uart2", "pane-3"), tells the user nothing on the screen.
 // The user's own names are not checked.
-export const GENERIC_NAME = /^(shell|ssh|uart|serial|can|eth|ethernet|terminal|term|pane|tab|console|session|tmp|temp|misc|default|new|main|agent|work|task)([-_.]?\d+)?$/;
+export const GENERIC_NAME = /^(shell|ssh|uart|serial|can|eth|ethernet|doc|document|terminal|term|pane|tab|console|session|tmp|temp|misc|default|new|main|agent|work|task)([-_.]?\d+)?$/;
 
 function genericName(name) {
   return refused(400, 'The name ' + JSON.stringify(name) + ' says what kind of pane it is, not what it is for. Name the task and '
@@ -124,6 +128,7 @@ export class Workspace {
   #watching = new Map(); // agent ID -> Set of pane IDs
   #keys = new Map(); // organized key -> pane
   #shown = new Map(); // agent ID -> time of its last show request
+  #closing = new Map(); // pane ID -> its close, while its transport has not finished
   #revealSeq = 0;
   // Pane IDs are never reused within one server, so this instance prefix plus the ID names one
   // pane run: a restarted server that hands out the same number gets a different run.
@@ -131,11 +136,13 @@ export class Workspace {
 
   constructor({
     retain, maxPanes = DEFAULT_MAX_PANES, maxAgentPanes, policy = 'strict', transports = {}, captureDir = null,
-    now = Date.now, platform = process.platform,
+    now = Date.now, platform = process.platform, docRoot = null,
   } = {}) {
     if (!POLICIES.includes(policy)) throw new Error('policy must be strict or compat');
     this.retain = retain;
     this.captureDir = captureDir;
+    // LOOM_DOC_ROOT as a real folder path (src/transports/doc.mjs resolveDocRoot), or null: any folder.
+    this.docRoot = docRoot;
     this.maxPanes = maxPanes ?? DEFAULT_MAX_PANES;
     this.maxAgentPanes = Math.min(maxAgentPanes ?? DEFAULT_MAX_AGENT_PANES, this.maxPanes);
     this.policy = policy;
@@ -153,12 +160,19 @@ export class Workspace {
       checkUartDevice: transports.checkUartDevice ?? checkSerialDevice,
       can: transports.can ?? openCan,
       eth: transports.eth ?? openEth,
+      doc: transports.doc ?? openDoc,
+      // { fs, timers, now } for the document watcher (tests); the defaults are real.
+      docOptions: transports.docOptions ?? {},
     };
   }
 
-  /** What GET /api/organization reports: the feature version, the policy and the limits. */
+  /**
+   * What GET /api/organization reports: the feature version, the policy, the limits, the pane
+   * kinds this server opens and the document folder (LOOM_DOC_ROOT's real path, or null).
+   */
   organization() {
-    return { version: ORGANIZATION_VERSION, policy: this.policy, maxAgentPanes: this.maxAgentPanes, maxPanes: this.maxPanes };
+    return { version: ORGANIZATION_VERSION, policy: this.policy, maxAgentPanes: this.maxAgentPanes, maxPanes: this.maxPanes,
+      kinds: [...KINDS], docRoot: this.docRoot };
   }
 
   list() {
@@ -190,7 +204,20 @@ export class Workspace {
         ...(pane.eth.decodeAs.length ? { decodeAs: pane.eth.decodeAs } : {}),
         ...(pane.eth.capture ? { capture: pane.eth.capture } : {}),
       } : {}),
+      // The document's real path, name, format and state; never its text (GET /api/panes/ID/doc).
+      ...(pane.kind === 'doc' ? { doc: pane.session?.view?.() ?? null } : {}),
     };
+  }
+
+  /**
+   * The current document of pane `id` in run `run`: { run, version, format, state, stale, readAt,
+   * text }. 404 for a pane that is not a document, 409 for another run.
+   */
+  docSnapshot(id, run) {
+    const pane = this.get(id);
+    if (pane.kind !== 'doc' || !pane.session) throw httpError(404, 'Pane ' + id + ' is not a document pane');
+    this.#current(id, run);
+    return { run: pane.run, ...pane.session.snapshot() };
   }
 
   get(id) {
@@ -212,7 +239,7 @@ export class Workspace {
    * key cannot both create a pane.
    */
   acquire({ kind, target, baudRate, cols, rows, group, filter, display, decodeAs, name } = {}, createdBy) {
-    if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh, uart, can or eth');
+    if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh, uart, can, eth or doc');
     group = normalizeGroup(group);
     const agent = createdBy !== 'human';
     const named = name !== undefined && name !== null;
@@ -256,6 +283,10 @@ export class Workspace {
     } else if (kind === 'can') {
       target = validateCan(target);
       title = target === 'sim' ? 'Simulation' : target;
+    } else if (kind === 'doc') {
+      // Only the text here; the file is checked (checkDocFile) for a new pane or a reuse by another path.
+      const problem = docPathProblem(target, this.platform);
+      if (problem) throw refused(400, problem.message, problem.reason);
     } else {
       const spec = validateEth({ target, filter, display, decodeAs });
       ({ target, filter } = spec);
@@ -263,11 +294,30 @@ export class Workspace {
       const source = target === 'sim' ? 'Ethernet simulation' : spec.file ? spec.file.split(/[\\/]/).pop() : target;
       title = [source, filter, spec.display && 'Y: ' + spec.display].filter(Boolean).join(' · ');
     }
-    // What makes two opens the same connection: never the size or the recording path.
-    const spec = JSON.stringify([kind, kind === 'uart' ? uartTargetKey(target, this.platform) : target ?? null, kind === 'uart' ? baudRate : null,
-      filter ?? null, eth?.display ?? null, eth?.decodeAs ?? []]);
+    // What makes two opens the same connection: never the size or the recording path. A document
+    // is its real path, known once the file is checked.
+    const specOf = value => JSON.stringify([kind, kind === 'uart' ? uartTargetKey(value, this.platform) : value ?? null,
+      kind === 'uart' ? baudRate : null, filter ?? null, eth?.display ?? null, eth?.decodeAs ?? []]);
+    let doc = null; // the checked document: { real, fileName, format, size }
+    const syncFs = this.transports.docOptions.syncFs ? { fs: this.transports.docOptions.syncFs } : {};
+    const checkDoc = () => {
+      doc ??= checkDocFile(target, { root: this.docRoot, platform: this.platform, ...syncFs });
+      return doc;
+    };
+    let spec = kind === 'doc' ? null : specOf(target);
     const key = purpose === null ? null : JSON.stringify([createdBy, group, purpose]);
     const existing = key === null ? null : this.#keys.get(key);
+    if (existing && kind === 'doc') {
+      // The real path the pane holds needs no file access. Any other path (a link, a relative or
+      // another spelling) is resolved now: it is the same document only if it leads to that real
+      // file today, so a link moved to another file is another connection. Only the real path is
+      // compared: the pane's file may have changed since (grown past the open limit, say), which
+      // the pane shows as its state; the full open check is for a new pane.
+      if (existing.kind !== 'doc') spec = specOf(target);
+      else if (existing.target === target) spec = existing.spec;
+      else if (!ended(existing)) spec = specOf(docRealPath(target, { platform: this.platform, ...syncFs }));
+      else spec = specOf(target);
+    }
     // Messages name the group as data, never inside a command to paste: a shell would expand a
     // `$` or backquote in it. The agent repeats the --group it gave.
     if (existing) {
@@ -304,6 +354,13 @@ export class Workspace {
       }
     }
     if (kind === 'uart' && (this.transports.uartOptions.checkDevice ?? true)) this.transports.checkUartDevice(target);
+    if (kind === 'doc') {
+      // A file that fails the check opens no pane (400 with a doc_* reason).
+      const { real, fileName } = checkDoc();
+      target = real;
+      title = fileName;
+      spec = specOf(real);
+    }
     const pane = {
       id: this.#nextId, run: this.#instance + '-' + this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
       output: new OutputBuffer(this.retain), ownership: new Ownership(), session: null, cols, rows,
@@ -339,6 +396,9 @@ export class Workspace {
         pane.session = this.transports.uart({ target, baudRate }, events, this.transports.uartOptions);
       } else if (kind === 'can') {
         pane.session = this.transports.can({ target }, events);
+      } else if (kind === 'doc') {
+        pane.session = this.transports.doc({ path: target, format: doc.format, root: this.docRoot }, events,
+          { platform: this.platform, ...this.transports.docOptions });
       } else if (kind === 'eth') {
         const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
         const recordPath = !eth.capture && this.captureDir ? join(this.captureDir, stamp + '-pane' + pane.id + '.pcapng') : null;
@@ -430,8 +490,9 @@ export class Workspace {
     if (pane.ownership.dirty) keep.push('dirty');
     if (pane.nameBy === 'human' && pane.name !== null) keep.push('name_locked');
     if (pane.status === 'starting') keep.push('starting');
-    else if (pane.status === 'running' && pane.kind !== 'shell') keep.push('live_connection');
-    const candidate = ended(pane) ? pane.status : pane.status === 'running' && pane.kind === 'shell' ? 'idle_shell' : null;
+    else if (pane.status === 'running' && pane.kind !== 'shell' && pane.kind !== 'doc') keep.push('live_connection');
+    const idle = { shell: 'idle_shell', doc: 'idle_doc' }[pane.kind];
+    const candidate = ended(pane) ? pane.status : pane.status === 'running' && idle ? idle : null;
     return { keep, candidate };
   }
 
@@ -440,8 +501,8 @@ export class Workspace {
    * { group, candidates, kept }, each { id, run, kind, status, title, name, purpose, reason },
    * and nothing is closed. With `apply` ([{ id, run }, …]) each entry is checked again now and
    * closed only if it is still a candidate in that run: { group, results: [{ id, run, result:
-   * 'closed' | 'kept' | 'gone', reason }] }. Candidates are the agent's exited or failed panes
-   * and its running shells; a pane is kept while anyone holds its input, another agent watches
+   * 'closed' | 'kept' | 'gone', reason }] }. Candidates are the agent's exited or failed panes,
+   * its running shells (idle_shell) and its document panes (idle_doc); a pane is kept while anyone holds its input, another agent watches
    * it, the user typed in it, the user named it, it is starting, or it is a live SSH, UART, CAN
    * or ETH connection.
    */
@@ -546,7 +607,9 @@ export class Workspace {
   }
 
   // The user closes any pane. An agent closes only a pane it opened, and only while no
-  // other principal holds its input; the check and the close happen in one step.
+  // other principal holds its input; the check and the close happen in one step. The pane leaves
+  // the list, its key and every watch list at once; the returned promise resolves when its
+  // transport has finished closing (a document pane: the read in progress let go of its file).
   close(id, principal = 'human') {
     const pane = this.get(id);
     if (principal !== 'human') {
@@ -561,7 +624,19 @@ export class Workspace {
     if (pane.key !== null && this.#keys.get(pane.key) === pane) this.#keys.delete(pane.key);
     for (const ids of this.#watching.values()) ids.delete(id);
     pane.output.wakeAll();
-    pane.session?.close();
+    const closing = Promise.resolve(pane.session?.close()).then(() => {}, () => {});
+    this.#closing.set(id, closing);
+    closing.then(() => { if (this.#closing.get(id) === closing) this.#closing.delete(id); });
+    return closing;
+  }
+
+  /**
+   * Resolves when the closes started so far have finished (see close): of the panes `ids` only,
+   * or of every pane. A pane that is not closing resolves at once.
+   */
+  closed(ids = null) {
+    const waits = ids === null ? [...this.#closing.values()] : ids.map(id => this.#closing.get(id)).filter(Boolean);
+    return Promise.all(waits).then(() => {});
   }
 
   // Replace one agent's observation set. Other agents' sets are untouched.
@@ -573,7 +648,9 @@ export class Workspace {
     else this.#watching.delete(agent);
   }
 
+  /** Close every pane at once; resolves when all of them (and earlier closes) have finished. */
   closeAll() {
     for (const id of [...this.#panes.keys()]) this.close(id);
+    return this.closed();
   }
 }

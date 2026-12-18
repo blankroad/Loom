@@ -14,10 +14,11 @@ import { createApp } from './app.mjs';
 import { HOST, removeSession, serverConfig, writeSession } from './config.mjs';
 import { Workspace } from './workspace.mjs';
 
-export async function startServer(env = process.env, { log = console.log } = {}) {
+// `transports` (tests) replaces workspace transports, as in new Workspace({ transports }).
+export async function startServer(env = process.env, { log = console.log, transports } = {}) {
   const config = serverConfig(env);
   const workspace = new Workspace({ retain: config.retain, maxPanes: config.maxPanes, maxAgentPanes: config.maxAgentPanes,
-    policy: config.agentPolicy, captureDir: config.captureDir });
+    policy: config.agentPolicy, captureDir: config.captureDir, docRoot: config.docRoot, ...(transports ? { transports } : {}) });
   const { server, agentServer } = createApp({ workspace, tokens: config.tokens, port: config.port });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -45,10 +46,12 @@ export async function startServer(env = process.env, { log = console.log } = {})
   let stopping;
   function stop() {
     stopping ??= new Promise(resolve => {
-      workspace.closeAll();
+      // Resolves once every pane has finished closing (a document read in progress let go of its file).
+      const panes = workspace.closeAll();
       try { removeSession(config.sessionFile, session); } catch { /* left for the next start to replace */ }
-      let open = 2;
+      let open = 3;
       const closed = () => { if (--open === 0) resolve(); };
+      panes.then(closed);
       agent.close(closed);
       server.close(closed);
       server.closeAllConnections?.();

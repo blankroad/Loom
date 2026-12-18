@@ -54,6 +54,7 @@ An agent names itself with `LOOM_AGENT=<name>` (1 to 32 characters of `a-z`, `0-
 | `LOOM_MAX_PANES` | server | Panes open at once, for everyone (1–1024, default 64) |
 | `LOOM_AGENT_POLICY` | server | `strict` (default): every agent open needs `LOOM_AGENT`, `--name` and a group. `compat`: unnamed agent opens work as before. Anything else stops the server at start |
 | `LOOM_MAX_AGENT_PANES` | server | Panes one agent may keep, exited ones included (1 to `LOOM_MAX_PANES`, default 8 or `LOOM_MAX_PANES` if lower) |
+| `LOOM_DOC_ROOT` | server | Document panes open only files in this folder and its subfolders (an absolute path to an existing folder; anything else stops the server at start). Unset: any folder |
 
 An empty value is the same as unset. `up` passes the server settings to a Loom it starts. With any of them set, on macOS it starts `node desktop/main.mjs` instead of the app bundle.
 
@@ -188,6 +189,21 @@ loom eth list ./bench.pcapng
 ```
 
 The `eth` commands decode in the CLI process and accept a pane ID or a pcap or pcapng file. A file needs no running server, so the same analysis works without Wireshark. The ETH pane does not send packets or change the interface. Run send or diagnostic tools in a visible shell pane, and watch the result in the ETH pane.
+
+### Show an agent's report
+
+An agent that writes a Markdown or HTML report (a build summary, a test result table, a log analysis) opens it as a read-only document pane, and the pane follows the file:
+
+```sh
+mkdir -p reports
+printf '# fw build\n\n| step | result |\n|---|---|\n| unit test | FAIL (2) |\n' > reports/.fw-report.md.tmp
+mv reports/.fw-report.md.tmp reports/fw-report.md     # write a temporary file, then rename it
+ID=$(loom open doc reports/fw-report.md --name test-report --group fw)
+loom show $ID
+loom list --kind doc --details                        # … doc:ok v1
+```
+
+The file must be `.md`, `.markdown`, `.html` or `.htm` (checked on the real file after links), a regular file and at most 1 MiB. A relative path is resolved from the CLI's directory. Saving the file again, best as a temporary file in the same folder renamed over it, updates the same pane within about a second. A deleted, unreadable or oversized file keeps the last good content, marked stale; a folder or another kind of file in its place clears it. Set `LOOM_DOC_ROOT` on the server to allow documents only from one folder and its subfolders. The pane takes no input. Its output carries one `[loom] doc vN STATE BYTES bytes` line per version, and `GET /api/panes/ID/doc?run=RUN` returns the text. The server never runs or parses the document. Details: [doc.md](.agents/skills/loom/references/doc.md).
 
 ### Notify an agent when a job finishes
 
