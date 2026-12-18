@@ -468,7 +468,10 @@ function gatedFs() {
   return control;
 }
 
-test('3 a read that finishes after the file was replaced does not publish the old content', async context => {
+test('3 a read that finishes after the file was replaced does not publish the old content', {
+  // Windows refuses to rename over a file that is open (EPERM), so this race cannot happen there.
+  skip: process.platform === 'win32' && 'Windows does not rename over an open file',
+}, async context => {
   const control = gatedFs();
   const { ws, timers, tick } = docWorkspace({ fs: control.fs });
   const dir = scratchDir(context, 'loom-doc-');

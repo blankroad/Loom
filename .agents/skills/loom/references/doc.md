@@ -63,7 +63,7 @@ Reuse compares real files: the real path the pane shows (`path` in `list --json`
 
 The pane checks the file about once a second. When its size, times or identity change, it waits 150 ms for them to hold still, then reads it. It also reads it again every 30 checks, in case a change kept the size and the times. A read whose open file or path shows another file, size, kind, modification or change time afterwards is dropped and retried.
 
-So write the next version to a temporary file **in the same folder** and rename it over the report (`mv`, `os.replace`, `fs.renameSync`). A rename is atomic, so the pane never shows half a file. Writing in place also works, but the pane can read a file that is still being written if the writer pauses for longer than 150 ms.
+So write the next version to a temporary file **in the same folder** and rename it over the report (`mv`, `os.replace`, `fs.renameSync`). A rename is atomic, so the pane never shows half a file. Writing in place also works, but the pane can read a file that is still being written if the writer pauses for longer than 150 ms. On Windows a rename over the report can fail with `EPERM` (or `EBUSY`) for the few milliseconds the pane is reading it; retry the rename after a short pause.
 
 Saving the same content again changes nothing. A new version comes only with new content or a new state.
 

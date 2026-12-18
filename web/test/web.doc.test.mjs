@@ -13,7 +13,8 @@ import * as F from '../lib/find.js';
 import * as M from '../lib/markdown.js';
 import * as R from '../lib/reveal.js';
 
-const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
+// Windows checkouts can turn line ends into CRLF; the source checks below match LF.
+const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const REPORT_MD = read('../../test/fixtures/doc/report.md');
 const REPORT_HTML = read('../../test/fixtures/doc/report.html');
 const CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">`;
