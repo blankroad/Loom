@@ -45,6 +45,25 @@ export function placeSubmenu(rect, size, viewport) {
   return { left: clamp(x, size.width, viewport.width), top: clamp(rect.top - MARGIN, size.height, viewport.height) };
 }
 
+/** Name an element as a menu's place for assistive technology; whoever opens the menu keeps aria-expanded. */
+export function hasMenu(node) {
+  node.setAttribute('aria-haspopup', 'menu');
+  node.setAttribute('aria-expanded', 'false');
+  return node;
+}
+
+/**
+ * The page's selection as seen from `root`: { range, text } when it begins and ends in there,
+ * { crosses: true } when it goes on outside, {} when nothing in there is selected.
+ */
+export function selectionIn(root) {
+  const selection = window.getSelection?.();
+  if (!selection?.rangeCount || selection.isCollapsed) return {};
+  const range = selection.getRangeAt(0);
+  if (root.contains(range.startContainer) && root.contains(range.endContainer)) return { range, text: String(selection) };
+  return range.intersectsNode(root) ? { crosses: true } : {};
+}
+
 let menus = 0;
 
 /**

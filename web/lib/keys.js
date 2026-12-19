@@ -24,10 +24,10 @@ export const SHORTCUT_HELP = [
   ['Ctrl+Shift+B', 'go to the pane list (again: back to the pane)'],
   ['Arrow keys in the pane list', 'move; → ← open and close a group; Enter goes to the pane'],
   ['Arrow keys on tabs', 'switch tab (Enter goes to its pane)'],
-  ['Right-click', 'actions for a terminal, pane header, ended strip, tab (close its finished agent panes) or pane list row'],
+  ['Right-click', 'actions for a terminal, capture, log line, document, pane header, ended strip, tab (close its finished agent panes), or pane list or finder row'],
   ['Context menu key', 'the same menu for what has the focus'],
-  ['Shift+F10', 'the same, outside a terminal (in one it goes to the shell)'],
-  ['Shift+right-click', 'the browser\'s own menu'],
+  ['Shift+F10', 'the same, outside a terminal or capture (in a terminal it goes to the shell)'],
+  ['Shift+right-click', 'the browser\'s own menu (inside an HTML document any right-click opens it)'],
   ['Ctrl+Shift+C / V', 'copy / paste in terminal'],
 ];
 

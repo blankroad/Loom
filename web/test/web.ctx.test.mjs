@@ -132,7 +132,7 @@ test('Shift and a secondary click, and fields being edited, keep the browser\'s 
   assert.equal(h.key('ContextMenu').defaultPrevented, false);
   h.pane(3).cancelRelease();
   for (const id of ['find-query', 'kind', 'side-mode']) assert.equal(h.doc.querySelector('#' + id).rightClick().defaultPrevented, false, id);
-  assert.equal(body(h, 6).rightClick().defaultPrevented, false, 'a capture body waits for M2');
+  assert.equal(body(h, 6).rightClick(5, 5, { shiftKey: true }).defaultPrevented, false, 'a capture too');
   assert.equal(h.menus().length, 0);
 });
 
@@ -1194,11 +1194,631 @@ test('fix 2-2: a pane row says whether its menu is open, also when the list is d
   assert.ok(h.doc.activeElement === groupNode(h, 'k:shell'));
 });
 
+// ---- M2: captures, the full log, documents ----
+
+const docPane = (id, extra = {}) => pane({ id, run: 'run-' + id, kind: 'doc', name: 'report', doc: { path: '/tmp/out/report.md', fileName: 'report.md', version: 1 }, ...extra });
+const INPUT_ITEMS = ['paste', 'take', 'release', 'share', 'lock'];
+const T0 = new Date(2026, 11, 19, 14, 2, 3, 45).getTime();
+/** Put lines in a pane's retained log, one millisecond apart from T0. */
+const fill = (h, id, lines) => lines.forEach((line, at) => h.pane(id).store.append(line + '\n', T0 + at));
+const shownRows = h => h.pane(6).logView.rows.querySelectorAll('.lv-row').map(node => node.querySelector('span').textContent);
+const optionNode = (h, id) => h.doc.querySelector('#find-results').children.find(node => node.dataset.pane === String(id));
+
+test('capture: the menu of its screen by click and context key, no input command, and Shift+F10 stays the terminal\'s', async t => {
+  for (const kind of ['can', 'eth']) {
+    await t.test(kind, async t => {
+      const h = await windowHarness(t, [pane({ id: 6, run: 'run-6', kind })]);
+      const emitted = [];
+      const { emit } = h.term(6);
+      h.term(6).emit = data => { emitted.push(data); emit(data); };
+      body(h, 6).focus();
+      for (const open of [() => body(h, 6).rightClick(), () => h.key('ContextMenu')]) {
+        assert.equal(open().defaultPrevented, true);
+        assert.equal(h.menu().getAttribute('aria-label'), 'Pane 6 capture actions');
+        for (const id of INPUT_ITEMS) assert.equal(h.item(id), null, id);
+        h.key('Escape');
+        assert.equal(h.doc.activeElement, body(h, 6));
+      }
+      h.key('F10', { shiftKey: true });
+      assert.equal(body(h, 6).fire('contextmenu').defaultPrevented, false);
+      assert.equal(h.menus().length, 0);
+      assert.deepEqual(emitted, ['\x1b[21;2~']);
+      nothingSent(h);
+    });
+  }
+});
+
+test('capture: the selection filters the retained log; Clear screen empties the screen only', async t => {
+  const h = await windowHarness(t, [pane({ id: 6, run: 'run-6', kind: 'can' })]);
+  const view = h.pane(6);
+  fill(h, 6, ['7E0 [8] 02 10 03', '7E8 [8] 06 50 03', '7E0 [8] 02 3E 00']);
+  h.term(6).word = '7e0 [8]';
+  body(h, 6).rightClick();
+  choose(h, 'filterLog');
+  assert.equal(view.logView.visible, true);
+  assert.equal(h.doc.activeElement, view.logView.scroller);
+  assert.equal(view.logView.filter.value, '7e0 [8]');
+  h.drawLog(6);
+  assert.deepEqual(shownRows(h), ['7E0 [8] 02 10 03', '7E0 [8] 02 3E 00']);
+  assert.equal(view.logView.count.textContent, '2 / 3 lines');
+  view.toggleLog(false);
+  h.term(6).word = 'one\ntwo';
+  body(h, 6).rightClick();
+  assert.deepEqual([h.off('copy'), h.off('filterLog')], [false, true]);
+  const before = [view.store.length, view.store.rawText()];
+  choose(h, 'clear');
+  await h.tick();
+  assert.ok(h.term(6).calls.includes('clear'));
+  assert.deepEqual([view.store.length, view.store.rawText()], before);
+  nothingSent(h);
+});
+
+test('log: Copy line is the line that was under the pointer, with its time, whatever the log did since', async t => {
+  const h = await windowHarness(t, [pane({ id: 6, run: 'run-6', kind: 'eth' })]);
+  const { store, logView } = h.pane(6);
+  fill(h, 6, Array.from({ length: 300 }, (_, n) => `line ${n}`));
+  const copy = async (row, id) => { row.querySelector('span').rightClick(); choose(h, id); await settle(); return h.clipboard.written.at(-1); };
+  let rows = h.drawLog(6);
+  assert.equal(await copy(rows[2], 'copyLine'), 'line 2');
+  assert.equal(await copy(h.drawLog(6)[2], 'copyTimed'), '14:02:03.047  line 2');
+  // Scrolled: the second row drawn is another line now.
+  rows = h.drawLog(6, { top: 17 * 200 });
+  assert.notEqual(rows[2].querySelector('span').textContent, 'line 2');
+  assert.equal(await copy(rows[2], 'copyLine'), rows[2].querySelector('span').textContent);
+  // Times hidden: the time is still the line's.
+  logView.stamps.checked = false;
+  logView.stamps.fire('change');
+  rows = h.drawLog(6, { top: 0 });
+  assert.equal(rows[0].querySelector('time'), null);
+  assert.equal(await copy(rows[1], 'copyTimed'), '14:02:03.046  line 1');
+  // Filtered, then dropped from the log and drawn again while the menu is open.
+  logView.setFilter('line 29');
+  rows = h.drawLog(6);
+  assert.equal(rows[1].textContent, 'line 290');
+  rows[1].rightClick();
+  store.limits.maxLines = 1;
+  store.append('drops everything so far\n', T0);
+  store.append('newest line 29\n', T0);
+  assert.equal(store.length, 1);
+  logView.paint();
+  assert.equal(logView.rows.querySelectorAll('.lv-row').length, 1);
+  choose(h, 'copyTimed');
+  await settle();
+  assert.equal(h.clipboard.written.at(-1), '14:02:03.335  line 290');
+  // A gap keeps the marks it is shown with.
+  logView.setFilter('');
+  store.limits.maxLines = 100;
+  store.gap('output skipped', T0);
+  rows = h.drawLog(6);
+  assert.equal(await copy(rows.at(-1), 'copyTimed'), '14:02:03.045  — output skipped —');
+  assert.equal(await copy(h.drawLog(6).at(-1), 'copyLine'), '— output skipped —');
+  nothingSent(h);
+});
+
+test('log: another filter with as many results is drawn', async t => {
+  const h = await windowHarness(t, [pane({ id: 6, run: 'run-6', kind: 'can' })]);
+  const { logView } = h.pane(6);
+  fill(h, 6, ['alpha', 'beta']);
+  for (const [word, use] of [['alpha', text => logView.setFilter(text)], ['beta', text => logView.setFilter(text)], ['alpha', text => { logView.filter.value = text; logView.filter.fire('input'); }]]) {
+    use(word);
+    h.drawLog(6);
+    assert.deepEqual(shownRows(h), [word]);
+  }
+});
+
+test('log: a selection inside it is copied as shown and searched for without the times; one that goes beyond is not offered', async t => {
+  const h = await windowHarness(t, [pane({ id: 6, run: 'run-6', kind: 'uart' }), pane({ id: 4, run: 'run-4' })]);
+  fill(h, 6, ['boot ok', 'temp 21', 'temp 22', 'done']);
+  fill(h, 4, ['other']);
+  const other = h.drawLog(4)[0];
+  const rows = h.drawLog(6);
+  const word = at => rows[at].querySelector('span');
+  const time = at => rows[at].querySelector('time');
+  const { scroller, filter } = h.pane(6).logView;
+  h.selection.select([time(1), 0], [word(1), 4]);
+  word(1).rightClick();
+  choose(h, 'copy');
+  await settle();
+  assert.equal(h.clipboard.written.at(-1), '14:02:03.046  temp');
+  h.selection.select([word(1), 5], [word(2), 4]);
+  word(1).rightClick();
+  assert.equal(h.off('filterLog'), true, 'two lines');
+  choose(h, 'copy');
+  await settle();
+  assert.equal(h.clipboard.written.at(-1), '21\n14:02:03.047  temp');
+  // To the very start of the next line, as a triple click leaves it: one line.
+  h.selection.select([word(1), 0], [time(2), 0]);
+  word(1).rightClick();
+  assert.equal(h.off('filterLog'), false);
+  h.key('Escape');
+  h.selection.select([time(1), 0], [word(1), 4]);
+  scroller.rightClick();
+  assert.equal(h.item('copyLine'), null, 'no line under the pointer');
+  choose(h, 'filterLog');
+  assert.equal(filter.value, 'temp');
+  assert.equal(h.doc.activeElement, scroller);
+  // From this log into another pane, either way round.
+  const [first, second] = h.doc.body.querySelectorAll('.lv-row').indexOf(other) < h.doc.body.querySelectorAll('.lv-row').indexOf(rows[0]) ? [other, rows[0]] : [rows[0], other];
+  h.selection.select([first.querySelector('span'), 0], [second.querySelector('span'), 2]);
+  for (const node of [rows[0], other]) {
+    node.rightClick();
+    assert.deepEqual([h.off('copy'), h.off('filterLog'), h.off('copyLine')], [true, true, false]);
+    h.item('copy').press();
+    h.key('Escape');
+  }
+  await settle();
+  assert.equal(h.clipboard.written.length, 2);
+  nothingSent(h);
+});
+
+test('log: times, latest, save and the filter stay with its bar, and the way back with the header; the menu repeats none', async t => {
+  const h = await windowHarness(t, [pane({ id: 6, run: 'run-6', kind: 'can' })]);
+  const { logView, logBtn } = h.pane(6);
+  fill(h, 6, ['alpha', 'beta']);
+  const saved = [];
+  t.mock.method(URL, 'createObjectURL', blob => { saved.push(blob); return 'blob:test'; });
+  t.mock.method(URL, 'revokeObjectURL', () => {});
+  // With a filter on, not at the end: where each of the six items was offered.
+  logView.setFilter('alpha');
+  h.drawLog(6)[0].rightClick();
+  assert.deepEqual(h.items().map(node => node.dataset.item), ['copyLine', 'copyTimed', 'copy', 'filterLog']);
+  h.key('Escape');
+  for (const node of [logView.bar, logView.filter, logView.stamps, logView.tail, logView.saveText, logView.saveRaw]) {
+    assert.equal(node.rightClick().defaultPrevented, false, 'the bar keeps the browser\'s menu');
+    assert.equal(h.menus().length, 0);
+  }
+  logView.filter.value = '';
+  logView.filter.fire('input');
+  h.drawLog(6);
+  assert.deepEqual(shownRows(h), ['alpha', 'beta']);
+  for (const on of [false, true]) {
+    logView.stamps.checked = on;
+    logView.stamps.fire('change');
+    assert.equal(h.drawLog(6)[0].querySelector('time') !== null, on);
+  }
+  assert.equal(logView.follow, false);
+  logView.tail.press();
+  assert.equal(logView.follow, true);
+  assert.equal(h.doc.activeElement, logView.scroller);
+  logView.saveText.press();
+  logView.saveRaw.press();
+  assert.deepEqual(await Promise.all(saved.map(blob => blob.text())), [logView.store.toText({ timestamps: true }), logView.store.rawText()]);
+  logBtn.press();
+  assert.equal(logView.visible, false);
+  nothingSent(h);
+});
+
+const REPORT = 'Intro words\n\n[site](https://example.com/a) and [local](http://127.0.0.1/x) and [js](javascript:alert(1))\n\n```sh\nmake flash\n```\n\nplain `code`';
+
+test('document: link, code and selection are those of the Markdown shown; nothing types', async t => {
+  const h = await windowHarness(t, [docPane(6)]);
+  const { docView } = h.pane(6);
+  h.showDoc(6, REPORT);
+  const { body: page } = docView;
+  const all = tag => docView.mdRoot.querySelectorAll(tag);
+  assert.equal(all('a').length, 1, 'only the allowed address is a link');
+  const clicks = [];
+  all('a')[0].addEventListener('click', event => clicks.push(event.target.getAttribute('href')));
+  all('a')[0].rightClick();
+  assert.equal(h.menu().getAttribute('aria-label'), 'Pane 6 document actions');
+  choose(h, 'copyLink');
+  await settle();
+  assert.deepEqual(h.clipboard.written, ['https://example.com/a']);
+  all('a')[0].rightClick();
+  choose(h, 'openLink');
+  assert.deepEqual(clicks, ['https://example.com/a']);
+  for (const blocked of all('.md-link').slice(1)) {
+    blocked.rightClick();
+    assert.equal(h.item('openLink'), null, blocked.textContent);
+    assert.equal(h.item('copyLink'), null);
+    h.key('Escape');
+  }
+  all('pre')[0].firstElementChild.rightClick();
+  choose(h, 'copyCode');
+  await settle();
+  assert.equal(h.clipboard.written.at(-1), 'make flash');
+  for (const other of ['.md-lang', 'p']) {
+    all(other).at(-1).rightClick();
+    assert.equal(h.item('copyCode'), null, other);
+    assert.equal(h.item('copyPath'), null, 'by pointer the path is the strip\'s');
+    for (const id of [...INPUT_ITEMS, 'clear']) assert.equal(h.item(id), null, id);
+    h.key('Escape');
+  }
+  h.selection.select([all('p')[0], 0], [all('p')[0], 5], 'Intro');
+  page.rightClick();
+  h.selection.removeAllRanges();
+  choose(h, 'copy');
+  await settle();
+  assert.equal(h.clipboard.written.at(-1), 'Intro', 'as it was when the menu opened');
+  h.selection.select([docView.parts.file, 0], [all('p')[0], 5], 'report.md … Intro');
+  page.rightClick();
+  assert.equal(h.off('copy'), true);
+  choose(h, 'selectAll');
+  assert.equal(h.selection.range.startContainer, docView.mdRoot);
+  page.rightClick();
+  choose(h, 'log');
+  assert.equal(h.pane(6).logView.visible, true);
+  nothingSent(h);
+});
+
+test('document: by keyboard, the page has the strip\'s items too; a focused link and a selected code block are its own', async t => {
+  const h = await windowHarness(t, [docPane(6)]);
+  const { docView } = h.pane(6);
+  h.showDoc(6, REPORT);
+  for (const [key, init] of [['ContextMenu', {}], ['F10', { shiftKey: true }]]) {
+    h.selection.removeAllRanges();
+    docView.body.focus();
+    h.key(key, init);
+    assert.deepEqual(h.items().map(node => node.dataset.item), ['copy', 'selectAll', 'copyPath', 'copyFile', 'log'], key);
+    h.key('Escape');
+    assert.equal(h.doc.activeElement, docView.body);
+    const code = docView.mdRoot.querySelector('pre').firstElementChild;
+    h.selection.select([code, 0], [code, 4], 'make');
+    h.key(key, init);
+    assert.ok(h.item('copyCode'), key);
+    h.key('Escape');
+    const link = docView.mdRoot.querySelector('a');
+    link.focus();
+    h.key(key, init);
+    assert.ok(h.item('openLink'), key);
+    h.key('Escape');
+    assert.equal(h.doc.activeElement, link, key);
+  }
+});
+
+test('document: a link that a newer version replaced is not opened', async t => {
+  const h = await windowHarness(t, [docPane(6)]);
+  h.showDoc(6, REPORT);
+  const { docView } = h.pane(6);
+  const old = docView.mdRoot.querySelector('a');
+  let clicks = 0;
+  old.addEventListener('click', () => clicks++);
+  old.rightClick();
+  h.showDoc(6, REPORT + '\n\nmore');
+  docView.mdRoot.querySelector('a').addEventListener('click', () => clicks++);
+  choose(h, 'openLink');
+  assert.equal(clicks, 0);
+  assert.match(h.notes().at(-1), /Pane #6: the document changed; the link was not opened/);
+});
+
+test('document: the strip, an empty or failed one and an HTML one give the path and name as shown', async t => {
+  const name = 'a\u202Eb.md';
+  const shown = 'a⟨U+202E⟩b.md';
+  for (const [what, text, extra] of [['empty', '', {}], ['missing', '', { state: 'missing' }], ['denied', '', { state: 'denied' }], ['html', '<p>hi', { format: 'html' }]]) {
+    await t.test(what, async t => {
+      const h = await windowHarness(t, [docPane(6, { doc: { path: '/tmp/' + name, fileName: name, version: 1 } })]);
+      const { docView } = h.pane(6);
+      h.showDoc(6, text, extra);
+      const places = [docView.parts.path, docView.parts.file, docView.strip, ...(what === 'html' ? [] : [docView.empty, docView.body])];
+      for (const place of places) {
+        place.rightClick();
+        assert.deepEqual(h.items().map(node => node.dataset.item), ['copyPath', 'copyFile', 'log']);
+        h.key('Escape');
+      }
+      docView.body.focus();
+      h.key('ContextMenu');
+      choose(h, 'copyPath');
+      docView.body.focus();
+      h.key('F10', { shiftKey: true });
+      choose(h, 'copyFile');
+      await settle();
+      assert.deepEqual(h.clipboard.written, ['/tmp/' + shown, shown]);
+      if (what === 'html') {
+        assert.equal(docView.frame.getAttribute('sandbox'), '');
+        assert.equal(docView.frame.rightClick().defaultPrevented, false, 'the frame is the browser\'s');
+        assert.equal(h.menus().length, 0);
+      }
+      nothingSent(h);
+    });
+  }
+});
+
+// ---- M2: the finder, and where there is no menu ----
+
+test('finder: the row under the pointer, else the selected one; its items are the pane list\'s', async t => {
+  const h = await windowHarness(t, [pane(), agentPane(5, { group: 'lab' }), pane({ id: 7, run: 'run-7' })]);
+  const results = h.doc.querySelector('#find-results');
+  rowNode(h, 5).rightClick();
+  const list = h.labels();
+  h.key('Escape');
+  h.ws.openFinder();
+  const query = h.doc.querySelector('#find-query');
+  assert.equal(h.ws.finder.shown[h.ws.finder.selected].id, 3);
+  optionNode(h, 5).firstElementChild.rightClick();
+  assert.equal(h.menu().getAttribute('aria-label'), 'Pane 5 actions', 'not the selected row');
+  assert.deepEqual(h.labels(), list);
+  assert.equal(query.getAttribute('aria-activedescendant'), 'find-option-3');
+  h.item('lock').fire('pointerdown');
+  assert.ok(h.ws.finder, 'a press in the menu is not outside the finder');
+  choose(h, 'lock');
+  await settle();
+  assert.deepEqual(asks(h), [['guard', 5, true, { run: 'run-5' }]]);
+  h.controls[0].resolve(agentPane(5, { group: 'lab', guarded: true, controlRevision: 1 }));
+  await settle();
+  assert.ok(h.ws.finder);
+  assert.match(optionNode(h, 5).textContent, /🔒/);
+  assert.equal(h.doc.activeElement, results);
+  for (const [key, init] of [['ContextMenu', {}], ['F10', { shiftKey: true }]]) {
+    h.key(key, init);
+    assert.equal(h.menu().getAttribute('aria-label'), 'Pane 3 actions', key);
+    assert.equal(rowNode(h, 3).getAttribute('aria-expanded'), 'false', 'not the pane list\'s menu');
+    h.key('Escape');
+    assert.ok(h.ws.finder && h.doc.activeElement === results, key);
+  }
+  assert.equal(results.rightClick().defaultPrevented, false, 'no row under the pointer');
+  for (const node of [query, h.doc.querySelector('#find-kind')]) {
+    assert.equal(node.rightClick().defaultPrevented, false);
+    node.focus();
+    assert.equal(h.key('ContextMenu').defaultPrevented, false);
+  }
+  query.value = 'nothing like it';
+  h.ws.renderFinder({ reset: true });
+  results.focus();
+  assert.equal(h.key('ContextMenu').defaultPrevented, false, 'no results, no menu');
+  assert.equal(h.menus().length, 0);
+});
+
+test('finder: Go, Rename, Release, Take and Move leave it for the pane; Close asks first and stays', async t => {
+  for (const [id, state, at] of [['go', {}, h => body(h, 5)], ['rename', {}, h => h.pane(5).renameInput], ['release', held, h => body(h, 5)], ['take', {}, h => body(h, 5)], ['tab:main', {}, h => body(h, 5)]]) {
+    await t.test(id, async t => {
+      const h = await windowHarness(t, [pane(), agentPane(5, { group: 'lab', ...state }), agentPane(6, { group: 'lab' })]);
+      h.ws.openFinder();
+      optionNode(h, 5).rightClick();
+      choose(h, id, id.startsWith('tab:') ? 'move' : undefined);
+      await settle();
+      if (id === 'take') {
+        assert.ok(h.ws.finder, 'until the server answers');
+        h.controls[0].resolve(agentPane(5, { group: 'lab', ...held, controlRevision: 1 }));
+        await settle();
+      }
+      assert.equal(h.ws.finder, null);
+      assert.equal(h.doc.activeElement, at(h));
+    });
+  }
+  const h = await windowHarness(t, [pane(), docPane(6), pane({ id: 7, run: 'run-7' })]);
+  h.ws.openFinder();
+  h.confirm = false;
+  for (const id of [3, 6]) { optionNode(h, id).rightClick(); choose(h, 'close'); await settle(); }
+  assert.equal(h.asked.length, 2);
+  assert.match(h.asked[1], /Close document pane #6/);
+  assert.deepEqual(h.closes, []);
+  h.confirm = true;
+  optionNode(h, 3).rightClick();
+  choose(h, 'close');
+  await settle();
+  assert.deepEqual(h.closes, [3]);
+  assert.equal(optionNode(h, 3), undefined, 'gone from the results at once');
+  assert.ok(h.ws.finder);
+  assert.equal(h.doc.activeElement, h.doc.querySelector('#find-results'), 'the next pane does not take the keyboard from it');
+});
+
+test('finder: a row whose pane restarted has no menu, and says so', async t => {
+  const h = await windowHarness(t, [pane(), pane({ id: 4, run: 'run-4' })]);
+  h.ws.openFinder();
+  h.pane(4).update({ run: 'run-9' });
+  assert.equal(optionNode(h, 4).rightClick().defaultPrevented, false);
+  assert.equal(h.menus().length, 0);
+  assert.match(h.notes().at(-1), /closed or restarted/);
+});
+
+test('followup 1: notices, a divider, the toolbar\'s space and a tab without panes have no menu: every gesture is the browser\'s', async t => {
+  const h = await windowHarness(t, [pane(), pane({ id: 4, run: 'run-4' })]);
+  h.ws.notify('Saved.', 'info', { action: 'Show', run: () => assert.fail('run') });
+  h.ws.showNotice({ id: 3, run: 'run-3', seq: 7, by: 'checker' }, 'Agent checker asks you to look at #3');
+  h.ws.showInputNotice({ id: 3, run: 'run-3', seq: 9, type: 'force', by: 'checker', action: 'take', controlRevision: 4, dropped: 0 });
+  const notices = h.doc.querySelector('#notices').children;
+  assert.deepEqual(notices.map(item => item.querySelectorAll('button').length), [2, 2, 3]);
+  const tab = h.ws.addTab({ key: 'g:1:lab', group: 'lab', draft: true });
+  const native = (name, nodes) => {
+    assert.ok(nodes.length && nodes.every(Boolean), name);
+    for (const node of nodes) {
+      assert.deepEqual([node.getAttribute('aria-haspopup'), node.getAttribute('aria-expanded')], [null, null], name);
+      const { activeElement } = h.doc;
+      node.focus();
+      for (const [what, act] of Object.entries({
+        'right-click': () => [node.rightClick()],
+        // With the contextmenu event the platform then sends for the key.
+        ContextMenu: () => [node.fire('keydown', { key: 'ContextMenu' }), node.fire('contextmenu')],
+        'Shift+F10': () => [node.fire('keydown', { key: 'F10', shiftKey: true }), node.fire('contextmenu')],
+      })) {
+        assert.deepEqual(act().map(event => event.defaultPrevented), what === 'right-click' ? [false] : [false, false], `${name}: ${what}`);
+        assert.equal(h.menus().length, 0, `${name}: ${what}`);
+      }
+      activeElement.focus();
+    }
+  };
+  native('notice', notices.flatMap(item => [item, item.querySelector('span'), ...item.querySelectorAll('button')]));
+  native('divider', [h.ws.tab.page.querySelector('.divider')]);
+  native('toolbar', [h.doc.querySelector('.topbar'), h.doc.querySelector('#grow')]);
+  h.ws.render(tab);
+  h.ws.activate(tab.key);
+  const empty = tab.page.querySelector('.empty');
+  native('empty tab', [empty]);
+  assert.deepEqual([empty.getAttribute('role'), empty.getAttribute('aria-label'), empty.tabIndex === 0], [null, null, false], 'no stop for the keyboard');
+  nothingSent(h);
+});
+
+test('followup 1: a divider is dragged, evened out and moved by its keys as before', async t => {
+  const h = await windowHarness(t, [pane(), pane({ id: 4, run: 'run-4' })]);
+  const bar = h.ws.tab.page.querySelector('.divider');
+  Object.assign(bar.parentNode, { clientWidth: 1000, clientHeight: 1000 });
+  const ratio = () => h.ws.tab.tree.ratio;
+  bar.focus();
+  for (const even of [() => h.key('Enter'), () => bar.fire('dblclick')]) {
+    h.key('Home');
+    assert.ok(ratio() < 0.5);
+    even();
+    assert.equal(ratio(), 0.5);
+  }
+  for (const [press, drags] of [[{ button: 2 }, false], [{ button: 0 }, true], [{ button: 0, ctrlKey: true }, true]]) {
+    bar.fire('pointerdown', press);
+    assert.equal(bar.dataset.dragging === '', drags, JSON.stringify(press));
+    bar.fire('lostpointercapture');
+  }
+});
+
+test('everywhere else the browser\'s own menu stays: toolbar controls, Keys, the list\'s head, the sign-in panel', async t => {
+  const h = await windowHarness(t, [pane()]);
+  for (const id of ['side-toggle', 'new-tab', 'new-tab-name', 'kind', 'target', 'pane-name', 'split-right', 'find', 'help', 'conn', 'help-panel', 'side-hide', 'sidebar', 'layout', 'auth']) {
+    const node = h.doc.querySelector('#' + id);
+    assert.equal(node.rightClick().defaultPrevented, false, id);
+    node.hidden = false;
+    node.focus();
+    if (h.doc.activeElement === node) assert.equal(h.key('ContextMenu').defaultPrevented, false, id);
+    assert.equal(h.menus().length, 0, id);
+  }
+  h.ws.authFailed();
+  assert.equal(h.doc.querySelector('#topbar').rightClick().defaultPrevented, false);
+  assert.equal(h.menus().length, 0);
+});
+
+test('each new menu\'s place says it has one, and whether it is open', async t => {
+  const h = await windowHarness(t, [pane(), pane({ id: 6, run: 'run-6', kind: 'can' }), docPane(7)]);
+  h.showDoc(7, 'text');
+  h.pane(3).toggleLog(true);
+  h.ws.openFinder();
+  const { scroller } = h.pane(3).logView;
+  const results = h.doc.querySelector('#find-results');
+  const cases = [[scroller, scroller], [h.pane(7).docView.body, h.pane(7).docView.body], [body(h, 6), body(h, 6)], [results, optionNode(h, 3)]];
+  for (const [node, target] of cases) {
+    if (node === results) h.ws.openFinder();
+    const open = () => [node.getAttribute('aria-haspopup'), node.getAttribute('aria-expanded')];
+    assert.deepEqual(open(), ['menu', 'false']);
+    (target.isConnected ? target : optionNode(h, 3)).rightClick();
+    assert.equal(h.menus().length, 1);
+    assert.deepEqual(open(), ['menu', 'true']);
+    h.key('Escape');
+    assert.deepEqual(open(), ['menu', 'false']);
+  }
+});
+
+test('fix 1-1: the keys on the full log are about the line the selection begins in, else about the log', async t => {
+  const h = await windowHarness(t, [pane({ id: 6, run: 'run-6', kind: 'uart' }), pane({ id: 4, run: 'run-4' })]);
+  fill(h, 6, ['boot ok', 'temp 21', 'temp 22', 'done']);
+  fill(h, 4, ['other']);
+  const other = h.drawLog(4)[0].querySelector('span');
+  const rows = h.drawLog(6);
+  const { scroller } = h.pane(6).logView;
+  const word = at => rows[at].querySelector('span');
+  const copied = { copyLine: 'temp 21', copyTimed: '14:02:03.046  temp 21' };
+  for (const [key, init] of [['ContextMenu', {}], ['F10', { shiftKey: true }]]) {
+    const open = () => {
+      scroller.focus();
+      assert.equal(h.doc.activeElement, scroller);
+      assert.equal(h.key(key, init).defaultPrevented, true, key);
+      assert.equal(h.menus().length, 1, key);
+      assert.equal(h.menu().getAttribute('aria-label'), 'Pane 6 log actions');
+    };
+    const none = why => {
+      open();
+      assert.deepEqual([h.item('copyLine'), h.item('copyTimed')], [null, null], `${key}: ${why}`);
+      assert.deepEqual([h.off('copy'), h.off('filterLog')], [true, true], `${key}: ${why}`);
+      h.key('Escape');
+      assert.equal(h.menus().length, 0);
+      assert.equal(h.doc.activeElement, scroller, `${key}: back to the log`);
+    };
+    h.selection.removeAllRanges();
+    none('no selection');
+    h.selection.select([other, 0], [other, 5]);
+    none('a selection in another pane');
+    h.selection.select([word(1), 5], [word(2), 4]);
+    for (const [id, text] of Object.entries(copied)) {
+      open();
+      choose(h, id);
+      await settle();
+      assert.equal(h.clipboard.written.at(-1), text, `${key} ${id}`);
+      assert.equal(h.doc.activeElement, scroller);
+    }
+    open();
+    h.key('Escape');
+    assert.equal(h.menus().length, 0);
+    assert.equal(h.doc.activeElement, scroller, `${key}: back to the log`);
+  }
+  nothingSent(h);
+});
+
+test('fix 1-2: the focused control a menu opens from says it has one, and whether it is open', async t => {
+  const h = await windowHarness(t, [pane(held), pane({ id: 4, run: 'run-4', status: 'exited' }), docPane(7)]);
+  await h.relist(); // the ended strip comes with the next listing
+  h.showDoc(7, REPORT);
+  const [three, four] = [h.pane(3), h.pane(4)];
+  const places = [
+    ...[three.titleEl, three.renameBtn, three.ownerBtn, three.shareBtn, three.lockBtn, three.logBtn, three.moveSel, three.closeBtn].map(node => [node, 'Pane 3 actions']),
+    ...[four.reopenBtn, four.endedSave, four.endedClose].map(node => [node, 'Pane 4 ended actions']),
+    ...h.pane(7).docView.mdRoot.querySelectorAll('a').map(node => [node, 'Pane 7 document actions']),
+  ];
+  for (const [node, label] of places) {
+    const what = `${label}: ${node.className || node.textContent}`;
+    const state = () => [node.getAttribute('aria-haspopup'), node.getAttribute('aria-expanded')];
+    const others = () => places.filter(([each]) => each !== node && each !== three.titleEl && each.getAttribute('aria-expanded') === 'true').length;
+    assert.deepEqual(state(), ['menu', 'false'], what);
+    for (const [key, init] of [['ContextMenu', {}], ['F10', { shiftKey: true }]]) {
+      for (const end of [() => h.key('Escape'), () => h.ws.closeMenu()]) {
+        node.focus();
+        assert.equal(h.doc.activeElement, node, what);
+        h.key(key, init);
+        assert.equal(h.menu().getAttribute('aria-label'), label, what);
+        assert.deepEqual(state(), ['menu', 'true'], `${what} ${key}`);
+        assert.equal(others(), 0, `${what}: only the one it came from`);
+        end();
+        assert.deepEqual(state(), ['menu', 'false'], `${what} ${key}`);
+      }
+      node.focus();
+      h.key(key, init);
+      h.key('Escape');
+      assert.equal(h.doc.activeElement, node, `${what}: the focus is back`);
+    }
+    node.rightClick();
+    assert.equal(state()[1], 'true', `${what}: by pointer too`);
+    h.key('Escape');
+    assert.equal(state()[1], 'false', what);
+  }
+  nothingSent(h);
+});
+
+test('M2 places: Shift+right-click and composing are the browser\'s; a refused clipboard is said once and rejects nothing', async t => {
+  const rejected = [];
+  const watch = reason => rejected.push(reason);
+  process.on('unhandledRejection', watch);
+  t.after(() => process.off('unhandledRejection', watch));
+  const h = await windowHarness(t, [pane(), pane({ id: 6, run: 'run-6', kind: 'can' }), docPane(7)]);
+  fill(h, 3, ['one']);
+  h.showDoc(7, REPORT);
+  h.ws.notify('hello');
+  h.term(6).word = '7E0';
+  const places = {
+    capture: [() => body(h, 6), 'copy'], log: [() => h.drawLog(3)[0], 'copyLine'], document: [() => h.pane(7).docView.mdRoot.querySelector('a'), 'copyLink'],
+    strip: [() => h.pane(7).docView.strip, 'copyPath'],
+  };
+  const { written } = h.clipboard;
+  h.setClipboard({ writeText: async () => { throw new DOMException('no', 'NotAllowedError'); } });
+  for (const [name, [node, copy]] of Object.entries(places)) {
+    assert.equal(node().rightClick(5, 5, { shiftKey: true }).defaultPrevented, false, name);
+    h.win.listeners.filter(each => each.type === 'compositionstart').forEach(each => each.listener({}));
+    assert.equal(node().rightClick().defaultPrevented, false, name);
+    node().fire('pointerdown', { button: 2 });
+    h.win.listeners.filter(each => each.type === 'compositionend').forEach(each => each.listener({}));
+    assert.equal(node().fire('contextmenu').defaultPrevented, false, name);
+    assert.equal(h.menus().length, 0, name);
+    const before = h.notes().length;
+    node().rightClick();
+    choose(h, copy);
+    await settle();
+    assert.equal(h.notes().length, Math.min(4, before + 1), name);
+    assert.match(h.notes().at(-1), /could not copy/i, name);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([rejected, written], [[], []]);
+  nothingSent(h);
+});
+
 // ---- wiring and words ----
 
 test('structure: nothing blocks the browser\'s menu everywhere; README tells the gestures and what Clear does', () => {
   const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const readme = read('../../README.md');
-  for (const text of [/right-click/i, /Shift\+F10/, /Shift\+right-click/i, /Clear screen/, /reload/i, /Cmd\+V/, /Close finished agent panes/]) assert.match(readme, text);
+  for (const text of [/right-click/i, /Shift\+F10/, /Shift\+right-click/i, /Clear screen/, /reload/i, /Cmd\+V/, /Close finished agent panes/,
+    /Filter log by selection/, /Copy line/, /Copy link address/, /Copy code block/, /HTML document/]) assert.match(readme, text);
+  assert.doesNotMatch(readme, /Copy message|Even out|Configure new pane/);
   for (const path of ['../lib/logview.js', '../lib/docview.js', '../lib/markdown.js']) assert.doesNotMatch(read(path), /contextmenu/);
 });

@@ -8,6 +8,7 @@ import { CAPTURE_KINDS, READ_ONLY_KINDS, takesInput } from './api.js';
 import { DocView } from './docview.js';
 import { LogStore } from './logstore.js';
 import { LogView } from './logview.js';
+import { hasMenu } from './menu.js';
 import { moveChoices } from './menus.js';
 import { headState, INPUT_BUSY, inputButtonDisabled, inputMark, isOlder, markStillValid, questionHolds } from './share.js';
 import { InputQueue, OutputPoller } from './streams.js';
@@ -178,8 +179,6 @@ export class PaneView {
     // The name is also the header menu's button for the keyboard (and for aria-expanded).
     this.titleEl = el('span', { className: 'ptitle', tabIndex: 0 });
     this.titleEl.setAttribute('role', 'button');
-    this.titleEl.setAttribute('aria-haspopup', 'menu');
-    this.titleEl.setAttribute('aria-expanded', 'false');
     this.detailEl = el('span', { className: 'pdetail', hidden: true });
     this.renameInput = el('input', { className: 'prename', hidden: true, autocomplete: 'off', spellcheck: false, maxLength: 64 });
     this.renameBtn = el('button', { type: 'button', className: 'icon rename', textContent: '✎' });
@@ -222,6 +221,9 @@ export class PaneView {
     this.endedClose = el('button', { type: 'button', textContent: 'Close' });
     this.ended = el('div', { className: 'ended', hidden: true }, this.endedText, this.reopenBtn, this.endedSave, this.endedClose);
     this.ended.setAttribute('role', 'status');
+    // The keyboard opens the header's and the strip's menu from any of their controls.
+    for (const node of [this.titleEl, this.renameBtn, this.ownerBtn, this.shareBtn, this.lockBtn, this.logBtn, this.moveSel, this.closeBtn,
+      this.ended, this.reopenBtn, this.endedSave, this.endedClose]) hasMenu(node);
     this.body = el('div', { className: 'pbody' }, this.screen);
     this.node = el('section', { className: 'pane', tabIndex: -1 }, this.head, this.body, this.ended);
     this.node.dataset.pane = String(this.id);
@@ -443,15 +445,18 @@ export class PaneView {
   }
 
   /**
-   * Which of this pane's context menus an element belongs to: 'head', 'ended' or 'term', or null
-   * where the browser's own menu stays (the name field, a release question, a capture, the log, a
-   * document).
+   * Which of this pane's context menus an element belongs to: 'head', 'ended', 'log', 'doc',
+   * 'term' or 'capture', or null where the browser's own menu stays (the name field, a release
+   * question, the log's bar, an HTML document's frame).
    */
   menuArea(target) {
     if (target === this.renameInput) return null;
     if (this.head.contains(target)) return 'head';
     if (this.ended.contains(target)) return 'ended';
-    return this.term && takesInput(this.info.kind) && this.screen.contains(target) ? 'term' : null;
+    if (this.logView.scroller.contains(target)) return 'log';
+    if (this.docView?.root.contains(target)) return target === this.docView.frame ? null : 'doc';
+    if (!this.term || !this.screen.contains(target)) return null;
+    return takesInput(this.info.kind) ? 'term' : 'capture';
   }
 
   focusContent() {

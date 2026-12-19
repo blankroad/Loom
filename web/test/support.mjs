@@ -160,6 +160,8 @@ export class FakeElement extends FakeTarget {
     this.fire('focus', { bubbles: false, relatedTarget: from });
     this.fire('focusin', { relatedTarget: from });
   }
+  /** A script's click, as `element.click()`. */
+  click() { if (!this.disabled) this.fire('click'); }
   /** A mouse click as the browser sends it: pointerdown, the focus it moves, click. */
   press(init = {}) {
     this.fire('pointerdown', init);
@@ -226,6 +228,40 @@ export class FakeTerminal {
   reset() { this.lines = []; }
   focus() { this.textarea?.focus(); }
   dispose() {}
+}
+
+// ---- page selection ----
+
+/**
+ * The page's selection, as window.getSelection() gives it. `select([element, offset], [element,
+ * offset], text)` selects from one place in the text of an element to another, in page order;
+ * `text` is what the browser would copy.
+ */
+export function fakeSelection(doc) {
+  const textIn = element => ({ nodeType: 3, parentNode: element, textContent: element.textContent });
+  const all = node => [node, ...node.children.flatMap(all)];
+  const selection = {
+    range: null, text: '',
+    get rangeCount() { return this.range ? 1 : 0; },
+    get isCollapsed() { return !this.range; },
+    getRangeAt() { return this.range; },
+    toString() { return this.text; },
+    selectAllChildren(node) { this.range = { startContainer: node, startOffset: 0, endContainer: node, endOffset: node.childNodes.length }; this.text = node.textContent; },
+    removeAllRanges() { this.range = null; this.text = ''; },
+    select([from, startOffset], [to, endOffset], text = 'selected') {
+      this.text = text;
+      this.range = {
+        startContainer: textIn(from), startOffset, endContainer: textIn(to), endOffset,
+        intersectsNode(node) {
+          if (node.contains(from) || node.contains(to)) return true;
+          const nodes = all(doc.body);
+          const at = nodes.indexOf(node);
+          return at > nodes.indexOf(from) && at < nodes.indexOf(to);
+        },
+      };
+    },
+  };
+  return selection;
 }
 
 // ---- harnesses ----
@@ -337,7 +373,13 @@ export function fakePage() {
   const bar = make('header', 'topbar');
   make('button', 'side-toggle', bar);
   make('nav', 'tabs', bar);
+  make('button', 'new-tab', bar);
   make('input', 'new-tab-name', bar, { hidden: true, value: '' });
+  make('span', 'grow', bar);
+  make('span', 'conn', bar, { hidden: true });
+  make('button', 'split-right', bar);
+  make('button', 'split-down', bar);
+  bar.className = 'topbar';
   make('select', 'kind', bar, { value: 'shell' });
   for (const id of ['target', 'filter', 'display', 'pane-name']) make('input', id, bar, { value: '' });
   make('button', 'find', bar);
@@ -383,7 +425,9 @@ export async function windowHarness(t, infos, { wide = true } = {}) {
   h.clipboard = { text: 'echo hi', reads: 0, written: [], read: null };
   const media = new FakeTarget();
   media.matches = wide;
+  h.selection = fakeSelection(doc);
   Object.assign(win, {
+    getSelection: () => h.selection,
     innerWidth: 1200, innerHeight: 700, matchMedia: () => media, localStorage: emptyStore(),
     confirm: question => { h.asked.push(question); return typeof h.confirm === 'function' ? h.confirm(question) : h.confirm; },
   });
@@ -427,6 +471,21 @@ export async function windowHarness(t, infos, { wide = true } = {}) {
   h.labels = menu => h.items(menu).map(node => node.querySelector('.menu-label').textContent);
   h.off = id => h.item(id).getAttribute('aria-disabled') === 'true';
   h.notes = () => doc.querySelector('#notices').children.map(node => node.textContent);
+  /** Open a pane's full log, laid out `height` px high and scrolled to `top`, and draw it; returns its rows. */
+  h.drawLog = (id, { height = 170, top = 0 } = {}) => {
+    const { logView } = h.pane(id);
+    if (!logView.visible) h.pane(id).toggleLog(true);
+    logView.follow = false;
+    Object.assign(logView.scroller, { clientHeight: height, scrollTop: top, scrollHeight: 100_000 });
+    logView.paint();
+    return logView.rows.querySelectorAll('.lv-row');
+  };
+  /** Give a document pane a snapshot of its file. */
+  h.showDoc = (id, text, extra = {}) => {
+    const { docView } = h.pane(id);
+    docView.show({ run: docView.run, version: (docView.shown?.version ?? 0) + 1, format: 'markdown', state: 'ok', stale: false, readAt: 1, text, ...extra });
+    return docView;
+  };
   h.key = (key, init = {}) => doc.activeElement.fire('keydown', { key, ...init });
   h.ws.start();
   await settle();

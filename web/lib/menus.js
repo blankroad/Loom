@@ -3,7 +3,9 @@
 // disabled, with the reason.
 //
 // Share and Lock carry `on`, the state their text promises. The window sends that, never a toggle,
-// so a change made while the menu was open cannot turn the command into its opposite.
+// so a change made while the menu was open cannot turn the command into its opposite. An item that
+// copies carries the text as `copy`, and one that filters the log its `query`: both as they were
+// when the menu opened.
 
 import { takesInput } from './api.js';
 import { ended, headState, holderText, INPUT_BUSY, inputAction, inputButtonDisabled } from './share.js';
@@ -55,6 +57,17 @@ function closeItem(info) {
   return { id: 'close', label: `Close pane #${info.id}`, danger: true, ...(creator ? { note: creator === 'agent' ? 'Opened by the agent' : `Opened by agent ${creator}` } : {}) };
 }
 
+const copyItem = (id, label, text, why = 'There is nothing to copy') => unless(text ? null : why, { id, label, copy: text });
+
+/** Search the retained log for what is selected: one line, as the log is searched line by line. */
+function filterItem(label, text, why = 'Select text first') {
+  const one = text && !/[\r\n]/.test(text) && text.trim();
+  return unless(one ? null : text ? 'Select text in one line' : why, { id: 'filterLog', label, query: text });
+}
+
+const clearItem = alternate => unless(alternate ? 'A full-screen program is drawing here' : null,
+  { id: 'clear', label: 'Clear screen', note: 'Full log keeps the output (up to its limit)' });
+const logItem = current => ({ id: 'log', label: 'Full log', on: true, ...hint(current, 'Ctrl+Shift+L') });
 const saveItem = { id: 'save', label: 'Save log' };
 const renameItem = { id: 'rename', label: 'Rename…' };
 
@@ -90,14 +103,55 @@ function moveItem(choices) {
 export function terminalMenu(info, { selection, mark, busy, current, alternate }) {
   return groups(
     [
-      unless(selection ? null : 'Select text first', { id: 'copy', label: 'Copy selection', hint: 'Ctrl+Shift+C' }),
+      { ...copyItem('copy', 'Copy selection', selection, 'Select text first'), hint: 'Ctrl+Shift+C' },
       pasteItem(info, { busy, mark }),
       { id: 'selectAll', label: 'Select all' },
       { id: 'latest', label: 'Scroll to latest' },
     ],
     [inputItem(info, { busy, current })],
-    [{ id: 'log', label: 'Full log', on: true, ...hint(current, 'Ctrl+Shift+L') }],
-    [unless(alternate ? 'A full-screen program is drawing here' : null, { id: 'clear', label: 'Clear screen', note: 'Full log keeps the output (up to its limit)' })],
+    [logItem(current)],
+    [clearItem(alternate)],
+  );
+}
+
+/** A CAN or Ethernet capture's screen: it takes no input. */
+export function captureMenu(info, { selection, current, alternate }) {
+  return groups(
+    [
+      { ...copyItem('copy', 'Copy selection', selection, 'Select text first'), hint: 'Ctrl+Shift+C' },
+      { id: 'selectAll', label: 'Select all' },
+      { id: 'latest', label: 'Scroll to latest' },
+    ],
+    [filterItem('Filter log by selection', selection), logItem(current)],
+    [clearItem(alternate)],
+  );
+}
+
+/**
+ * A pane's full log, of any kind (lib/logview.js menuAbout). `line`: the line the menu is for, as
+ * drawn, { text, timed }, or null. `text` is the selection as shown, `words` the same without the
+ * times, `crosses` whether it goes on outside this log. What the bar above the log does is not repeated.
+ */
+export function logMenu({ line, text, words, crosses }) {
+  const why = crosses ? 'The selection goes beyond this log' : 'Select text first';
+  return groups(
+    line ? [copyItem('copyLine', 'Copy line', line.text, 'The line is empty'), copyItem('copyTimed', 'Copy line with time', line.timed)] : [],
+    [copyItem('copy', 'Copy selection', text, why), filterItem('Filter by selection', words, why)],
+  );
+}
+
+/**
+ * A document pane (lib/docview.js menuAbout). `markdown`: the menu is for the page, with its
+ * selected `text` and the `link` ({ href, … }) or `code` block it was opened on; `source`: the
+ * path and file name as the strip shows them, where the menu offers those.
+ */
+export function docMenu(info, { markdown, text, crosses, link, code, source, current }) {
+  return groups(
+    link ? [{ id: 'openLink', label: 'Open link', link }, copyItem('copyLink', 'Copy link address', link.href)] : [],
+    code == null ? [] : [copyItem('copyCode', 'Copy code block', code, 'The code block is empty')],
+    markdown ? [copyItem('copy', 'Copy selection', text, crosses ? 'The selection goes beyond this document' : 'Select text first'), { id: 'selectAll', label: 'Select all' }] : [],
+    [...(source?.path ? [copyItem('copyPath', 'Copy path', source.path)] : []), ...(source?.file ? [copyItem('copyFile', 'Copy file name', source.file)] : [])],
+    [logItem(current)],
   );
 }
 
@@ -116,7 +170,7 @@ export function endedMenu(info, { canReopen }) {
   return groups([saveItem, ...(info.kind !== 'doc' && canReopen ? [{ id: 'reopen', label: 'Reopen', note }] : [])], [closeItem(info)]);
 }
 
-/** A pane's row in the pane list. */
+/** A pane's row in the pane list or the finder. */
 export function rowMenu(info, { busy, current, moves }) {
   return groups([{ id: 'go', label: 'Go to pane', hint: 'Enter' }, renameItem, moveItem(moves)], controlItems(info, { busy, current }), [closeItem(info)]);
 }

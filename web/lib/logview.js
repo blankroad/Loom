@@ -3,9 +3,13 @@
 // Text is rendered with textContent only.
 
 import { stamp } from './logstore.js';
+import { hasMenu, selectionIn } from './menu.js';
 
 const ROW_PX = 17;
 const OVERSCAN = 30;
+
+/** A line's text as shown: a gap (output the server no longer had) keeps its marks. */
+const shownText = line => (line.gap ? `— ${line.s} —` : line.s);
 
 export function download(name, text) {
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
@@ -35,6 +39,7 @@ export class LogView {
     this.follow = true;
     this.frame = 0;
     this.shownVersion = -1;
+    this.drawn = new WeakMap(); // row → the line it shows: its place in the store may change
 
     this.filter = el('input', { type: 'search', placeholder: 'Filter', spellcheck: false, className: 'lv-filter' });
     this.filter.setAttribute('aria-label', label + ' log filter');
@@ -48,17 +53,12 @@ export class LogView {
 
     this.spacer = el('div', { className: 'lv-spacer' });
     this.rows = el('div', { className: 'lv-rows' });
-    this.scroller = el('div', { className: 'lv-scroll', tabIndex: 0 }, this.spacer, this.rows);
+    this.scroller = hasMenu(el('div', { className: 'lv-scroll', tabIndex: 0 }, this.spacer, this.rows));
     this.scroller.setAttribute('role', 'log');
     this.scroller.setAttribute('aria-label', label + ' full log');
     this.root = el('div', { className: 'logview', hidden: true }, this.bar, this.scroller);
 
-    this.filter.addEventListener('input', () => {
-      this.query = this.filter.value;
-      this.matches = null;
-      this.follow = true;
-      this.schedule();
-    });
+    this.filter.addEventListener('input', () => this.applyFilter());
     this.stamps.addEventListener('change', () => { this.shownVersion = -1; this.schedule(); });
     this.scroller.addEventListener('scroll', () => {
       const atEnd = this.scroller.scrollTop + this.scroller.clientHeight >= this.scroller.scrollHeight - ROW_PX;
@@ -77,6 +77,53 @@ export class LogView {
   show(on) {
     this.root.hidden = !on;
     if (on) { this.shownVersion = -1; this.schedule(); }
+  }
+
+  /** Search for what the filter field holds. Another search can have as many results: draw it anyway. */
+  applyFilter() {
+    this.query = this.filter.value;
+    this.matches = null;
+    this.follow = true;
+    this.shownVersion = -1;
+    this.schedule();
+  }
+
+  setFilter(text) {
+    this.filter.value = text;
+    this.applyFilter();
+  }
+
+  /**
+   * What a menu opened on `target` (null: by the keyboard) is about, as drawn now: the line under
+   * the pointer, or the one the selection begins in, and the selection (lib/menus.js logMenu).
+   */
+  menuAbout(target) {
+    const { range, crosses = false } = selectionIn(this.scroller);
+    const from = range?.startContainer;
+    const row = (target ?? (from?.nodeType === 3 ? from.parentNode : from))?.closest?.('.lv-row') ?? null;
+    const line = this.drawn.get(row);
+    return {
+      row, line: line ? { text: shownText(line), timed: `${stamp(line.t)}  ${shownText(line)}` } : null,
+      ...(range ? this.selected(range) : { text: '', words: '' }), crosses,
+    };
+  }
+
+  /** The selected part of the rows: `text` with the times that are in it, `words` without them. */
+  selected(range) {
+    const offset = (node, at, part) => (node.nodeType === 3 ? at : at ? part.textContent.length : 0);
+    const cut = part => {
+      if (!part || !range.intersectsNode(part)) return '';
+      const { startContainer: from, startOffset, endContainer: to, endOffset } = range;
+      return part.textContent.slice(part.contains(from) ? offset(from, startOffset, part) : 0,
+        part.contains(to) ? offset(to, endOffset, part) : undefined);
+    };
+    const lines = [...this.rows.querySelectorAll('.lv-row')].filter(row => range.intersectsNode(row))
+      .map(row => ({ time: cut(row.querySelector('time')), words: cut(row.querySelector('span')) }));
+    // A selection can end at the very start of the next line (a triple click), or begin at a line's end.
+    const none = line => line && !line.time && !line.words;
+    if (none(lines.at(-1))) lines.pop();
+    if (none(lines[0])) lines.shift();
+    return { text: lines.map(({ time, words }) => [time, words].filter(Boolean).join('  ')).join('\n'), words: lines.map(line => line.words).join('\n') };
   }
 
   /** Call when the store changed. Cheap when hidden. */
@@ -120,7 +167,8 @@ export class LogView {
       if (!line) continue;
       const row = el('div', { className: line.gap ? 'lv-row lv-gap' : 'lv-row' });
       if (withTime) row.append(el('time', { textContent: stamp(line.t) }));
-      row.append(el('span', { textContent: line.gap ? `— ${line.s} —` : line.s }));
+      row.append(el('span', { textContent: shownText(line) }));
+      this.drawn.set(row, { s: line.s, t: line.t, gap: line.gap });
       fragment.append(row);
     }
     this.rows.style.transform = `translateY(${first * ROW_PX}px)`;

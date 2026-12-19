@@ -20,16 +20,18 @@
 // sharing on or taking input leaves a notice that stays, with a button that undoes it while
 // nothing has changed since (lib/share.js).
 //
-// Context menus: a terminal, a pane's header and ended strip, a tab and the pane list have their
-// own (lib/menus.js has the items, lib/menu.js the component). One is open at a time. An item acts
-// on the pane run its menu was opened for, and is checked again when it is chosen.
+// Context menus: a terminal, a capture, a full log, a document, a pane's header and ended strip, a
+// tab and the rows of the pane list and the finder have their own (lib/menus.js has the items,
+// lib/menu.js the component). One is open at a time. An item acts on the pane run its menu was
+// opened for, and is checked again when it is chosen. Everywhere else, and inside an HTML
+// document's frame, the browser's own menu stays.
 
 import { CAPTURE_KINDS, createApi, forgetToken, loadToken, takesInput, validateSpec } from './lib/api.js';
 import * as F from './lib/find.js';
 import { writeClipboard } from './lib/gesture.js';
 import * as L from './lib/layout.js';
 import { contextKey, shortcut, SHORTCUT_HELP } from './lib/keys.js';
-import { openMenu } from './lib/menu.js';
+import { hasMenu, openMenu } from './lib/menu.js';
 import * as M from './lib/menus.js';
 import { closeQuestion, PaneView } from './lib/pane.js';
 import * as R from './lib/reveal.js';
@@ -55,6 +57,12 @@ const el = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
   node.append(...children);
   return node;
+};
+
+/** Just inside an element's corner: where a menu the keyboard asked for opens over a large area. */
+const cornerOf = node => {
+  const { left, top } = node.getBoundingClientRect();
+  return { x: left + 8, y: top + 8 };
 };
 
 /**
@@ -355,7 +363,6 @@ export class Workspace {
       for (const entry of this.inputNotices.values()) this.syncInputNotice(entry, current);
     });
     this.renderTabs();
-    if (this.finder) this.renderFinder();
   }
 
   /**
@@ -470,10 +477,11 @@ export class Workspace {
     for (const request of result.closed) this.markClosed(R.noticeKey(request));
   }
 
-  /** Go to a pane: its tab in this window, focus and a brief highlight. */
+  /** Go to a pane: its tab in this window, focus and a brief highlight. The finder does not stay over it. */
   goTo(id) {
     const view = this.views.get(id);
     if (!view) return false;
+    this.closeFinder(false);
     this.focus(id, { content: true });
     view.highlight();
     return true;
@@ -747,7 +755,8 @@ export class Workspace {
       if (hadFocus) {
         tab.focused = next ?? L.ids(tab.tree)[0] ?? null;
         const target = tab.focused;
-        if (target != null && tab.key === this.activeKey) queueMicrotask(() => this.focus(target, { content: true }));
+        // An open finder keeps the keyboard: a pane can be closed from its results.
+        if (target != null && tab.key === this.activeKey) queueMicrotask(() => this.focus(target, { content: !this.finder }));
       }
     }
     this.views.delete(id);
@@ -920,7 +929,6 @@ export class Workspace {
       if (pane && this.views.get(id) === view) view.update(pane);
       this.refreshPeers();
       this.renderTabs();
-      if (this.finder) this.renderFinder();
     } catch (error) {
       if (error?.status === 401) return this.authFailed();
       const why = error?.reason === 'run_changed' ? 'the pane was restarted; nothing was renamed' : error?.message;
@@ -1108,8 +1116,9 @@ export class Workspace {
       if (focusedTab?.isConnected && document.activeElement !== focusedTab) focusedTab.focus();
     }
     // Every change that redraws the tabs (listing, tab switch, placement, names, input, badges)
-    // also reaches the pane list; it skips the work when nothing it shows changed.
+    // also reaches the pane list and the finder; they skip the work when nothing they show changed.
     this.renderSidebar();
+    this.renderFinder();
   }
 
   renderTab(tab) {
@@ -1229,9 +1238,10 @@ export class Workspace {
     if (tab) return { open: at => this.openTabMenu(tab, at) };
     const item = this.sideItem(target);
     if (item) return { open: at => this.openSideMenu(item, at) };
+    if (this.finder && $('#find-results').contains(target)) return { open: (at, from) => this.openFoundMenu(at, from) };
     const view = [...this.views.values()].find(each => each.node.contains(target));
     const area = view?.menuArea(target);
-    return area ? { terminal: area === 'term', open: (at, from) => this.openPaneMenu(view, area, at, from) } : null;
+    return area ? { terminal: area === 'term' || area === 'capture', open: (at, from) => this.openPaneMenu(view, area, at, from) } : null;
   }
 
   /**
@@ -1239,17 +1249,21 @@ export class Workspace {
    * ({ tab }) it goes away with; `row`: it is the menu of that pane's row in the list. `opener`
    * finds the control named for this menu, which tells whether it is open: a row is drawn again
    * meanwhile (sideRowNode). A group has none: its aria-expanded is whether it is unfolded.
+   * `from`: where in a place with several controls the menu was asked for; that control (a button,
+   * a link) tells it too, as it is the one with the focus.
    */
-  showMenu(owner, { opener, ...options }) {
+  showMenu(owner, { opener, from, ...options }) {
     this.closeMenu();
     this.menuOwner = owner;
-    opener?.()?.setAttribute('aria-expanded', 'true');
+    const control = from?.closest('[aria-haspopup="menu"]');
+    const tell = open => { for (const node of [opener?.(), control]) node?.setAttribute('aria-expanded', String(open)); };
+    tell(true);
     openMenu({
       ...options, onOpen: menu => { this.menu = menu; },
       onClose: () => {
         this.menu = null;
         this.menuOwner = null;
-        opener?.()?.setAttribute('aria-expanded', 'false');
+        tell(false);
       },
     });
     return true;
@@ -1270,7 +1284,7 @@ export class Workspace {
     });
   }
 
-  /** The menu of a pane's terminal ('term'), header ('head') or ended strip ('ended'). `from`: where it was asked for. */
+  /** The menu of one area of a pane (PaneView.menuArea). `at`: the pointer, or null for the keyboard; `from`: where it was asked for. */
   openPaneMenu(view, area, at, from) {
     const { id, info } = view;
     this.closePeek();
@@ -1283,23 +1297,55 @@ export class Workspace {
     };
     const current = id === this.focusedId;
     const state = { busy: this.inputBusy(id), current };
-    if (area === 'term') {
+    if (area === 'term' || area === 'capture') {
       // xterm has put its helper textarea under the pointer for the browser's menu.
       view.term.settleHelper();
-      const selection = view.term.selection();
-      const box = view.screen.getBoundingClientRect();
+      const screen = { ...state, selection: view.term.selection(), alternate: view.term.fullScreen };
       return this.openPaneItems(view, {
-        label: `Pane ${id} terminal actions`, at: at ?? { x: box.left + 8, y: box.top + 8 }, back, selection,
-        items: M.terminalMenu(info, { ...state, selection, mark: view.inputMark(), alternate: view.term.fullScreen }),
+        label: `Pane ${id} ${area === 'term' ? 'terminal' : 'capture'} actions`, at: at ?? cornerOf(view.screen), opener: () => view.term?.field, back,
+        items: area === 'term' ? M.terminalMenu(info, { ...screen, mark: view.inputMark() }) : M.captureMenu(info, screen),
+      });
+    }
+    if (area === 'log') {
+      const { logView } = view;
+      const { row, ...about } = logView.menuAbout(at ? from : null);
+      return this.openPaneItems(view, {
+        label: `Pane ${id} log actions`, at: at ?? (row ? null : cornerOf(logView.scroller)), anchor: row, opener: () => logView.scroller, back,
+        items: M.logMenu(about),
+      });
+    }
+    if (area === 'doc') {
+      const { docView } = view;
+      const about = docView.menuAbout(from, { byKey: !at });
+      return this.openPaneItems(view, {
+        label: `Pane ${id} document actions`, at: at ?? (about.link ? null : cornerOf(docView.body)), anchor: about.link?.anchor, opener: () => docView.body, from, back,
+        items: M.docMenu(info, { ...about, current }),
       });
     }
     if (area === 'head') {
       return this.openPaneItems(view, {
-        label: `Pane ${id} actions`, at, anchor: from, opener: () => view.titleEl, back,
+        label: `Pane ${id} actions`, at, anchor: from, opener: () => view.titleEl, from, back,
         items: M.headMenu(info, { ...state, logShown: view.logView.visible, moves: this.movesOf(view) }),
       });
     }
-    return this.openPaneItems(view, { label: `Pane ${id} ended actions`, at, anchor: from, back, items: M.endedMenu(info, { canReopen: this.canReopen(id) }) });
+    return this.openPaneItems(view, { label: `Pane ${id} ended actions`, at, anchor: from, opener: () => view.ended, from, back, items: M.endedMenu(info, { canReopen: this.canReopen(id) }) });
+  }
+
+  /** The finder's menu: the result under the pointer, or by the keyboard the selected one. It has the pane list's items. */
+  openFoundMenu(at, from) {
+    const { shown, selected } = this.finder;
+    const results = $('#find-results');
+    const option = from.closest('[data-pane]');
+    const row = option ? shown.find(each => each.id === Number(option.dataset.pane)) : at ? null : shown[selected];
+    if (!row) return false;
+    if (!this.sideRowHere(row)) { this.renderFinder(); return false; }
+    const view = this.views.get(row.id);
+    return this.openPaneItems(view, {
+      label: `Pane ${row.id} actions`, at, anchor: option ?? document.getElementById('find-option-' + row.id), opener: () => results, row, found: true,
+      back: () => { if (this.finder) results.focus(); else this.views.get(this.focusedId)?.focusContent(); },
+      // The workspace's shortcuts wait while the finder is open, so none is shown.
+      items: M.rowMenu(view.info, { busy: this.inputBusy(row.id), current: false, moves: this.movesOf(view) }),
+    });
   }
 
   /** Where a pane can go now (lib/menus.js moveChoices), with the run of each pane it can swap with. */
@@ -1340,13 +1386,14 @@ export class Workspace {
 
   /**
    * Show a pane's menu. Its items act only on the run, lease and tab the pane has now: once it is
-   * another run, or in another tab, they do nothing. `row` is set from the pane list.
+   * another run, or in another tab, they do nothing. `row` is set from the pane list and, with
+   * `found`, from the finder.
    */
-  openPaneItems(view, { back, selection, row, ...options }) {
+  openPaneItems(view, { back, row, found = false, ...options }) {
     const { id } = view;
     const { run, generation } = view.info;
     const tab = this.tabOf(id);
-    return this.showMenu({ id, row: !!row }, {
+    return this.showMenu({ id, row: !!row && !found }, {
       ...options, restoreFocus: back,
       onSelect: item => {
         const changed = !this.sameRun(id, view, run) ? 'was closed or restarted' : this.tabOf(id) !== tab ? 'moved to another tab' : null;
@@ -1355,17 +1402,17 @@ export class Workspace {
           this.notify(`Pane #${id} ${changed}; nothing was done.`, 'warn');
           return;
         }
-        this.runPaneItem(item, { view, run, generation, tab, back, selection, row });
+        this.runPaneItem(item, { view, run, generation, tab, back, row, found });
       },
     });
   }
 
   /**
    * One chosen item of a pane's menu, inside the user's own key or click. The focus goes back to
-   * where the menu came from, unless the command has its own place for it. From the pane list, what
-   * is asked or typed in the pane itself (a name, a release question) goes there first.
+   * where the menu came from, unless the command has its own place for it. From the pane list or the
+   * finder, what is asked or typed in the pane itself (a name, a release question) goes there first.
    */
-  runPaneItem(item, { view, run, generation, tab, back, selection, row }) {
+  runPaneItem(item, { view, run, generation, tab, back, row, found }) {
     const { id } = view;
     const toPane = () => {
       if (!row) return;
@@ -1379,9 +1426,16 @@ export class Workspace {
     }
     if (item.choice) { this.runMove(item.choice, { view, tab, back }); return; }
     switch (item.id) {
-      case 'go': this.chooseSideRow(row); return;
+      case 'go':
+        if (found) this.chooseFound(row);
+        else this.chooseSideRow(row);
+        return;
       case 'rename': toPane(); view.startRename(); return;
       case 'log': view.toggleLog(item.on); return;
+      case 'filterLog':
+        view.toggleLog(true);
+        view.logView.setFilter(item.query);
+        return;
       case 'release':
         if (row) toPane();
         else back();
@@ -1389,11 +1443,15 @@ export class Workspace {
         return;
       default: back();
     }
+    if (item.copy !== undefined) {
+      writeClipboard(item.copy).then(done => {
+        if (!done) this.notify(`Pane #${id}: could not copy; the browser did not allow it. Select the text and use Shift+right-click for the browser's own Copy (or Cmd+C on macOS).`, 'warn');
+      });
+      return;
+    }
     switch (item.id) {
-      case 'copy':
-        writeClipboard(selection).then(done => {
-          if (!done) this.notify(`Pane #${id}: could not copy; the browser did not allow it. Select the text and use Shift+right-click for the browser's own Copy (or Cmd+C on macOS).`, 'warn');
-        });
+      case 'openLink':
+        if (!view.docView.openLink(item.link)) this.notify(`Pane #${id}: the document changed; the link was not opened.`, 'warn');
         break;
       case 'paste':
         view.term.pasteFromClipboard().then(result => {
@@ -1401,7 +1459,7 @@ export class Workspace {
           else if (result === 'empty') this.notify(`Pane #${id}: the clipboard has no text to paste.`, 'info');
         });
         break;
-      case 'selectAll': view.term.selectAll(); break;
+      case 'selectAll': (view.term ?? view.docView).selectAll(); break;
       case 'latest': view.term.scrollToLatest(); break;
       case 'clear': view.term.clear(); break;
       case 'take': this.takeInput(id, { go: !!row }); break;
@@ -1421,6 +1479,7 @@ export class Workspace {
       back();
     } else if (action === 'tab' && this.tabs.includes(target)) {
       this.closePeek();
+      this.closeFinder(false);
       this.moveToTab(id, target.key);
     } else {
       back();
@@ -1719,6 +1778,7 @@ export class Workspace {
 
   bindFinder() {
     const box = $('#finder');
+    hasMenu($('#find-results'));
     const query = $('#find-query');
     this.findFilters = ['kind', 'group', 'by', 'status', 'input'].map(name => ({ name, select: $('#find-' + name) }));
     // Up, Down and Enter belong to the search field and the result list; the filters and the

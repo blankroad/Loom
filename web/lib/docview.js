@@ -15,6 +15,7 @@
 // goes to the sign-in flow.
 
 import { parseMarkdown, renderMarkdown, visible } from './markdown.js';
+import { hasMenu, selectionIn } from './menu.js';
 import { creatorName } from './tabs.js';
 
 export const FRAME_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
@@ -102,6 +103,14 @@ export function anchorTop(anchor, headings) {
 
 const isHeading = node => /^H[1-6]$/.test(node.tagName ?? '');
 
+/** A link on the page has its own menu. */
+function markLinks(node) {
+  for (const child of node.children ?? []) {
+    if (child.tagName === 'A') hasMenu(child);
+    else markLinks(child);
+  }
+}
+
 function headingsOf(root) {
   const out = [];
   const walk = node => {
@@ -168,7 +177,7 @@ export class DocView {
     this.strip.append(parts.label, parts.by, parts.path, parts.state);
     this.strip.setAttribute('role', 'note');
     this.empty = this.make('p', 'doc-empty');
-    this.body = this.make('div', 'doc-body');
+    this.body = hasMenu(this.make('div', 'doc-body'));
     this.body.tabIndex = 0;
     this.body.append(this.empty);
     this.root = this.make('div', 'docview');
@@ -263,6 +272,7 @@ export class DocView {
     this.mdRoot = null;
     if (text) {
       this.mdRoot = renderMarkdown(parseMarkdown(text), { document: this.d, origin: this.origin });
+      markLinks(this.mdRoot);
       this.body.append(this.mdRoot);
       this.layout(this.mdRoot);
       this.body.scrollTop = anchorTop(place, headingsOf(this.mdRoot)) ?? scrollTop;
@@ -316,6 +326,38 @@ export class DocView {
 
   focus() {
     this.body.focus({ preventScroll: true });
+  }
+
+  /**
+   * What a menu opened on `target` is about (lib/menus.js docMenu): the Markdown page, with the
+   * selection and the link or code block there, or the source strip, which also speaks for a body
+   * without a page (empty, failed, or an HTML frame). The body is the keyboard's only way to the
+   * strip (`byKey`), so then the page has the strip's items too.
+   */
+  menuAbout(target, { byKey = false } = {}) {
+    const source = { path: this.parts.path.title, file: this.parts.file.textContent };
+    const root = this.mdRoot;
+    if (!root || this.strip.contains(target)) return { markdown: false, source };
+    const { range, text = '', crosses = false } = selectionIn(root);
+    const from = range?.startContainer;
+    const on = byKey && target === this.body && from ? (from.nodeType === 3 ? from.parentNode : from) : target;
+    const anchor = target.closest('a');
+    const href = anchor && root.contains(anchor) ? anchor.getAttribute('href') : null;
+    const pre = on.closest('pre');
+    const code = pre && root.contains(pre) && pre.parentNode.classList.contains('md-code') ? pre.textContent : null;
+    return { markdown: true, text, crosses, link: href ? { href, anchor, root } : null, code, source: byKey ? source : null };
+  }
+
+  /** Follow a link as a click on it does, if it is still on the page shown. Returns whether it was. */
+  openLink({ href, anchor, root }) {
+    if (this.disposed || root !== this.mdRoot || !root.contains(anchor) || anchor.getAttribute('href') !== href) return false;
+    anchor.click();
+    return true;
+  }
+
+  /** Select the Markdown page and nothing around it. */
+  selectAll() {
+    if (this.mdRoot) window.getSelection()?.selectAllChildren(this.mdRoot);
   }
 
   /** Stop asking (the session was refused); what is shown stays. */

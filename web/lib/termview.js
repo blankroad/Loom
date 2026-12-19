@@ -24,6 +24,7 @@
 //     parser-safe resync line, and the pane's log keeps every character.
 
 import { readClipboard, writeClipboard } from './gesture.js';
+import { hasMenu } from './menu.js';
 
 export const MAX_PENDING_WRITE_CHARS = 2 * 1024 * 1024;
 export const LARGE_PASTE_CHARS = 16 * 1024;
@@ -108,6 +109,7 @@ export class TermView {
   open(host) {
     this.host = host;
     this.term.open(host);
+    if (this.field) hasMenu(this.field);
     this.listen(host, 'paste', this.onPaste, true);
     this.listen(host, 'compositionstart', event => {
       if (event.isTrusted) this.composing = { epoch: this.o.epoch() };
@@ -356,6 +358,9 @@ export class TermView {
   }
 
   focus() { this.term.focus(); }
+
+  /** The element that has the keyboard while the terminal does. */
+  get field() { return this.term.textarea; }
 
   selection() { return this.term.getSelection(); }
 
