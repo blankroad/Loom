@@ -73,8 +73,9 @@ async function loom(context, extraEnv = {}) {
   const url = 'http://127.0.0.1:' + port;
 
   // The user goes through TCP with the browser token; the agent through the session's socket.
+  // 'agent' is the legacy agent; any other role is a named one.
   async function api(path, { role = 'human', method = 'GET', body, status = 200 } = {}) {
-    const headers = body ? { 'Content-Type': 'application/json' } : {};
+    const headers = { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(['human', 'agent'].includes(role) ? {} : { 'X-Loom-Agent': role }) };
     let reply;
     if (role === 'human') {
       reply = await fetch(url + '/api' + path, { method, headers: { ...headers, Authorization: 'Bearer ' + tokens.human },
@@ -127,8 +128,14 @@ async function release(api, id, role, ready = false) {
   return api('/panes/' + id + '/control', { method: 'POST', role,
     body: { action: 'release', generation, ...(ready ? { ready, inputRevision } : {}) } });
 }
-const write = async (api, id, data, role = 'agent') => api('/panes/' + id + '/input',
-  { method: 'POST', role, body: { data, generation: (await paneState(api, id)).generation } });
+// The user of a shared pane writes under its shareEpoch and names the run.
+async function write(api, id, data, role = 'agent') {
+  const { generation, shared, shareEpoch, run } = await paneState(api, id);
+  return api('/panes/' + id + '/input', { method: 'POST', role,
+    body: role === 'human' && shared ? { data, generation: shareEpoch, run } : { data, generation } });
+}
+const control = async (api, id, role, body, status = 200) => api('/panes/' + id + '/control',
+  { method: 'POST', role, status, body: { run: (await paneState(api, id)).run, ...body } });
 const outputOf = async (api, id) => (await api('/panes/' + id + '/output?cursor=0')).data;
 
 test('native PTY, multiple observers, and independent human input', async context => {
@@ -164,6 +171,35 @@ test('native PTY, multiple observers, and independent human input', async contex
   const freshLease = (await take(api, first)).pane.generation;
   assert.ok(freshLease > originalLease);
   await api('/panes/' + first + '/input', { method: 'POST', role: 'agent', body: { data: 'stale', generation: originalLease }, status: 409 });
+});
+
+test('native PTY: the user and an agent share input, and a forced take clears the unfinished line', async context => {
+  const api = await loom(context);
+  const id = await open(api, { kind: 'shell' });
+  const print = (a, b) => process.platform === 'win32' ? "Write-Output ('" + a + "' + '" + b + "')" : "printf '%s%s\\n' " + a + ' ' + b;
+  const printed = text => until(async () => (await outputOf(api, id)).includes(text), text);
+  // Retry while the shell starts: input accepted before ConPTY is ready counts as draining.
+  const settled = fn => until(async () => { try { return await fn(); } catch { return false; } }, 'an undrained pane');
+
+  await control(api, id, 'alice', { action: 'share', on: true });
+  await write(api, id, print('SHARED_', 'USER') + '\r', 'human');
+  await printed('SHARED_USER');
+  await settled(() => take(api, id, 'alice'));
+  await write(api, id, print('SHARED_', 'AGENT') + '\r', 'alice');
+  await printed('SHARED_AGENT');
+  await write(api, id, print('SHARED_', 'AGAIN') + '\r', 'human');
+  await printed('SHARED_AGAIN');
+  await settled(() => release(api, id, 'alice'));
+  await control(api, id, 'alice', { action: 'share', on: false });
+
+  await settled(() => take(api, id, 'human'));
+  await write(api, id, print('OLD_', 'LINE') + '; ', 'human');
+  await control(api, id, 'alice', { action: 'take' }, 409);
+  const { pane, event } = await control(api, id, 'alice', { action: 'force' });
+  assert.deepEqual([pane.ownerAgent, pane.dirty, event.type, event.cleared], ['alice', false, 'force', true]);
+  await write(api, id, print('FORCED_', 'AGENT') + '\r', 'alice');
+  await printed('FORCED_AGENT');
+  assert.ok(!(await outputOf(api, id)).includes('OLD_LINE'), 'the unfinished line never ran');
 });
 
 const linuxFixtures = process.env.LOOM_LINUX_FIXTURES === '1' && process.platform === 'linux';

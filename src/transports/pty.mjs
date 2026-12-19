@@ -121,8 +121,8 @@ export function openPty({ file, args, cols, rows, cwd, env }, { onData, onExit }
   });
   return {
     pid: term.pid,
-    // Accepted bytes stay queued (never discarded) until the program reads them; the
-    // queue is capped so a stalled program cannot absorb unbounded input.
+    // Accepted bytes stay queued until the program reads them, unless a forced take discards
+    // them; the queue is capped so a stalled program cannot absorb unbounded input.
     write(data) {
       if (data.length === 0) return;
       const bytes = Buffer.byteLength(data, 'utf8');
@@ -135,6 +135,8 @@ export function openPty({ file, args, cols, rows, cwd, env }, { onData, onExit }
       term.write(data);
     },
     backlog: () => backlog.pending(),
+    // A forced take drops the bytes still waiting here; returns how many (see pty-backlog.mjs).
+    discard: () => backlog.discard(),
     resize: (c, r) => term.resize(c, r),
     close: () => {
       try { term.kill(); } catch { /* already gone */ }

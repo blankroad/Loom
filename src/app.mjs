@@ -14,6 +14,13 @@
 // rename, show requests and tidy are the workspace's (src/workspace.mjs); GET /api/organization
 // tells a client which of them this server has, and which pane kinds it opens. A document pane's
 // text comes only from GET /api/panes/ID/doc?run=RUN, never from the static web paths.
+//
+// Input control is POST /api/panes/ID/control with { action }: take { run?, controlRevision? },
+// release { generation, ready?, inputRevision?, run? }, force { run, controlRevision? } (named
+// agents), share { on, run, controlRevision? } (the user and named agents) and guard { on, run,
+// controlRevision? } (the user). The reply is { pane, event? }. POST /api/panes/ID/input takes
+// { data, generation, run? }; the user of a shared pane sends its shareEpoch as generation, and
+// the run. GET /api/organization lists force, share and guard in `input`.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
@@ -205,17 +212,13 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     workspace.get(id); // 404 before reading the body
     const request = await body(req);
     if (action === 'control') {
-      if (request.action === 'take') return send(res, 200, { pane: workspace.view(workspace.take(id, who)) });
-      if (request.action === 'release') {
-        if (request.ready !== undefined && typeof request.ready !== 'boolean') throw httpError(400, 'ready must be a boolean');
-        const options = { generation: request.generation, ready: request.ready === true, inputRevision: request.inputRevision };
-        return send(res, 200, { pane: workspace.view(workspace.release(id, who, options)) });
-      }
-      throw httpError(400, "action must be 'take' or 'release'");
+      // take, release, force, share or guard. `event` is the input event this request made, if any.
+      const { pane, event } = workspace.control(id, who, request);
+      return send(res, 200, { pane: workspace.view(pane), ...(event ? { event } : {}) });
     }
     if (action === 'input') {
       if (typeof request.data !== 'string') throw httpError(400, 'data must be a string');
-      await workspace.input(id, who, request.data, request.generation);
+      await workspace.input(id, who, request.data, request.generation, { run: request.run });
       return send(res, 200, { ok: true });
     }
     if (action === 'resize') {

@@ -138,12 +138,24 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
     if (ready !== undefined) Object.assign(body, { ready, inputRevision: inputRevision ?? now.inputRevision });
     return api('/panes/' + id + '/control', { method: 'POST', role, body, status });
   };
-  // Writes under the pane's current generation unless one is given.
-  const write = async (id, data, role = 'agent', { status = 200, generation } = {}) => api('/panes/' + id + '/input',
-    { method: 'POST', role, body: { data, generation: generation ?? (await pane(id)).generation }, status });
+  // Writes under the marker the role has now unless one is given: the pane's generation, or for
+  // the user of a shared pane its shareEpoch together with the pane run.
+  const write = async (id, data, role = 'agent', { status = 200, generation, run } = {}) => {
+    const now = generation === undefined ? await pane(id) : null;
+    const sharing = role === 'human' && now?.shared;
+    const body = { data, generation: generation ?? (sharing ? now.shareEpoch : now.generation) };
+    const named = run ?? (sharing ? now.run : undefined);
+    return api('/panes/' + id + '/input', { method: 'POST', role, body: named === undefined ? body : { ...body, run: named }, status });
+  };
+  // force, share and guard on the pane run listed now.
+  const control = async (id, role, body, status = 200) => api('/panes/' + id + '/control',
+    { method: 'POST', role, body: { run: (await pane(id)).run, ...body }, status });
+  const force = (id, role, status) => control(id, role, { action: 'force' }, status);
+  const share = (id, role, on = true, status = 200) => control(id, role, { action: 'share', on }, status);
+  const guard = (id, on = true, role = 'human', status = 200) => control(id, role, { action: 'guard', on }, status);
   const output = async id => (await api('/panes/' + id + '/output?cursor=0')).data;
   const waitFor = (id, text, what = text) => until(async () => (await output(id)).includes(text), what);
-  return { url, port, tokens, human, server, api, open, take, release, write, output, pane, waitFor, sessionFile, socket, cliEnv };
+  return { url, port, tokens, human, server, api, open, take, release, force, share, guard, write, output, pane, waitFor, sessionFile, socket, cliEnv };
 }
 
 // Raw HTTP request with full control over Host and other headers.

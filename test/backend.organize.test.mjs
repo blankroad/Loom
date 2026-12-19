@@ -118,7 +118,7 @@ test('C1 strict by default: agent opens need a named agent, a purpose and a grou
   assert.equal(before.length, 1);
   assert.deepEqual([before[0].createdBy, before[0].createdByAgent], ['human', null], 'the default shell is the user\'s');
   assert.deepEqual(await loom.api('/organization', { role: 'alice' }), { version: 1, policy: 'strict', maxAgentPanes: 8, maxPanes: 64,
-    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null });
+    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null, input: ['force', 'share', 'guard'] });
 
   const refused = [
     ['alice', { kind: 'shell', group: 'fw' }, 'purpose_required'],
@@ -319,7 +319,7 @@ test('C5 an exited or failed pane keeps its key (409) until tidy or its creator 
 test('C6 per-agent and total limits in order; reuse at the limit', async context => {
   const loom = await startLoom(context, { LOOM_MAX_PANES: '4', LOOM_MAX_AGENT_PANES: '2' });
   assert.deepEqual(await loom.api('/organization', { role: 'alice' }), { version: 1, policy: 'strict', maxAgentPanes: 2, maxPanes: 4,
-    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null });
+    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null, input: ['force', 'share', 'guard'] });
   const post = (role, name, status) => loom.api('/panes', { method: 'POST', role, body: organized(name, 'fw'), status });
   const a1 = (await post('alice', 'one', 201)).pane;
   await post('alice', 'two', 201);
@@ -337,7 +337,7 @@ test('C6 per-agent and total limits in order; reuse at the limit', async context
 test('C6 configuration: a total of 1 starts; bad policy or limits fail; empty values mean unset', async context => {
   const one = await startLoom(context, { LOOM_MAX_PANES: '1' });
   assert.deepEqual(await one.api('/organization'), { version: 1, policy: 'strict', maxAgentPanes: 1, maxPanes: 1,
-    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null });
+    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null, input: ['force', 'share', 'guard'] });
 
   const config = env => serverConfig({ LOOM_PORT: '0', LOOM_SESSION_FILE: '/x/s.json', ...env });
   assert.deepEqual([config({}).agentPolicy, config({}).maxAgentPanes], ['strict', 8]);

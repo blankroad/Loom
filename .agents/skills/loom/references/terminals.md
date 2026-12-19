@@ -30,13 +30,38 @@ Pick the pane by the target. Local builds go in `shell`. A remote device's own t
 
 The lease belongs to exactly one principal at a time: the user, or one agent by its `LOOM_AGENT` name (without one, the shared legacy agent `agent`). Each change bumps a `generation`, and every `send`/`run` is checked against the lease you hold.
 
-- **The user always wins.** A user take preempts an agent. An agent never takes input from the user or from another agent.
-- **Dirty after user typing.** If the user typed in the pane, `dirty` is true and agents can't `take` until the user releases it as ready in the UI. That step confirms the prompt or device state. Only the user can mark a pane ready.
-- **Draining.** If input accepted earlier is still queued because the program hasn't read it yet, ownership changes are refused with `draining` (exit 3). Retry after a short pause.
+- **The user always wins.** A user take preempts an agent. A plain `take` never takes input from the user, and nothing takes it from another agent. `take --force` does take it from the user ([below](#take-input-from-the-user)).
+- **Dirty after user typing.** If the user typed in the pane, `dirty` is true and a plain `take` is refused until the user releases it as ready in the UI. That step confirms the prompt or device state. Only the user can mark a pane ready.
+- **Draining.** If input accepted earlier is still queued because the program hasn't read it yet, a take, a release and turning sharing on are refused with `draining` (exit 3). Retry after a short pause. Turning sharing off and `take --force` don't wait.
 - **Lease changes drop queued input.** On UART, bytes not yet sent are dropped at the next 256-byte chunk once the lease or connection changes. Nothing is retried.
 - **Finish cleanly.** `release` right after your input is done. If the program is still running, leave it running. Your lease only controls typing.
 
 If `take` returns exit 3, keep observing with `read`/`watch` and tell the user who holds input. Don't loop on `take`.
+
+### Share a pane
+
+`share ID` turns sharing on. The user and any named agent can do it. Sharing is off on a new pane.
+
+- The user types without taking input. One agent at a time can `take` and type too; a second agent gets exit 3. In a shared pane the user's typing (`dirty`) doesn't refuse your `take`.
+- Both type into the same line or full-screen program. Loom doesn't separate the two, so a `run` can join a line the user has half typed. Look at the prompt before you submit.
+- Turning it on while the user types loses none of their keys.
+- `share ID --off` works for the agent that turned it on; the user can always turn it off. The agent's lease goes on, and the user can no longer type until they take input. An agent may share the pane again later unless the user locked it.
+- When the user takes input in a shared pane, sharing ends and the user holds it alone.
+- Nobody but the user can close a shared pane, and `tidy` keeps it (`shared`). Turn sharing off first.
+
+### Take input from the user
+
+`take ID --force` takes a pane the user holds, or one the user typed in and released without marking it ready. It works at once, also in the middle of their typing.
+
+1. Input of the old lease that Loom hasn't sent is dropped: the terminal's backlog or the UART queue.
+2. If the user had typed (`dirty`), Loom gives the terminal one key meant to clear the line: Ctrl-U in shell, SSH and UART panes, Escape in a local shell on Windows. Then the pane is no longer `dirty`, although Loom can't see whether the line is gone.
+3. stderr says who it was taken from, whether that key was passed on and how many bytes were dropped. The pane's `inputEvents` keeps the same record; `cleared: true` there means the key was passed on, not that the line is gone.
+
+Limits: bytes the driver, the kernel, the shell or the remote side already has can't be recalled. Ctrl-U in bash clears only from the cursor to the start of the line, and only the current line of a multi-line command. A full-screen program may read either key as a command. So `read ID` afterwards and don't run anything while the line is unclear.
+
+Refused with `locked` (exit 3) on a pane the user locked, even for the agent that holds its input (that lease goes on, and a plain `take` still succeeds), and while the user holds a pane they took back from an agent or from sharing, until they release or share it. Another agent's lease is `agent_owns` (exit 3). Plain `take` never turns into a forced one.
+
+The user's lock (`guarded` in `list`) refuses `take --force` and turning sharing on. It leaves plain `take`, a running share and your lease alone, and lasts as long as the pane run. Agents can't set or clear it.
 
 ## Observing
 
@@ -52,7 +77,7 @@ If `take` returns exit 3, keep observing with `read`/`watch` and tell the user w
 | UART | If the device was opened with a known USB serial number and the same device returns at the same path within 10 s, it reopens silently (`starting` meanwhile; opening the same purpose then returns that pane, even while the device is unplugged). Otherwise the pane goes to `error` and the user reopens it | After `[loom] serial port … reopened; take input again`, `take` again. The lease was invalidated |
 | Shell | No reconnect | Open a new shell if needed |
 
-Never replay earlier input automatically after a reconnect. Check the prompt or device state first, then type again if the task still requires it. A UART reconnect also clears ownership, so someone can take input on the reopened device.
+Never replay earlier input automatically after a reconnect. Check the prompt or device state first, then type again if the task still requires it. A UART reconnect also clears ownership, so someone can take input on the reopened device. It turns sharing off too, whoever turned it on (`inputEvents` records `invalidated`); the user's lock stays.
 
 ## CAN panes
 

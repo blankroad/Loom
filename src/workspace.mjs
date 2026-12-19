@@ -13,6 +13,10 @@
 // locks it against agents. Policy 'strict' (the server default) requires every agent open to
 // be organized; 'compat' keeps unnamed opens as before. Views add purpose, name, nameBy, and
 // reveal (the latest show request) once one was made.
+//
+// Input control (src/ownership.mjs has the rules): take and release, and force, share and guard.
+// Views add shared, sharedBy, sharedAt, shareEpoch, controlRevision, guarded, reclaimed and
+// inputEvents on every pane; on read-only panes they keep their initial values.
 
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -22,7 +26,7 @@ import {
   DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES, ORGANIZATION_VERSION, POLICY_REASONS, PURPOSE, PURPOSE_RULE,
 } from './config.mjs';
 import { OutputBuffer } from './output.mjs';
-import { Ownership } from './ownership.mjs';
+import { Ownership, permit } from './ownership.mjs';
 import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs';
 import { checkSerialDevice, openUart, validateUart } from './transports/uart.mjs';
 import { openCan, validateCan } from './transports/can.mjs';
@@ -43,6 +47,17 @@ export const GROUP_MAX = 64;
 export const POLICIES = ['strict', 'compat'];
 export { ORGANIZATION_VERSION, POLICY_REASONS, PURPOSE };
 export const SHOW_INTERVAL_MS = 2000;
+export const INPUT_FEATURES = Object.freeze(['force', 'share', 'guard']);
+
+/**
+ * The key a forced take sends, meant to clear what the user was typing: Escape in a local shell of a
+ * Windows server (PowerShell), Ctrl-U in every other shell, SSH and UART pane. A full-screen
+ * program may read either key as something else.
+ */
+export function clearLineKey(kind, platform = process.platform) {
+  return kind === 'shell' && platform === 'win32' ? '\x1b' : '\x15';
+}
+
 const TIDY_APPLY_MAX = 1024;
 export const NAME_MAX = 64;
 const FIX = 'loom open shell --name build --group <task>';
@@ -168,11 +183,12 @@ export class Workspace {
 
   /**
    * What GET /api/organization reports: the feature version, the policy, the limits, the pane
-   * kinds this server opens and the document folder (LOOM_DOC_ROOT's real path, or null).
+   * kinds this server opens, the document folder (LOOM_DOC_ROOT's real path, or null) and the
+   * control actions it knows beyond take and release.
    */
   organization() {
     return { version: ORGANIZATION_VERSION, policy: this.policy, maxAgentPanes: this.maxAgentPanes, maxPanes: this.maxPanes,
-      kinds: [...KINDS], docRoot: this.docRoot };
+      kinds: [...KINDS], docRoot: this.docRoot, input: [...INPUT_FEATURES] };
   }
 
   list() {
@@ -193,6 +209,7 @@ export class Workspace {
       id: pane.id, run: pane.run, kind: pane.kind, title: pane.title, group: pane.group,
       owner: pane.ownership.owner, ownerAgent: pane.ownership.ownerAgent,
       generation: pane.ownership.generation, dirty: pane.ownership.dirty, inputRevision: pane.ownership.inputRevision,
+      ...pane.ownership.view(),
       createdBy: roleOf(pane.createdBy), createdByAgent: pane.createdBy === 'human' ? null : pane.createdBy,
       watched: watchingAgents.length > 0, watchingAgents, status: pane.status, exitCode: pane.exitCode,
       purpose: pane.purpose, name: pane.name, nameBy: pane.nameBy,
@@ -363,7 +380,7 @@ export class Workspace {
     }
     const pane = {
       id: this.#nextId, run: this.#instance + '-' + this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
-      output: new OutputBuffer(this.retain), ownership: new Ownership(), session: null, cols, rows,
+      output: new OutputBuffer(this.retain), ownership: new Ownership({ now: () => this.now() }), session: null, cols, rows,
       purpose, name: displayName, nameBy: displayName === null ? null : createdBy, reveal: null, spec, key,
     };
     this.#panes.set(pane.id, pane);
@@ -382,7 +399,7 @@ export class Workspace {
         pane.ownership.invalidate();
         pane.session?.invalidate?.();
       },
-      current: generation => live() && pane.ownership.generation === generation,
+      current: marker => live() && pane.ownership.accepts(marker),
       onExit: code => {
         if (!live()) return;
         pane.status = 'exited';
@@ -486,6 +503,7 @@ export class Workspace {
   #tidyReasons(pane, principal) {
     const keep = [];
     if (pane.ownership.holder !== null) keep.push('input_held');
+    if (pane.ownership.shared) keep.push('shared');
     if (this.watchers(pane.id).some(agent => agent !== principal)) keep.push('watched');
     if (pane.ownership.dirty) keep.push('dirty');
     if (pane.nameBy === 'human' && pane.name !== null) keep.push('name_locked');
@@ -502,9 +520,9 @@ export class Workspace {
    * and nothing is closed. With `apply` ([{ id, run }, …]) each entry is checked again now and
    * closed only if it is still a candidate in that run: { group, results: [{ id, run, result:
    * 'closed' | 'kept' | 'gone', reason }] }. Candidates are the agent's exited or failed panes,
-   * its running shells (idle_shell) and its document panes (idle_doc); a pane is kept while anyone holds its input, another agent watches
-   * it, the user typed in it, the user named it, it is starting, or it is a live SSH, UART, CAN
-   * or ETH connection.
+   * its running shells (idle_shell) and its document panes (idle_doc); a pane is kept while
+   * anyone holds its input, it is shared, another agent watches it, the user typed in it, the user
+   * named it, it is starting, or it is a live SSH, UART, CAN or ETH connection.
    */
   tidy(principal, request = {}) {
     if (principal === 'human') throw httpError(403, 'tidy is for agents; the user closes panes in the window');
@@ -552,6 +570,104 @@ export class Workspace {
     return { group, results };
   }
 
+  /**
+   * One control request ({ action, ... }): { pane, event }, where event is the input event this
+   * request made, or null. take and release ignore fields they do not know, as they always did;
+   * force, share and guard refuse them. Everything happens in one step, without waiting.
+   */
+  control(id, principal, request) {
+    const { action, run, controlRevision } = request;
+    const events = this.get(id).ownership.inputEvents;
+    const last = events.at(-1)?.seq ?? 0;
+    let pane;
+    if (action === 'take') pane = this.take(id, principal, { run, controlRevision });
+    else if (action === 'release') {
+      if (request.ready !== undefined && typeof request.ready !== 'boolean') throw httpError(400, 'ready must be a boolean');
+      pane = this.release(id, principal, { generation: request.generation, ready: request.ready === true, inputRevision: request.inputRevision, run });
+    } else if (['force', 'share', 'guard'].includes(action)) {
+      const { action: _, ...options } = request;
+      pane = this[action](id, principal, options);
+    } else throw httpError(400, "action must be 'take', 'release', 'force', 'share' or 'guard'");
+    const event = pane.ownership.inputEvents.at(-1);
+    return { pane, event: event && event.seq > last ? { ...event } : null };
+  }
+
+  // The checks force, share and guard share, in order: fields (400), who may ever do this and
+  // panes without input (403), then the run, the status and the control revision (409).
+  #controllable(id, action, principal, request, fields, { ready }) {
+    for (const field of Object.keys(request)) {
+      if (!fields.includes(field)) throw httpError(400, 'action ' + action + ' takes only ' + fields.join(', '));
+    }
+    if (fields.includes('on') && typeof request.on !== 'boolean') throw httpError(400, 'on must be true or false');
+    if (typeof request.run !== 'string' || !request.run) throw httpError(400, 'run must name the pane run (from list --json)');
+    this.#revision(request);
+    const pane = this.get(id);
+    permit(action, principal);
+    refuseCaptureInput(pane);
+    this.#current(id, request.run);
+    if (!ready(pane.status)) throw refused(409, 'Pane ' + id + ' is ' + pane.status + '; nothing was changed', 'not_running');
+    this.#unchanged(pane, request);
+    return pane;
+  }
+
+  // controlRevision is optional, and means something only together with the run it counts in.
+  #revision({ run, controlRevision }) {
+    if (controlRevision === undefined) return;
+    if (!Number.isSafeInteger(controlRevision)) throw httpError(400, 'controlRevision must be the pane\'s controlRevision');
+    if (run === undefined) throw httpError(400, 'controlRevision needs run');
+  }
+
+  #unchanged(pane, { controlRevision }) {
+    if (controlRevision !== undefined && controlRevision !== pane.ownership.controlRevision) {
+      throw refused(409, 'Input control of pane ' + pane.id + ' changed since this was decided; look at the pane again', 'stale_control');
+    }
+  }
+
+  // Run one ownership change, then drop the transport's input whose marker no longer holds.
+  #change(pane, act) {
+    const { generation, shareEpoch } = pane.ownership;
+    act(pane.ownership);
+    if (pane.ownership.generation !== generation || pane.ownership.shareEpoch !== shareEpoch) pane.session?.invalidate?.();
+    return pane;
+  }
+
+  /**
+   * A named agent takes input from the user, or a free pane whatever was typed in it ({ run,
+   * controlRevision? }). Never refused as draining: the unsent input of the old lease is dropped,
+   * and on a pane the user typed in the transport gets one key meant to clear the line
+   * (clearLineKey), as the first write under the agent's lease. The event's `cleared` says only
+   * that the transport took the key, not that the program cleared the line. Bytes the driver, the kernel or the remote side has cannot be recalled.
+   */
+  force(id, principal, request = {}) {
+    const pane = this.#controllable(id, 'force', principal, request, ['run', 'controlRevision'], { ready: status => status === 'running' });
+    return this.#change(pane, ownership => ownership.force(principal, {
+      discard: () => {
+        try { return pane.session.discard?.() ?? 0; } catch (error) {
+          throw refused(409, 'The input waiting in pane ' + id + ' cannot be dropped (' + error.message + '); nothing was changed', 'cannot_discard');
+        }
+      },
+      clear: generation => {
+        try {
+          // The lease may end before a serial driver takes the key; nobody waits for it.
+          pane.session.write(clearLineKey(pane.kind, this.platform), generation)?.catch?.(() => {});
+          return true;
+        } catch { return false; }
+      },
+    }));
+  }
+
+  /** Turn sharing on or off ({ on, run, controlRevision? }): the user, or a named agent. */
+  share(id, principal, request = {}) {
+    const pane = this.#controllable(id, 'share', principal, request, ['on', 'run', 'controlRevision'], { ready: status => status === 'running' });
+    return this.#change(pane, ownership => ownership.share(principal, request.on, { beforeChange: this.#drained(pane) }));
+  }
+
+  /** The user's lock against agents' force and sharing ({ on, run, controlRevision? }). */
+  guard(id, principal, request = {}) {
+    const pane = this.#controllable(id, 'guard', principal, request, ['on', 'run', 'controlRevision'], { ready: status => status !== 'exited' && status !== 'error' });
+    return this.#change(pane, ownership => ownership.guard(principal, request.on));
+  }
+
   // Handoff barrier: a PTY lease does not change while input accepted under it is still
   // queued in process memory. The caller gets 409 and retries once the program reads.
   #drained(pane) {
@@ -564,31 +680,35 @@ export class Workspace {
     };
   }
 
-  take(id, role) {
+  // `run` and `controlRevision` are optional on a take, `run` on a release: older clients send none.
+  take(id, role, request = {}) {
     const pane = this.get(id);
     refuseCaptureInput(pane);
+    this.#revision(request);
+    if (request.run !== undefined) this.#current(id, request.run);
     if (pane.status === 'exited' || pane.status === 'error') throw httpError(409, 'Pane ' + id + ' is ' + pane.status);
-    const before = pane.ownership.generation;
-    pane.ownership.take(role, { beforeChange: this.#drained(pane) });
-    if (pane.ownership.generation !== before) pane.session?.invalidate?.();
-    return pane;
+    this.#unchanged(pane, request);
+    return this.#change(pane, ownership => ownership.take(role, { beforeChange: this.#drained(pane) }));
   }
 
-  release(id, role, options = {}) {
+  release(id, role, { run, ...options } = {}) {
     const pane = this.get(id);
-    const before = pane.ownership.generation;
-    pane.ownership.release(role, { ...options, beforeChange: this.#drained(pane) });
-    if (pane.ownership.generation !== before) pane.session?.invalidate?.();
-    return pane;
+    if (run !== undefined) this.#current(id, run);
+    return this.#change(pane, ownership => ownership.release(role, { ...options, beforeChange: this.#drained(pane) }));
   }
 
   // Every check happens before anything changes. The returned promise settles when the
   // transport has accepted the bytes (PTY: written to the master; UART: handed to the
-  // serial driver).
-  async input(id, role, data, generation) {
+  // serial driver). `generation` is the lease's, or the share epoch for the user of a shared
+  // pane, who also names the pane `run` (optional otherwise).
+  async input(id, role, data, generation, { run } = {}) {
     const pane = this.get(id);
     refuseCaptureInput(pane);
+    if (run !== undefined) this.#current(id, run);
     if (!pane.session || pane.status !== 'running') throw httpError(409, 'Pane ' + id + ' is ' + pane.status + '; input was not sent');
+    if (role === 'human' && run === undefined && pane.ownership.needsRun) {
+      throw refused(400, 'Input to a shared pane must name the pane run', 'run_required');
+    }
     pane.ownership.check(role, generation);
     if (data.length === 0) return; // nothing to send, nothing typed
     const sent = pane.session.write(data, generation);
@@ -607,7 +727,7 @@ export class Workspace {
   }
 
   // The user closes any pane. An agent closes only a pane it opened, and only while no
-  // other principal holds its input; the check and the close happen in one step. The pane leaves
+  // other principal holds its input and it is not shared; the check and the close happen in one step. The pane leaves
   // the list, its key and every watch list at once; the returned promise resolves when its
   // transport has finished closing (a document pane: the read in progress let go of its file).
   close(id, principal = 'human') {
@@ -618,6 +738,10 @@ export class Workspace {
       if (holder !== null && holder !== principal) {
         throw Object.assign(httpError(409, (holder === 'human' ? 'The user' : 'Agent ' + holder) + ' owns input on pane ' + id + '; it was not closed'),
           { reason: holder === 'human' ? 'human_owns' : 'agent_owns' });
+      }
+      // The user may be typing, whoever turned sharing on.
+      if (pane.ownership.shared) {
+        throw refused(409, 'Pane ' + id + ' is shared with the user; it was not closed. Turn sharing off first (loom share ' + id + ' --off)', 'shared');
       }
     }
     this.#panes.delete(id);

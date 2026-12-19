@@ -1,8 +1,10 @@
 // UART sessions through serialport.
 //
 // Writes go through one bounded transmit queue per pane (64 KiB). Each request carries
-// the lease generation it was admitted under; the queue sends it in 256-byte chunks and
-// drops the rest at the next chunk boundary once the lease or the connection changes.
+// the marker it was admitted under (the lease generation, or the share epoch for the user of a
+// shared pane); the queue sends it in 256-byte chunks and drops the rest at the next chunk
+// boundary once that marker or the connection no longer holds (`current`). A forced take drops
+// the whole queue (discard).
 // A write resolves when every byte has been handed to the serial driver and rejects on
 // saturation, a lease change, a lost connection or a driver error. Nothing is retried.
 //
@@ -77,7 +79,7 @@ export function openUart({ target, baudRate }, events, options = {}) {
   const pollMs = options.reconnectPollMs ?? RECONNECT_POLL_MS;
   const queueMax = options.txQueueMax ?? TX_QUEUE_MAX;
   let serial = null;
-  let conn = null; // { port, epoch, queue: [{ bytes, offset, generation, resolve, reject }], queued, pumping }
+  let conn = null; // { port, epoch, queue: [{ bytes, offset, generation, resolve, reject }], queued, pumping, inflight: { item, bytes } | null }
   let epochs = 0;
   let identity = null;
   let closed = false;
@@ -105,7 +107,7 @@ export function openUart({ target, baudRate }, events, options = {}) {
           candidate.close(() => {});
           return reject(new Error('closed'));
         }
-        const connection = { port: candidate, epoch: ++epochs, queue: [], queued: 0, pumping: false };
+        const connection = { port: candidate, epoch: ++epochs, queue: [], queued: 0, pumping: false, inflight: null };
         conn = connection;
         candidate.on('data', bytes => { if (conn === connection) onData(decoder.write(bytes)); });
         candidate.on('error', () => lost(connection));
@@ -185,6 +187,7 @@ export function openUart({ target, baudRate }, events, options = {}) {
           continue;
         }
         const chunk = item.bytes.subarray(item.offset, item.offset + TX_CHUNK);
+        connection.inflight = { item, bytes: chunk.length };
         try {
           await writeChunk(connection.port, chunk);
         } catch (error) {
@@ -193,6 +196,7 @@ export function openUart({ target, baudRate }, events, options = {}) {
           lost(connection);
           return;
         }
+        connection.inflight = null;
         if (connection !== conn) return; // lost meanwhile; its queue was already rejected
         if (queue[0] !== item) continue; // rejected meanwhile
         item.offset += chunk.length;
@@ -235,7 +239,17 @@ export function openUart({ target, baudRate }, events, options = {}) {
       pump(connection);
       return done;
     },
-    // The lease changed: drop everything queued for the old one.
+    // A forced take: drop the whole queue. Returns the bytes never handed to the driver; the
+    // chunk in the driver still goes out and is not counted.
+    discard() {
+      const connection = conn;
+      if (!connection) return 0;
+      const { inflight, queue } = connection;
+      const dropped = connection.queued - (inflight && queue[0] === inflight.item ? inflight.bytes : 0);
+      rejectQueued(connection, fail(409, 'An agent took input over; the rest of this input was dropped'));
+      return dropped;
+    },
+    // The lease changed: drop everything queued under a marker that no longer holds.
     invalidate() {
       const connection = conn;
       if (!connection) return;
