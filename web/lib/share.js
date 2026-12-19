@@ -19,7 +19,7 @@ export const STATE_WORDS = new Set(['free', 'you', 'shared', 'locked']);
 const agentText = id => (STATE_WORDS.has(id) ? 'agent ' + id : id);
 
 /** The agent holding a pane's lease, as text, or null. */
-const holderText = info => (info?.owner === 'agent' ? agentText(ownerName(info)) : null);
+export const holderText = info => (info?.owner === 'agent' ? agentText(ownerName(info)) : null);
 
 /** Whether the server behind this pane view knows sharing and the lock. */
 export const supportsShare = info => typeof info?.shared === 'boolean';
@@ -70,6 +70,15 @@ export function isOlder(current, next) {
 
 /** What the input button and Ctrl+Shift+X do: release what the user holds alone, else take it alone. */
 export const inputAction = info => (info.owner === 'human' && !info.shared ? 'release' : 'take');
+
+export const ended = info => info?.status === 'exited' || info?.status === 'error';
+
+/**
+ * Whether the input command is off, for the header's ⌨ button and the menus alike: on read-only and
+ * ended panes, and while an input change or the release question of the pane waits (`busy`).
+ */
+export const inputButtonDisabled = (info, busy = false) => !takesInput(info.kind) || ended(info) || busy;
+export const INPUT_BUSY = 'An input change is under way';
 
 /** Whether an open release question still asks about the lease the user holds. */
 export const questionHolds = (asked, now) => now.run === asked.run && now.owner === 'human' && !now.shared && now.generation === asked.generation;

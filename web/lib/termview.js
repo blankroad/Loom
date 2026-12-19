@@ -23,6 +23,8 @@
 //  4. Screen writes are capped while xterm is behind; the dropped span is noted on screen with a
 //     parser-safe resync line, and the pane's log keeps every character.
 
+import { readClipboard, writeClipboard } from './gesture.js';
+
 export const MAX_PENDING_WRITE_CHARS = 2 * 1024 * 1024;
 export const LARGE_PASTE_CHARS = 16 * 1024;
 export const SCROLLBACK_LINES = 50_000;
@@ -34,6 +36,9 @@ export async function loadTerminalFont() {
   // xterm measures character cells when the first pane opens.
   await Promise.allSettled(['400', '700', 'italic 400', 'italic 700'].map(style => fonts.load(`${style} 13px "Loom Terminal"`)));
 }
+
+// What xterm changes on its helper textarea for a right-click (Clipboard.ts moveTextAreaUnderMouseCursor).
+const HELPER_PLACE = ['left', 'top', 'width', 'height', 'zIndex'];
 
 const USER_EVENTS = new Set(['keydown', 'keypress', 'input', 'beforeinput', 'paste', 'textInput']);
 // DEC private modes whose only effect is to make the terminal generate input on its own.
@@ -115,6 +120,25 @@ export class TermView {
       // A cancelled composition (no text) commits nothing, so its epoch must not wait for the next key.
       if (started && event.data) this.composed = { text: event.data, epoch: started.epoch };
     }, true);
+    // A right-click makes xterm move its helper textarea under the pointer for the browser's own
+    // menu: on mousedown in Firefox, on contextmenu elsewhere. Remember its place before that.
+    this.listen(host, 'mousedown', event => { this.helperPlace = event.button === 2 ? this.readHelper() : null; }, true);
+    this.listen(host, 'contextmenu', () => { this.helperPlace ??= this.readHelper(); }, true);
+  }
+
+  readHelper() {
+    const style = this.term.textarea?.style;
+    return style ? Object.fromEntries(HELPER_PLACE.map(name => [name, style[name]])) : null;
+  }
+
+  /**
+   * A Loom menu opens instead of the browser's: put the helper textarea back where it was. Left
+   * under the pointer it would cover the text there, and an input method would open its
+   * candidates there, until the cursor moves. (Its copied selection goes when it loses the focus.)
+   */
+  settleHelper() {
+    if (this.helperPlace && this.term.textarea) Object.assign(this.term.textarea.style, this.helperPlace);
+    this.helperPlace = null;
   }
 
   listen(target, type, handler, capture) {
@@ -172,7 +196,7 @@ export class TermView {
     const key = event.key.toLowerCase();
     if (event.ctrlKey && event.shiftKey && !event.altKey && key === 'c') {
       const text = this.term.getSelection();
-      if (text) navigator.clipboard?.writeText(text).catch(() => {});
+      if (text) writeClipboard(text);
       event.preventDefault();
       return false;
     }
@@ -184,13 +208,19 @@ export class TermView {
     return true;
   }
 
-  /** Ctrl+Shift+V: the clipboard read is asynchronous, so bind it to the lease at the keypress. */
-  pasteFromClipboard() {
+  /**
+   * Ctrl+Shift+V and the menu's Paste: the clipboard read is asynchronous, so bind it to the lease
+   * at the keypress or click. Resolves 'failed' (no clipboard, or refused), 'empty', or 'done' once
+   * the text went to paste(), which checks the lease again and may still discard it.
+   */
+  async pasteFromClipboard() {
     const epoch = this.o.epoch();
-    if (epoch === null) return this.stale(0);
-    const read = navigator.clipboard?.readText?.();
-    if (!read) return;
-    return Promise.resolve(read).then(text => this.paste(text, epoch), () => {});
+    if (epoch === null) { this.stale(0); return 'done'; }
+    const { text, failed } = await readClipboard();
+    if (failed) return 'failed';
+    if (!text) return 'empty';
+    this.paste(text, epoch);
+    return 'done';
   }
 
   onPaste = event => {
@@ -207,7 +237,7 @@ export class TermView {
    * when the paste gesture began; it is checked before and after the large-paste confirmation.
    */
   paste(text, epoch) {
-    if (!text) return;
+    if (!text || this.disposed) return;
     if (epoch === null || epoch === undefined || epoch !== this.o.epoch()) return this.stale(text.length);
     if (text.length > LARGE_PASTE_CHARS && this.o.onLargePaste && !this.o.onLargePaste(text)) return;
     if (epoch !== this.o.epoch()) return this.stale(text.length);
@@ -327,7 +357,41 @@ export class TermView {
 
   focus() { this.term.focus(); }
 
+  selection() { return this.term.getSelection(); }
+
+  selectAll() { this.term.selectAll(); }
+
+  scrollToLatest() { this.term.scrollToBottom(); }
+
+  /** A full-screen program (an editor, a pager) is on: it has no scrollback, and only it can redraw its screen. */
+  get fullScreen() { return this.term.buffer.active.type === 'alternate'; }
+
+  /**
+   * Empty the screen and scrollback of this window, keeping the cursor's line (the prompt). Nothing
+   * is sent: the program, the server's output, the log view and other windows don't know.
+   *
+   * xterm's clear() does nothing when the cursor is on the first row without scrollback, whatever
+   * is below it. Then the rows below are erased by a local write: to row 2, erase it and the rest,
+   * back to row 1. It keeps the column and leaves the program's saved cursor alone.
+   * Past the end of a full row the cursor waits to wrap, and any move would end that: the next
+   * letter would overwrite the last one. From there erasing to the end takes just the rows below.
+   *
+   * Output xterm has not drawn yet goes first: where the cursor is, is known only after it.
+   */
+  clear() {
+    if (this.disposed || this.fullScreen) return;
+    this.term.clearSelection();
+    if (this.pending) { this.term.write('', () => this.clear()); return; }
+    const { baseY, cursorX, cursorY } = this.term.buffer.active;
+    if (baseY !== 0 || cursorY !== 0) { this.term.clear(); return; }
+    if (this.term.rows < 2) return;
+    const erase = cursorX >= this.term.cols ? '\x1b[J' : '\x1b[2d\x1b[2K\x1b[J\x1b[1d';
+    this.pending += erase.length;
+    this.term.write(erase, () => this.written(erase.length));
+  }
+
   dispose() {
+    this.disposed = true;
     for (const d of this.disposables.splice(0)) { try { d.dispose(); } catch { /* already gone */ } }
     this.term.dispose();
   }

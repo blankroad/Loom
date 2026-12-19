@@ -19,11 +19,18 @@
 // and the user can lock a pane against both (pane header: ⌨, Share, Lock). An agent turning
 // sharing on or taking input leaves a notice that stays, with a button that undoes it while
 // nothing has changed since (lib/share.js).
+//
+// Context menus: a terminal, a pane's header and ended strip, a tab and the pane list have their
+// own (lib/menus.js has the items, lib/menu.js the component). One is open at a time. An item acts
+// on the pane run its menu was opened for, and is checked again when it is chosen.
 
 import { CAPTURE_KINDS, createApi, forgetToken, loadToken, takesInput, validateSpec } from './lib/api.js';
 import * as F from './lib/find.js';
+import { writeClipboard } from './lib/gesture.js';
 import * as L from './lib/layout.js';
-import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
+import { contextKey, shortcut, SHORTCUT_HELP } from './lib/keys.js';
+import { openMenu } from './lib/menu.js';
+import * as M from './lib/menus.js';
 import { closeQuestion, PaneView } from './lib/pane.js';
 import * as R from './lib/reveal.js';
 import * as SH from './lib/share.js';
@@ -92,7 +99,14 @@ export class Workspace {
     this.lastSwitchAt = 0;
     this.composing = false;
     this.finder = null;
-    this.tabMenu = null;
+    // The open context menu (lib/menu.js), what it belongs to ({ id } or { tab }), and how the last
+    // key asked for one: 'taken' here or 'passed' to the shell (bindMenus).
+    this.menu = null;
+    this.menuOwner = null;
+    this.menuKey = null;
+    this.menuPress = false; // the last press can ask for a menu, so its contextmenu has a pointer
+    this.pressComposing = false;
+    this.menuRuns = new Set(); // panes a menu's Close, Reopen or clean-up is working on
     // The pane list: the saved choices (open, mode, collapsed groups) and what is only this
     // page's: the peek of a narrow window, the window width, the items on screen and the
     // keyboard's place in the tree. Ready before the first render (lib/sidebar.js).
@@ -107,6 +121,7 @@ export class Workspace {
     this.bindActivity();
     this.bindFinder();
     this.bindSidebar();
+    this.bindMenus();
     new ResizeObserver(() => this.clampAll()).observe(this.root);
   }
 
@@ -134,6 +149,7 @@ export class Workspace {
     this.tabs.splice(at, 1);
     tab.page.remove();
     tab.button?.remove();
+    if (this.menuOwner?.tab === tab) this.closeMenu('gone');
     if (this.activeKey === tab.key) {
       this.activeKey = null;
       this.activate(this.tabs[Math.max(0, at - 1)].key, { content: true });
@@ -150,6 +166,7 @@ export class Workspace {
     // Visiting a tab answers the show requests of its panes.
     for (const [badge, entry] of this.showBadges) if (L.contains(tab.tree, entry.id)) this.showBadges.delete(badge);
     if (key !== this.activeKey) {
+      this.closeMenu();
       const previous = this.activeKey ? this.tabByKey(this.activeKey) : null;
       if (previous) {
         previous.viewports = this.saveViewports(previous);
@@ -424,7 +441,7 @@ export class Workspace {
 
   /** A palette, dialog, menu, panel or name editor the user has open. */
   overlayOpen() {
-    if (this.finder || this.tabMenu || this.side.peek) return true;
+    if (this.finder || this.menu || this.side.peek) return true;
     if (!$('#help-panel').hidden || !$('#new-tab-name').hidden) return true;
     for (const view of this.views.values()) if (view.renaming || view.releaseAsk) return true;
     return false;
@@ -553,6 +570,7 @@ export class Workspace {
   authFailed() {
     if (this.unauthorized) return;
     this.unauthorized = true;
+    this.closeMenu();
     forgetToken();
     clearTimeout(this.listTimer);
     for (const view of this.views.values()) { view.poller.stop(); view.docView?.stop(); }
@@ -687,21 +705,21 @@ export class Workspace {
     return !!view && view.info.kind !== 'doc' && (view.info.kind === 'shell' || this.specs.has(id) || typeof view.info.target === 'string');
   }
 
-  reopen(id) {
+  async reopen(id) {
     const view = this.views.get(id);
     if (!view || !this.canReopen(id)) return;
     const spec = this.specs.get(id) ?? (view.info.kind === 'shell' ? { kind: 'shell' }
       : { kind: view.info.kind, target: view.info.target, ...(view.info.baudRate ? { baudRate: view.info.baudRate } : {}),
         ...(view.info.filter ? { filter: view.info.filter } : {}), ...(view.info.display ? { display: view.info.display } : {}),
         ...(view.info.decodeAs ? { decodeAs: view.info.decodeAs } : {}) });
-    this.openPane(spec, { replace: id, takeInput: true });
+    await this.openPane(spec, { replace: id, takeInput: true });
   }
 
-  async close(id, { confirmRunning = true } = {}) {
+  async close(id, { confirmRunning = true, fromList = false } = {}) {
     const view = this.views.get(id);
     if (!view) return;
-    // A document pane closes without a question: it only stops watching its file.
-    const question = closeQuestion(view.info);
+    // A document pane closes without a question, except from the pane list: it only stops watching its file.
+    const question = closeQuestion(view.info, { fromList });
     if (confirmRunning && question && !window.confirm(question)) return;
     try {
       await this.api.close(id);
@@ -735,6 +753,7 @@ export class Workspace {
     this.views.delete(id);
     this.specs.delete(id);
     view?.dispose();
+    if (this.menu && this.menuOwner?.id === id) this.closeMenu('gone');
     if (tab && !tab.tree && tab.key !== T.MAIN && !tab.draft) {
       this.removeTab(tab);
       return null;
@@ -757,6 +776,9 @@ export class Workspace {
     const view = this.views.get(id);
     if (!view) return false;
     const { run } = view.info;
+    const waiting = (this.controlling ??= []);
+    waiting.push(id);
+    view.renderHeader();
     try {
       const pane = await send(view, run);
       if (!this.sameRun(id, view, run)) return false;
@@ -768,7 +790,25 @@ export class Workspace {
       this.notify(`Pane #${id}: could not ${what} (${SH.controlError(error)})`, 'warn');
       this.refresh();
       return false;
+    } finally {
+      waiting.splice(waiting.indexOf(id), 1);
+      this.views.get(id)?.renderHeader();
     }
+  }
+
+  /**
+   * An input change of this pane waits for its answer, from the server or from the release
+   * question. The ⌨ button shows it (PaneView.renderHeader), so whoever changes it draws the header.
+   */
+  inputBusy(id) {
+    return !!this.leaseBusy?.has(id) || !!this.controlling?.includes(id) || !!this.views.get(id)?.releaseAsk;
+  }
+
+  setLeaseBusy(id, on) {
+    const busy = (this.leaseBusy ??= new Set());
+    if (on) busy.add(id);
+    else busy.delete(id);
+    this.views.get(id)?.renderHeader();
   }
 
   /**
@@ -778,7 +818,7 @@ export class Workspace {
   async takeInput(id, { expect, go = false } = {}) {
     const view = this.views.get(id);
     if (!view || !takesInput(view.info.kind) || this.leaseBusy?.has(id)) return false;
-    (this.leaseBusy ??= new Set()).add(id);
+    this.setLeaseBusy(id, true);
     try {
       const took = await this.control(id, 'take input', async (_, run) => {
         if (view.info.shared) await view.input?.flush();
@@ -788,7 +828,7 @@ export class Workspace {
       else if (took) view.focusContent();
       return took;
     } finally {
-      this.leaseBusy.delete(id);
+      this.setLeaseBusy(id, false);
     }
   }
 
@@ -809,24 +849,38 @@ export class Workspace {
   /** The user's lock: while on, no agent forces a take or turns sharing on. */
   toggleLock(id) {
     const view = this.views.get(id);
-    if (!view) return;
-    const on = !view.info.guarded;
-    this.control(id, on ? 'lock it' : 'unlock it', (_, run) => this.api.guard(id, on, { run }));
+    if (view) this.setLock(id, !view.info.guarded);
+  }
+
+  setLock(id, on) {
+    return this.control(id, on ? 'lock it' : 'unlock it', (_, run) => this.api.guard(id, on, { run }));
   }
 
   /**
    * The input button and Ctrl+Shift+X: take input alone, or release what the user already holds
-   * alone (lib/share.js inputAction). Typing never takes input. A release is bound to the lease
-   * captured when the action begins: its pane run and generation (a new run can have the same
-   * number), and for a ready release the input revision the user confirmed against. Newer input or
-   * a lease change makes the server refuse it.
+   * alone (lib/share.js inputAction). Typing never takes input. Off while another change waits.
    */
   async toggleInput(id) {
     const view = this.views.get(id);
-    if (!view || !takesInput(view.info.kind) || this.leaseBusy?.has(id)) return;
-    if (SH.inputAction(view.info) === 'take') { await this.takeInput(id); return; }
-    (this.leaseBusy ??= new Set()).add(id);
-    const { run, generation } = view.info;
+    if (!view || !takesInput(view.info.kind) || this.inputBusy(id)) return;
+    if (SH.inputAction(view.info) === 'take') await this.takeInput(id);
+    else await this.releaseInput(id, view.info);
+  }
+
+  /**
+   * Release the lease `expect` names, the one the user saw: its pane run and generation (a new run
+   * can have the same number). Never a take, whoever holds input by now. It is captured again as
+   * the release begins, and a ready release also names the input revision the user confirmed
+   * against. Newer input or a lease change makes the server refuse it.
+   */
+  async releaseInput(id, { run, generation }) {
+    const view = this.views.get(id);
+    if (!view || this.leaseBusy?.has(id)) return;
+    if (view.info.run !== run || view.info.generation !== generation || SH.inputAction(view.info) !== 'release') {
+      this.notify(`Pane #${id}: input changed hands before the release started; nothing was released.`, 'warn');
+      return;
+    }
+    this.setLeaseBusy(id, true);
     try {
       // Deliver keys already typed under this lease, then capture the lease as the release begins.
       await view.input.flush();
@@ -853,7 +907,7 @@ export class Workspace {
       this.notify(`Pane #${id}: could not release input (${error.message})`, 'warn');
       this.refresh();
     } finally {
-      this.leaseBusy.delete(id);
+      this.setLeaseBusy(id, false);
     }
   }
 
@@ -954,11 +1008,16 @@ export class Workspace {
     this.renderTabs();
   }
 
+  /** The tabs a pane of `tab` can move to. */
+  otherTabs(tab) {
+    return this.tabs.filter(other => other !== tab).map(other => ({ key: other.key, label: T.tabLabel(other), tab: other }));
+  }
+
   /** Each pane's swap/move menu: peers in its tab, then the other tabs. */
   refreshPeers() {
     for (const tab of this.tabs) {
       const members = this.members(tab);
-      const others = this.tabs.filter(other => other !== tab).map(other => ({ key: other.key, label: T.tabLabel(other) }));
+      const others = this.otherTabs(tab);
       for (const view of members) view.setPeers(members, others);
     }
   }
@@ -1058,6 +1117,8 @@ export class Workspace {
       const button = el('button', { type: 'button', className: 'tab', id: tab.dom });
       button.setAttribute('role', 'tab');
       button.setAttribute('aria-controls', tab.page.id);
+      button.setAttribute('aria-haspopup', 'menu');
+      button.setAttribute('aria-expanded', 'false'); // of its menu (showMenu)
       tab.parts = {
         label: el('span', { className: 'tlabel' }),
         count: el('span', { className: 'tcount' }),
@@ -1067,11 +1128,6 @@ export class Workspace {
       };
       button.append(tab.parts.label, tab.parts.count, tab.parts.owner, tab.parts.watch, tab.parts.show);
       button.addEventListener('click', () => this.activate(tab.key, { content: true }));
-      // Right-click, the context-menu key or Shift+F10: this tab's actions.
-      button.addEventListener('contextmenu', event => {
-        event.preventDefault();
-        this.openTabMenu(tab, event);
-      });
       button.addEventListener('dragover', event => {
         if (this.dragging == null || this.tabOf(this.dragging) === tab) return;
         event.preventDefault();
@@ -1120,58 +1176,300 @@ export class Workspace {
     return button;
   }
 
-  // ---- tab menu: close finished agent panes ----
+  // ---- context menus (lib/menu.js, lib/menus.js) ----
 
-  openTabMenu(tab, event) {
-    this.closeTabMenu();
-    this.closePeek();
-    const finished = T.finishedAgentPanes(this.members(tab).map(view => view.info));
-    const item = el('button', { type: 'button', textContent: `Close finished agent panes (${finished.length})`, disabled: !finished.length });
-    item.setAttribute('role', 'menuitem');
-    item.title = finished.length ? 'Exited or failed panes that agents opened in this tab. Running panes and your panes stay.'
-      : 'No exited or failed agent panes in this tab';
-    const menu = el('div', { className: 'menu' }, item);
-    menu.setAttribute('role', 'menu');
-    menu.setAttribute('aria-label', `Tab ${T.tabLabel(tab)} actions`);
-    const rect = tab.button.getBoundingClientRect();
-    const fromKeys = !event.clientX && !event.clientY;
-    menu.style.left = `${Math.round(fromKeys ? rect.left : event.clientX)}px`;
-    menu.style.top = `${Math.round(fromKeys ? rect.bottom + 2 : event.clientY)}px`;
-    const close = () => this.closeTabMenu(tab.button);
-    item.addEventListener('click', () => { this.closeTabMenu(); this.closeFinished(tab); });
-    menu.addEventListener('keydown', key => {
-      if (key.key === 'Escape' || key.key === 'Tab') { key.preventDefault(); close(); }
+  /**
+   * A secondary click, the context menu key, and Shift+F10 outside a terminal (there it is the
+   * shell's) open the menu of the place they are for (menuPlace). Everywhere else, with Shift held,
+   * and while an input method composes, the browser keeps its own menu.
+   */
+  bindMenus() {
+    // The key itself opens the menu; a contextmenu event the platform sends for it opens no second one.
+    window.addEventListener('keydown', event => {
+      this.menuKey = null;
+      const key = this.composing ? null : contextKey(event);
+      if (!key) return;
+      const inMenu = !!this.menu?.contains(event.target);
+      const place = inMenu ? null : this.menuPlace(event.target);
+      if (!inMenu && !place) return;
+      if ((place?.terminal && key === 'Shift+F10') || (place && !place.open(null, event.target))) { this.menuKey = 'passed'; return; }
+      event.preventDefault();
+      event.stopPropagation();
+      this.menuKey = 'taken';
+    }, true);
+    window.addEventListener('keydown', () => { this.menuPress = false; }, true);
+    window.addEventListener('pointerdown', event => {
+      this.menuKey = null;
+      this.menuPress = event.button === 2 || event.ctrlKey;
+      // The press may end the composition before the contextmenu event comes.
+      this.pressComposing = this.composing;
+    }, true);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this.closeMenu(); });
+    // Bubbling, so a terminal has selected the word under the pointer by now.
+    document.addEventListener('contextmenu', event => {
+      const { menuKey, menuPress } = this;
+      this.menuKey = null;
+      this.menuPress = false;
+      if (menuKey === 'passed') return;
+      if (menuKey === 'taken') { event.preventDefault(); return; }
+      if (event.shiftKey || this.composing || this.pressComposing) return;
+      // At the pointer, the corner (0, 0) included; by the element when nothing was pressed (assistive technology).
+      const at = menuPress || event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+      if (this.menuPlace(event.target)?.open(at, event.target)) event.preventDefault();
     });
-    const outside = pointer => { if (!menu.contains(pointer.target)) this.closeTabMenu(); };
-    document.addEventListener('pointerdown', outside, true);
-    this.tabMenu = { menu, outside };
-    document.body.append(menu);
-    if (finished.length) item.focus();
-    else { menu.tabIndex = -1; menu.focus(); }
   }
 
-  closeTabMenu(returnTo = null) {
-    if (!this.tabMenu) return;
-    document.removeEventListener('pointerdown', this.tabMenu.outside, true);
-    this.tabMenu.menu.remove();
-    this.tabMenu = null;
-    returnTo?.focus();
+  /**
+   * The menu an element belongs to: { open(at, target), terminal }, or null where the browser's own
+   * stays. `open` returns whether a menu opened; if not, the browser's stays there too.
+   */
+  menuPlace(target) {
+    if (this.unauthorized || !target?.closest) return null;
+    const tab = this.tabs.find(each => each.button?.contains(target));
+    if (tab) return { open: at => this.openTabMenu(tab, at) };
+    const item = this.sideItem(target);
+    if (item) return { open: at => this.openSideMenu(item, at) };
+    const view = [...this.views.values()].find(each => each.node.contains(target));
+    const area = view?.menuArea(target);
+    return area ? { terminal: area === 'term', open: (at, from) => this.openPaneMenu(view, area, at, from) } : null;
+  }
+
+  /**
+   * Open a menu in place of the one open now; returns true. `owner`: the pane ({ id }) or tab
+   * ({ tab }) it goes away with; `row`: it is the menu of that pane's row in the list. `opener`
+   * finds the control named for this menu, which tells whether it is open: a row is drawn again
+   * meanwhile (sideRowNode). A group has none: its aria-expanded is whether it is unfolded.
+   */
+  showMenu(owner, { opener, ...options }) {
+    this.closeMenu();
+    this.menuOwner = owner;
+    opener?.()?.setAttribute('aria-expanded', 'true');
+    openMenu({
+      ...options, onOpen: menu => { this.menu = menu; },
+      onClose: () => {
+        this.menu = null;
+        this.menuOwner = null;
+        opener?.()?.setAttribute('aria-expanded', 'false');
+      },
+    });
+    return true;
+  }
+
+  closeMenu(reason = 'closed') {
+    this.menu?.close(reason);
+  }
+
+  openTabMenu(tab, at) {
+    this.closePeek();
+    const back = () => (this.tabs.includes(tab) ? tab : this.tab)?.button?.focus();
+    const { views, closing } = this.finishedIn(tab);
+    return this.showMenu({ tab }, {
+      label: `Tab ${T.tabLabel(tab)} actions`, at, anchor: tab.button, opener: () => tab.button, restoreFocus: back,
+      items: M.tabMenu(views.length, closing),
+      onSelect: () => { back(); this.closeFinished(tab); },
+    });
+  }
+
+  /** The menu of a pane's terminal ('term'), header ('head') or ended strip ('ended'). `from`: where it was asked for. */
+  openPaneMenu(view, area, at, from) {
+    const { id, info } = view;
+    this.closePeek();
+    const active = document.activeElement;
+    // Back to the control it came from; a click that left the focus nowhere goes to the pane.
+    const back = () => {
+      if (this.views.get(id) !== view) this.views.get(this.focusedId)?.focusContent();
+      else if (active !== document.body && view.node.contains(active) && active.getClientRects().length) active.focus();
+      else view.focusContent();
+    };
+    const current = id === this.focusedId;
+    const state = { busy: this.inputBusy(id), current };
+    if (area === 'term') {
+      // xterm has put its helper textarea under the pointer for the browser's menu.
+      view.term.settleHelper();
+      const selection = view.term.selection();
+      const box = view.screen.getBoundingClientRect();
+      return this.openPaneItems(view, {
+        label: `Pane ${id} terminal actions`, at: at ?? { x: box.left + 8, y: box.top + 8 }, back, selection,
+        items: M.terminalMenu(info, { ...state, selection, mark: view.inputMark(), alternate: view.term.fullScreen }),
+      });
+    }
+    if (area === 'head') {
+      return this.openPaneItems(view, {
+        label: `Pane ${id} actions`, at, anchor: from, opener: () => view.titleEl, back,
+        items: M.headMenu(info, { ...state, logShown: view.logView.visible, moves: this.movesOf(view) }),
+      });
+    }
+    return this.openPaneItems(view, { label: `Pane ${id} ended actions`, at, anchor: from, back, items: M.endedMenu(info, { canReopen: this.canReopen(id) }) });
+  }
+
+  /** Where a pane can go now (lib/menus.js moveChoices), with the run of each pane it can swap with. */
+  movesOf(view) {
+    const tab = this.tabOf(view.id);
+    return M.moveChoices(view.id, this.members(tab).map(peer => ({ id: peer.id, info: peer.info, view: peer, run: peer.info.run })), this.otherTabs(tab));
+  }
+
+  /** The menu of a row or group of the pane list. A row whose pane is gone has none. */
+  openSideMenu(item, at) {
+    const anchor = this.sideNode(item.key);
+    const back = () => {
+      if (!this.sideShown()) this.sideEls.toggle.focus();
+      else if (this.sideNode(item.key)) this.focusSideItem(item.key);
+      else this.focusTree();
+    };
+    if (item.type === 'group') {
+      const { mode } = this.side;
+      return this.showMenu({}, {
+        label: `Group ${item.group.label} actions`, at, anchor: anchor.querySelector('.side-group'), restoreFocus: back,
+        items: M.groupMenu(this.side.collapsedSet.has(item.key)),
+        onSelect: ({ on }) => {
+          if (this.side.mode === mode) this.toggleGroup(item.key, on);
+          back();
+        },
+      });
+    }
+    const { row } = item;
+    if (!this.sideRowHere(row)) return false;
+    const view = this.views.get(row.id);
+    return this.openPaneItems(view, {
+      label: `Pane ${row.id} actions`, at, anchor, back, row,
+      // By ID, not by key: the row of a pane restarted meanwhile is another item.
+      opener: () => [...this.sideEls.tree.querySelectorAll('.side-row')].find(node => node.dataset.pane === String(row.id)),
+      items: M.rowMenu(view.info, { busy: this.inputBusy(row.id), current: row.id === this.focusedId, moves: this.movesOf(view) }),
+    });
+  }
+
+  /**
+   * Show a pane's menu. Its items act only on the run, lease and tab the pane has now: once it is
+   * another run, or in another tab, they do nothing. `row` is set from the pane list.
+   */
+  openPaneItems(view, { back, selection, row, ...options }) {
+    const { id } = view;
+    const { run, generation } = view.info;
+    const tab = this.tabOf(id);
+    return this.showMenu({ id, row: !!row }, {
+      ...options, restoreFocus: back,
+      onSelect: item => {
+        const changed = !this.sameRun(id, view, run) ? 'was closed or restarted' : this.tabOf(id) !== tab ? 'moved to another tab' : null;
+        if (changed) {
+          back();
+          this.notify(`Pane #${id} ${changed}; nothing was done.`, 'warn');
+          return;
+        }
+        this.runPaneItem(item, { view, run, generation, tab, back, selection, row });
+      },
+    });
+  }
+
+  /**
+   * One chosen item of a pane's menu, inside the user's own key or click. The focus goes back to
+   * where the menu came from, unless the command has its own place for it. From the pane list, what
+   * is asked or typed in the pane itself (a name, a release question) goes there first.
+   */
+  runPaneItem(item, { view, run, generation, tab, back, selection, row }) {
+    const { id } = view;
+    const toPane = () => {
+      if (!row) return;
+      this.closePeek();
+      this.goTo(id);
+    };
+    if (['take', 'release', 'share', 'lock', 'paste'].includes(item.id) && this.inputBusy(id)) {
+      back();
+      this.notify(`Pane #${id}: an input change is under way; nothing was done.`, 'warn');
+      return;
+    }
+    if (item.choice) { this.runMove(item.choice, { view, tab, back }); return; }
+    switch (item.id) {
+      case 'go': this.chooseSideRow(row); return;
+      case 'rename': toPane(); view.startRename(); return;
+      case 'log': view.toggleLog(item.on); return;
+      case 'release':
+        if (row) toPane();
+        else back();
+        this.releaseInput(id, { run, generation });
+        return;
+      default: back();
+    }
+    switch (item.id) {
+      case 'copy':
+        writeClipboard(selection).then(done => {
+          if (!done) this.notify(`Pane #${id}: could not copy; the browser did not allow it. Select the text and use Shift+right-click for the browser's own Copy (or Cmd+C on macOS).`, 'warn');
+        });
+        break;
+      case 'paste':
+        view.term.pasteFromClipboard().then(result => {
+          if (result === 'failed') this.notify(`Pane #${id}: the browser did not let Loom read the clipboard. Press Cmd+V (Shift+Insert on Windows and Linux) in the terminal to paste.`, 'warn');
+          else if (result === 'empty') this.notify(`Pane #${id}: the clipboard has no text to paste.`, 'info');
+        });
+        break;
+      case 'selectAll': view.term.selectAll(); break;
+      case 'latest': view.term.scrollToLatest(); break;
+      case 'clear': view.term.clear(); break;
+      case 'take': this.takeInput(id, { go: !!row }); break;
+      case 'share': this.setShare(id, item.on); break;
+      case 'lock': this.setLock(id, item.on); break;
+      case 'save': view.logView.saveText.click(); break;
+      case 'reopen': this.oncePerPane(view, () => this.reopen(id)); break;
+      case 'close': this.oncePerPane(view, () => this.close(id, { fromList: !!row })); break;
+    }
+  }
+
+  /** Swap with a pane or move to a tab, if that is still where the menu found it. */
+  runMove({ action, peer, tab: target }, { view, tab, back }) {
+    const { id } = view;
+    if (action === 'swap' && this.tabOf(peer.id) === tab && this.sameRun(peer.id, peer.view, peer.run)) {
+      this.swapWith(id, peer.id);
+      back();
+    } else if (action === 'tab' && this.tabs.includes(target)) {
+      this.closePeek();
+      this.moveToTab(id, target.key);
+    } else {
+      back();
+      this.notify(`Pane #${id}: its new place changed; nothing was moved.`, 'warn');
+    }
+  }
+
+  /** Close and Reopen from a menu run once at a time per pane, and not while a clean-up has it (closeFinished). */
+  async oncePerPane(view, run) {
+    if (this.menuRuns.has(view)) {
+      this.notify(`Pane #${view.id} is already being closed or reopened.`, 'info');
+      return;
+    }
+    this.menuRuns.add(view);
+    try { await run(); } finally { this.menuRuns.delete(view); }
+  }
+
+  /** The finished agent panes of a tab to clean up; `closing`: a menu is closing or reopening others now. */
+  finishedIn(tab) {
+    const all = this.members(tab).filter(view => T.finishedAgentPanes([view.info]).length);
+    const views = all.filter(view => !this.menuRuns.has(view));
+    return { views, closing: views.length < all.length };
   }
 
   /**
    * Close the exited or failed panes agents opened in one tab, after the user confirms the list.
-   * Each is checked again (same run, still finished) and closed the way the × button does.
+   * Each is checked again (same tab and run, still finished) and closed the way the × button does.
+   * All of them are taken until the end, so no other menu command closes one a second time.
    */
   async closeFinished(tab) {
-    const finished = T.finishedAgentPanes(this.members(tab).map(view => view.info)).map(info => ({ ...info }));
-    if (!finished.length) { this.notify(`No finished agent panes in tab ${T.tabLabel(tab)}.`, 'info'); return; }
+    if (!this.tabs.includes(tab)) return;
+    const { views, closing } = this.finishedIn(tab);
+    const finished = views.map(view => ({ ...view.info }));
+    if (!finished.length) {
+      this.notify(closing ? `The finished agent panes in tab ${T.tabLabel(tab)} are being closed.` : `No finished agent panes in tab ${T.tabLabel(tab)}.`, 'info');
+      return;
+    }
     const list = finished.map(info => `#${info.id} ${T.displayName(info)} (${info.status}, ${T.creatorName(info)})`).join('\n');
     if (!window.confirm(`Close ${finished.length} finished agent pane${finished.length === 1 ? '' : 's'} in tab ${T.tabLabel(tab)}?\n\n${list}`)) return;
+    for (const view of views) this.menuRuns.add(view);
+    try { await this.closeEach(finished, tab); } finally { for (const view of views) this.menuRuns.delete(view); }
+  }
+
+  async closeEach(finished, tab) {
     let closed = 0;
     const failed = [];
     for (const info of finished) {
       const now = this.views.get(info.id)?.info;
-      if (!now || now.run !== info.run || !T.finishedAgentPanes([now]).length) { failed.push(`#${info.id} changed, kept`); continue; }
+      if (!now || now.run !== info.run || this.tabOf(info.id) !== tab || !T.finishedAgentPanes([now]).length) { failed.push(`#${info.id} changed, kept`); continue; }
       try {
         await this.api.close(info.id);
       } catch (error) {
@@ -1286,6 +1584,8 @@ export class Workspace {
     window.addEventListener('keydown', event => {
       const action = shortcut(event);
       if (!action) return;
+      // An open menu has the keyboard: no workspace command runs behind it, nor the browser's for the same keys.
+      if (this.menu) { event.preventDefault(); event.stopPropagation(); return; }
       // While the finder is open its fields keep their keys; Ctrl+Shift+F returns to its search.
       if (this.finder && action.type !== 'find') return;
       event.preventDefault();
@@ -1447,7 +1747,7 @@ export class Workspace {
     });
     $('#find-close').addEventListener('click', () => this.closeFinder(true));
     document.addEventListener('pointerdown', event => {
-      if (this.finder && !box.contains(event.target) && !$('#find').contains(event.target) && !$('#side-find').contains(event.target)) this.closeFinder(false);
+      if (this.finder && !this.menu?.contains(event.target) && !box.contains(event.target) && !$('#find').contains(event.target) && !$('#side-find').contains(event.target)) this.closeFinder(false);
     }, true);
   }
 
@@ -1458,7 +1758,7 @@ export class Workspace {
   openFinder() {
     const query = $('#find-query');
     if (!this.finder) {
-      this.closeTabMenu();
+      this.closeMenu();
       let returnTo = document.activeElement;
       if (this.side.peek) {
         if (this.sideEls.aside.contains(returnTo)) returnTo = this.sideEls.toggle;
@@ -1610,9 +1910,9 @@ export class Workspace {
       els.toggle.focus();
     });
     // A peek closes on a pointer outside it and the toggle (the click itself goes on to its
-    // target) and when the focus leaves for somewhere else on the page.
+    // target) and when the focus leaves for somewhere else on the page. Its rows' menu is part of it.
     document.addEventListener('pointerdown', event => {
-      if (this.side.peek && !els.aside.contains(event.target) && !els.toggle.contains(event.target)) this.closePeek();
+      if (this.side.peek && !this.menu?.contains(event.target) && !els.aside.contains(event.target) && !els.toggle.contains(event.target)) this.closePeek();
     }, true);
     // With the focus on the toggle (a pointer opened the peek), Escape closes it there and
     // Tab or Shift+Tab, which always leave both the toggle and the list, close it as they go.
@@ -1624,7 +1924,7 @@ export class Workspace {
     });
     const leaves = event => {
       const to = event.relatedTarget;
-      if (this.side.peek && to && !els.aside.contains(to) && !els.toggle.contains(to)) this.closePeek();
+      if (this.side.peek && to && !this.menu?.contains(to) && !els.aside.contains(to) && !els.toggle.contains(to)) this.closePeek();
     };
     els.aside.addEventListener('focusout', leaves);
     els.toggle.addEventListener('focusout', leaves);
@@ -1669,7 +1969,7 @@ export class Workspace {
 
   /** A peek opens over the panes: the panels it could cover close first. */
   beforePeek() {
-    this.closeTabMenu();
+    this.closeMenu();
     const help = $('#help-panel');
     if (!help.hidden) { help.hidden = true; $('#help').setAttribute('aria-expanded', 'false'); }
   }
@@ -1755,19 +2055,23 @@ export class Workspace {
     this.focusSideItem(items[S.moveIndex(items, at, action)]?.key ?? item.key);
   }
 
+  /** Whether a row's pane is still the same run and placed in a tab (lib/sidebar.js goCheck); if not, say so. */
+  sideRowHere(row) {
+    const verdict = S.goCheck(row, this.currentInfos(), id => this.tabOf(id)?.key ?? null);
+    if (verdict === 'ok') return true;
+    this.notify(verdict === 'stale' ? `Pane #${row.id} ${row.name} was closed or restarted; nothing was opened.`
+      : `Pane #${row.id} ${row.name} is not in a tab yet; nothing was opened.`, 'warn');
+    this.renderSidebar({ force: true });
+    return false;
+  }
+
   /**
-   * A row: go to its pane if it is still the same run and placed in a tab (lib/sidebar.js
-   * goCheck), otherwise say so and stay. Going there answers the show request of that pane run
-   * (its badge goes, in this tab too); the notices stay until used or dismissed.
+   * A row: go to its pane if it is still there, otherwise stay. Going there answers the show
+   * request of that pane run (its badge goes, in this tab too); the notices stay until used or
+   * dismissed.
    */
   chooseSideRow(row) {
-    const verdict = S.goCheck(row, this.currentInfos(), id => this.tabOf(id)?.key ?? null);
-    if (verdict !== 'ok') {
-      this.notify(verdict === 'stale' ? `Pane #${row.id} ${row.name} was closed or restarted; nothing was opened.`
-        : `Pane #${row.id} ${row.name} is not in a tab yet; nothing was opened.`, 'warn');
-      this.renderSidebar({ force: true });
-      return;
-    }
+    if (!this.sideRowHere(row)) return;
     if (this.side.peek) this.closePeek();
     this.showBadges.delete(R.badgeKey(row));
     this.goTo(row.id);
@@ -1824,6 +2128,7 @@ export class Workspace {
     node.dataset.key = group.key;
     node.setAttribute('role', 'treeitem');
     node.setAttribute('aria-level', '1');
+    node.setAttribute('aria-haspopup', 'menu');
     node.setAttribute('aria-expanded', String(!collapsed));
     node.setAttribute('aria-label', `${group.label}, ${group.count} pane${group.count === 1 ? '' : 's'}`);
     const head = el('div', { className: 'side-group' },
@@ -1854,6 +2159,8 @@ export class Workspace {
     node.toggleAttribute('data-here', here);
     node.setAttribute('role', 'treeitem');
     node.setAttribute('aria-level', '2');
+    node.setAttribute('aria-haspopup', 'menu');
+    node.setAttribute('aria-expanded', String(!!this.menuOwner?.row && this.menuOwner.id === row.id)); // its menu (showMenu)
     node.setAttribute('aria-label', text.label);
     if (here && row.id === current) node.setAttribute('aria-current', 'true');
     return node;

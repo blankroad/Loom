@@ -651,7 +651,9 @@ test('documents take no input and close without a question; other panes keep the
   const app = read('../app.js');
   assert.match(app, /toggleInput\(id\) \{\n\s+const view = this\.views\.get\(id\);\n\s+if \(!view \|\| !takesInput\(view\.info\.kind\)/, 'the input shortcut and button');
   assert.match(app, /if \(takeInput && takesInput\(info\.kind\)\) this\.takeWhenRunning/, 'no take after open');
-  assert.match(app, /const question = closeQuestion\(view\.info\);/);
+  assert.match(app, /const question = closeQuestion\(view\.info, \{ fromList \}\);/);
+  assert.match(closeQuestion(docInfo(), { fromList: true }), /^Close document pane #\d+ .*\? Its file stays\.$/, 'from the pane list it asks once');
+  assert.equal(closeQuestion({ id: 2, kind: 'shell', status: 'running' }, { fromList: true }), 'Close pane #2 and end its process?');
   assert.match(read('../lib/pane.js'), /doc: 'DOC'/);
 });
 

@@ -19,6 +19,19 @@ export function epochStillValid(epoch, info) {
 }
 
 /**
+ * Start a clipboard read inside the gesture that asked for it. Resolves { text }, or { failed: true }
+ * where the window has no clipboard or the read is refused; it never throws or rejects.
+ */
+export async function readClipboard() {
+  try { return { text: String(await navigator.clipboard.readText() ?? '') }; } catch { return { failed: true }; }
+}
+
+/** Write text to the clipboard inside the gesture that asked for it. Resolves whether it worked. */
+export async function writeClipboard(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
+
+/**
  * Body for a human release, from the pane state captured when the release action began.
  * A ready release also names the input revision the user confirmed against, so new human
  * input in between (from any tab) makes the server refuse it instead of clearing a new draft.

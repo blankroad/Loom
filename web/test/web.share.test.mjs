@@ -13,22 +13,9 @@ import { SHORTCUT_HELP } from '../lib/keys.js';
 import * as SH from '../lib/share.js';
 import * as S from '../lib/sidebar.js';
 import { InputQueue } from '../lib/streams.js';
+import { appHarness, AT, byAgent, event, harness, held, pane, settle, sharing } from './support.mjs';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
-
-/** A pane view as the M1 server sends it. */
-const pane = (extra = {}) => ({
-  id: 3, run: 'run-3', kind: 'shell', title: 'zsh', status: 'running', createdBy: 'human', group: null,
-  owner: null, ownerAgent: null, generation: 0, dirty: false, inputRevision: 0,
-  shared: false, sharedBy: null, sharedAt: null, shareEpoch: null, controlRevision: 0, guarded: false, reclaimed: false, inputEvents: [],
-  ...extra,
-});
-const AT = new Date(2026, 11, 19, 14, 2).getTime(); // 14:02 local
-const event = (seq, type, by, extra = {}) => ({ seq, type, by, at: AT, from: null, dirty: false, cleared: false, dropped: 0, controlRevision: seq, ...extra });
-const held = { owner: 'human', generation: 4 };
-const byAgent = { owner: 'agent', ownerAgent: 'checker', generation: 5 };
-const sharing = { shared: true, sharedBy: 'human', sharedAt: AT, shareEpoch: 4 };
 
 // ---- markers ----
 
@@ -339,117 +326,7 @@ test('pane list, finder and tab tooltip: shared, shared with whom, locked; filte
   assert.deepEqual(SH.tabNotes([infos[0]]), []);
 });
 
-// ---- the pane, on a fake document ----
-
-class FakeElement {
-  constructor(doc, tag) {
-    Object.assign(this, { ownerDocument: doc, tagName: tag.toUpperCase(), childNodes: [], parentNode: null, dataset: {}, style: {}, attrs: new Map(), listeners: [], text: '' });
-    const names = new Set();
-    this.classList = { add: name => names.add(name), remove: name => names.delete(name), contains: name => names.has(name), toggle: (name, on) => (on ? names.add(name) : names.delete(name)) };
-  }
-  get textContent() { return this.text + this.childNodes.map(node => (typeof node === 'string' ? node : node.textContent)).join(''); }
-  set textContent(value) { this.childNodes = []; this.text = String(value); }
-  append(...nodes) { for (const node of nodes) { node.remove?.(); if (typeof node === 'object') node.parentNode = this; this.childNodes.push(node); } }
-  replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); }
-  remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter(node => node !== this); this.parentNode = null; }
-  contains(node) { for (let at = node; at; at = at.parentNode) if (at === this) return true; return false; }
-  setAttribute(name, value) { this.attrs.set(name, String(value)); }
-  getAttribute(name) { return this.attrs.get(name) ?? null; }
-  removeAttribute(name) { this.attrs.delete(name); }
-  toggleAttribute(name, on) { if (on) this.attrs.set(name, ''); else this.attrs.delete(name); }
-  addEventListener(type, listener) { this.listeners.push({ type, listener }); }
-  removeEventListener(type, listener) { this.listeners = this.listeners.filter(each => each.listener !== listener); }
-  dispatch(type, extra = {}) { for (const each of this.listeners) if (each.type === type) each.listener({ type, target: this, preventDefault() {}, stopPropagation() {}, ...extra }); }
-  focus() { this.ownerDocument.activeElement = this; }
-  closest() { return null; }
-}
-
-class FakeTerminal {
-  constructor(options) {
-    this.options = { ...options };
-    this.cols = 80; this.rows = 24;
-    const handle = () => ({ dispose() {} });
-    this.parser = { registerOscHandler: handle, registerCsiHandler: handle, registerDcsHandler: handle };
-    this.buffer = { active: { viewportY: 0, baseY: 0 } };
-  }
-  loadAddon() {}
-  onData(cb) { this.emit = cb; return { dispose() {} }; }
-  onBinary() { return { dispose() {} }; }
-  attachCustomKeyEventHandler(fn) { this.keyHandler = fn; }
-  open(host) { this.host = host; }
-  write(data, done) { done?.(); }
-  paste(text) { this.emit(text); }
-  getSelection() { return ''; }
-  focus() {}
-  dispose() {}
-}
-
-/**
- * A PaneView on fakes. `type` sends one trusted key; `inputs` are the input requests. `makeWs`
- * replaces the recording workspace, given its api and notify (appHarness).
- */
-async function harness(t, info, makeWs = null) {
-  const saved = {};
-  const found = new Map();
-  const doc = { hidden: false, activeElement: null, createElement: tag => new FakeElement(doc, tag), createTextNode: text => text,
-    querySelector: selector => { if (!found.has(selector)) found.set(selector, new FakeElement(doc, 'div')); return found.get(selector); },
-    createDocumentFragment: () => new FakeElement(doc, '#fragment'), addEventListener() {}, removeEventListener() {} };
-  const globals = { document: doc, window: { confirm: () => true }, Terminal: FakeTerminal, ResizeObserver: class { observe() {} disconnect() {} },
-    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} };
-  for (const [name, value] of Object.entries(globals)) { saved[name] = globalThis[name]; globalThis[name] = value; }
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const inputs = [];
-  const notices = [];
-  const calls = [];
-  let ws = {
-    api: {
-      output: () => new Promise(() => {}),
-      input: (id, data, generation, run) => new Promise((resolve, reject) => inputs.push({ data, generation, run, resolve, reject })),
-      resize: async () => {},
-    },
-    notify: (text, level, action) => notices.push({ text, level, action }),
-    takeInput: id => calls.push(['take', id]), toggleInput: id => calls.push(['toggle', id]),
-    toggleShare: id => calls.push(['share', id]), toggleLock: id => calls.push(['lock', id]),
-    focus() {}, refresh() { calls.push(['refresh']); }, authFailed() {}, canReopen: () => true,
-  };
-  if (makeWs) ws = await makeWs(ws);
-  const { PaneView } = await import('../lib/pane.js');
-  const view = new PaneView(info, ws);
-  t.after(() => { view.dispose(); Object.assign(globalThis, saved); });
-  const trusted = (type, data) => {
-    globalThis.event = { type, isTrusted: true, target: view.screen };
-    try { view.term.term.emit(data); } finally { delete globalThis.event; }
-  };
-  const host = (type, extra) => view.screen.dispatch(type, { isTrusted: true, ...extra });
-  return { view, ws, doc, inputs, notices, calls, host, trusted, type: data => trusted('keydown', data), tick: async (ms = 10) => { t.mock.timers.tick(ms); await settle(); } };
-}
-
-/**
- * The real Workspace methods of app.js (list, controls, notices) over one real PaneView. Every
- * request waits: `controls` and `lists` are the pending ones, `relist` answers one listing.
- */
-async function appHarness(t, info) {
-  const controls = [];
-  const lists = [];
-  const control = name => (id, ...args) => new Promise((resolve, reject) => controls.push({ name, id, args, resolve, reject }));
-  const h = await harness(t, info, async ({ api, notify }) => {
-    // Importing app.js boots it: without xterm it only fills the (fake) sign-in panel.
-    const Terminal = globalThis.Terminal;
-    delete globalThis.Terminal;
-    const { Workspace } = await import('../app.js');
-    globalThis.Terminal = Terminal;
-    const quiet = Object.fromEntries(['renderTabs', 'refreshPeers', 'reactToReveals', 'setOnline', 'refresh', 'goTo', 'focus', 'authFailed'].map(name => [name, () => {}]));
-    return Object.assign(Object.create(Workspace.prototype), quiet, {
-      api: { ...api, take: control('take'), share: control('share'), guard: control('guard'), release: control('release'),
-        list: () => new Promise((resolve, reject) => lists.push({ resolve, reject })) },
-      notify, canReopen: () => true, views: new Map(), closed: new Set(), tabs: [], inputSeen: new Map(), inputNotices: new Map(), listed: true, creating: 0, finder: null,
-    });
-  });
-  h.ws.views.set(info.id, h.view);
-  h.ws.inputChanged({ baseline: true });
-  const relist = async next => { const done = h.ws.list(); lists.at(-1).resolve([next]); await done; };
-  return { ...h, controls, lists, relist };
-}
+// ---- the pane, on a fake document (support.mjs) ----
 
 test('an agent turning sharing on loses no key: what was typed before, held back and typed after all goes out in order', async t => {
   const { view, inputs, type, tick, notices } = await harness(t, pane(held));

@@ -395,5 +395,5 @@ test('structure: the Panes toggle comes first; the list and the layout sit side 
   assert.match(css, /\.layout \{[^}]*min-width: 0/);
   assert.doesNotMatch(css.match(/\.sidebar \{[^}]*\}/)?.[0] ?? '', /transition/);
   const app = read('../app.js');
-  assert.match(app, /overlayOpen\(\) \{\n\s+if \(this\.finder \|\| this\.tabMenu \|\| this\.side\.peek\) return true;/, 'a peek is busy; the docked list is not');
+  assert.match(app, /overlayOpen\(\) \{\n\s+if \(this\.finder \|\| this\.menu \|\| this\.side\.peek\) return true;/, 'a peek is busy; the docked list is not');
 });

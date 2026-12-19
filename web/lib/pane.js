@@ -4,11 +4,12 @@
 // lib/docview.js, and no terminal or input queue) and, on demand, the full retained log in the
 // same frame.
 
-import { CAPTURE_KINDS, READ_ONLY_KINDS } from './api.js';
+import { CAPTURE_KINDS, READ_ONLY_KINDS, takesInput } from './api.js';
 import { DocView } from './docview.js';
 import { LogStore } from './logstore.js';
 import { LogView } from './logview.js';
-import { headState, inputMark, isOlder, markStillValid, questionHolds } from './share.js';
+import { moveChoices } from './menus.js';
+import { headState, INPUT_BUSY, inputButtonDisabled, inputMark, isOlder, markStillValid, questionHolds } from './share.js';
 import { InputQueue, OutputPoller } from './streams.js';
 import { creatorName, creatorTag, displayName, headerText, renameValue, watchersOf } from './tabs.js';
 import { TermView } from './termview.js';
@@ -17,9 +18,11 @@ const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart', can: 'CAN', eth: 'ET
 
 /**
  * The question to ask before closing a pane, or null to close at once: a running terminal or
- * capture ends its process, connection or capture. A document pane only stops watching its file.
+ * capture ends its process, connection or capture. A document pane only stops watching its file;
+ * it asks only when closed from a list (`fromList`), where the user may not see it.
  */
-export function closeQuestion(info) {
+export function closeQuestion(info, { fromList = false } = {}) {
+  if (fromList && info?.kind === 'doc') return `Close document pane #${info.id} ${displayName(info)}? Its file stays.`;
   const running = info?.status === 'running' || info?.status === 'starting';
   if (!running || info.kind === 'doc') return null;
   const what = info.kind === 'ssh' ? 'its SSH connection' : info.kind === 'uart' ? 'its serial port'
@@ -172,7 +175,11 @@ export class PaneView {
     this.number = el('b', { className: 'num' });
     this.kind = el('span', { className: 'kind' });
     this.grip.append(this.number, this.kind);
-    this.titleEl = el('span', { className: 'ptitle' });
+    // The name is also the header menu's button for the keyboard (and for aria-expanded).
+    this.titleEl = el('span', { className: 'ptitle', tabIndex: 0 });
+    this.titleEl.setAttribute('role', 'button');
+    this.titleEl.setAttribute('aria-haspopup', 'menu');
+    this.titleEl.setAttribute('aria-expanded', 'false');
     this.detailEl = el('span', { className: 'pdetail', hidden: true });
     this.renameInput = el('input', { className: 'prename', hidden: true, autocomplete: 'off', spellcheck: false, maxLength: 64 });
     this.renameBtn = el('button', { type: 'button', className: 'icon rename', textContent: '✎' });
@@ -222,8 +229,20 @@ export class PaneView {
     this.node.addEventListener('focusin', () => this.ws.focus(this.id, { fromDom: true }));
     this.node.addEventListener('pointerdown', () => this.ws.focus(this.id, { fromDom: true }), true);
     this.head.addEventListener('pointerdown', event => {
-      if (event.target.closest('button,select,input')) return;
+      // A right-click (or Control+click on macOS) is for the header's menu, which takes the focus.
+      if (event.button || event.ctrlKey || event.target.closest('button,select,input')) return;
       queueMicrotask(() => this.focusContent());
+    });
+    // A pointer press on the name goes to the pane, as on the rest of the header: it leaves the
+    // keyboard to the terminal. Enter, Space or a screen reader's press (detail 0) open the menu.
+    this.titleEl.addEventListener('mousedown', event => event.preventDefault());
+    const openMenu = () => this.ws.openPaneMenu(this, 'head', null, this.titleEl);
+    this.titleEl.addEventListener('click', event => { if (!event.detail) openMenu(); });
+    this.titleEl.addEventListener('keydown', event => {
+      if (!['Enter', ' '].includes(event.key) || event.repeat || event.isComposing || event.keyCode === 229) return;
+      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      openMenu();
     });
     this.renameBtn.addEventListener('click', () => this.startRename());
     this.renameInput.addEventListener('keydown', event => {
@@ -319,6 +338,7 @@ export class PaneView {
     const shown = headerText(this.info);
     this.titleEl.textContent = shown.name;
     this.titleEl.title = [shown.name, shown.detail].filter(Boolean).join(' — ') + (this.termTitle ? ` — ${this.termTitle}` : '');
+    this.titleEl.setAttribute('aria-label', `${shown.name}, pane ${this.id} actions`);
     this.titleEl.hidden = !!this.renaming;
     this.detailEl.textContent = shown.detail ?? '';
     this.detailEl.hidden = !!this.renaming || !shown.detail;
@@ -345,9 +365,13 @@ export class PaneView {
     const input = headState(this.info);
     this.ownerBtn.textContent = isDoc ? 'read only' : readOnly ? 'RX only' : '⌨ ' + input.label;
     this.ownerBtn.dataset.owner = input.state;
-    this.ownerBtn.title = readOnly ? captureLabel : input.title;
     this.ownerBtn.setAttribute('aria-label', readOnly ? captureLabel : input.name);
-    this.ownerBtn.disabled = readOnly || status === 'exited' || status === 'error';
+    this.ownerBtn.disabled = inputButtonDisabled(this.info);
+    // While a change waits it is off for that moment only: aria-disabled, so it keeps the focus.
+    const waits = !this.ownerBtn.disabled && inputButtonDisabled(this.info, !!this.ws.inputBusy?.(this.id));
+    this.ownerBtn.title = readOnly ? captureLabel : waits ? INPUT_BUSY : input.title;
+    if (waits) this.ownerBtn.setAttribute('aria-disabled', 'true');
+    else this.ownerBtn.removeAttribute('aria-disabled');
     for (const [button, state] of [[this.shareBtn, input.share], [this.lockBtn, input.lock]]) {
       button.hidden = !input.switches;
       button.disabled = state.disabled;
@@ -369,14 +393,12 @@ export class PaneView {
   /** Swap list for the accessible move fallback, plus the other tabs this pane can move to. */
   setPeers(peers, tabs = []) {
     const options = [el('option', { value: '', textContent: '⇄' })];
-    for (const peer of peers) {
-      if (peer.id !== this.id) options.push(el('option', { value: String(peer.id), textContent: `swap with #${peer.id} ${displayName(peer.info)}` }));
+    const group = el('optgroup', { label: 'Move to tab' });
+    for (const { value, action, name } of moveChoices(this.id, peers, tabs)) {
+      if (action === 'swap') options.push(el('option', { value, textContent: `swap with ${name}` }));
+      else group.append(el('option', { value, textContent: `move to ${name}` }));
     }
-    if (tabs.length) {
-      const group = el('optgroup', { label: 'Move to tab' });
-      for (const tab of tabs) group.append(el('option', { value: 'tab:' + tab.key, textContent: `move to ${tab.label}` }));
-      options.push(group);
-    }
+    if (tabs.length) options.push(group);
     this.moveSel.replaceChildren(...options);
     this.moveSel.disabled = options.length < 2;
     this.moveSel.setAttribute('aria-label', `Swap or move pane ${this.id}`);
@@ -418,6 +440,18 @@ export class PaneView {
     this.renderHeader();
     if (refocus) this.renameBtn.focus();
     if (name !== undefined) this.ws.renamePane(this.id, name);
+  }
+
+  /**
+   * Which of this pane's context menus an element belongs to: 'head', 'ended' or 'term', or null
+   * where the browser's own menu stays (the name field, a release question, a capture, the log, a
+   * document).
+   */
+  menuArea(target) {
+    if (target === this.renameInput) return null;
+    if (this.head.contains(target)) return 'head';
+    if (this.ended.contains(target)) return 'ended';
+    return this.term && takesInput(this.info.kind) && this.screen.contains(target) ? 'term' : null;
   }
 
   focusContent() {
@@ -540,6 +574,7 @@ export class PaneView {
         box.remove();
         this.releaseAsk = null;
         this.releaseCancel = null;
+        this.renderHeader();
         resolve(answer);
         if (refocus) this.focusContent();
       };
@@ -549,6 +584,7 @@ export class PaneView {
       cancel.addEventListener('click', () => done(null));
       box.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); done(null); } });
       this.releaseAsk = box;
+      this.renderHeader();
       this.body.append(box);
       plain.focus();
     });

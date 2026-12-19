@@ -24,9 +24,23 @@ export const SHORTCUT_HELP = [
   ['Ctrl+Shift+B', 'go to the pane list (again: back to the pane)'],
   ['Arrow keys in the pane list', 'move; → ← open and close a group; Enter goes to the pane'],
   ['Arrow keys on tabs', 'switch tab (Enter goes to its pane)'],
-  ['Context menu on a tab', 'close its finished agent panes'],
+  ['Right-click', 'actions for a terminal, pane header, ended strip, tab (close its finished agent panes) or pane list row'],
+  ['Context menu key', 'the same menu for what has the focus'],
+  ['Shift+F10', 'the same, outside a terminal (in one it goes to the shell)'],
+  ['Shift+right-click', 'the browser\'s own menu'],
   ['Ctrl+Shift+C / V', 'copy / paste in terminal'],
 ];
+
+/**
+ * The key that asks for a context menu: 'ContextMenu' or 'Shift+F10', or null. Not with other
+ * modifiers and not inside an IME composition. In a terminal Shift+F10 belongs to the shell (app.js).
+ */
+export function contextKey(event) {
+  if (event.type && event.type !== 'keydown') return null;
+  if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey) return null;
+  if (event.key === 'ContextMenu' && !event.shiftKey) return 'ContextMenu';
+  return event.key === 'F10' && event.shiftKey ? 'Shift+F10' : null;
+}
 
 /** Map a keydown to a workspace action, or null to let the terminal have it. */
 export function shortcut(event) {

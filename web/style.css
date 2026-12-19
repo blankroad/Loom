@@ -147,7 +147,8 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .pane[data-dragging] { opacity: .55; }
 .phead { display: flex; align-items: center; gap: 5px; height: 20px; padding: 0 3px 0 2px; background: var(--head); border-bottom: 1px solid var(--line); flex: none; font-size: 11px; white-space: nowrap; overflow: hidden; }
 .phead button, .phead select { min-height: 16px; height: 16px; padding: 0 4px; font-size: 10.5px; line-height: 14px; border-color: transparent; background: transparent; }
-.phead button:hover:enabled, .phead select:hover:enabled { background: #22303d; border-color: var(--line); }
+.phead button[aria-disabled="true"] { opacity: .5; cursor: default; }
+.phead button:hover:enabled,.phead select:hover:enabled { background: #22303d; border-color: var(--line); }
 .grip { display: inline-flex; align-items: center; gap: 4px; cursor: grab; padding: 0 3px; border-radius: 3px; user-select: none; }
 .grip:active { cursor: grabbing; }
 .grip:hover { background: #1c2631; }
@@ -292,9 +293,20 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .notice.input > span:first-child { flex: 1 1 200px; }
 .notice .notice-now { flex: none; color: var(--muted); }
 
-/* tab menu */
-.menu { position: fixed; z-index: 40; display: flex; flex-direction: column; padding: 3px; background: var(--head); border: 1px solid var(--line); border-radius: 5px; box-shadow: 0 6px 20px rgb(0 0 0 / .5); }
-.menu button { text-align: left; border-color: transparent; background: transparent; }
+/* context menus (lib/menu.js): one layer with the menu and, beside it, its open submenu */
+.menu-layer { position: fixed; left: 0; top: 0; z-index: 40; }
+.menu { position: fixed; display: flex; flex-direction: column; padding: 3px; max-width: min(360px, calc(100vw - 8px)); max-height: calc(100vh - 8px); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; background: var(--head); border: 1px solid var(--line); border-radius: 5px; box-shadow: 0 6px 20px rgb(0 0 0 / .5); user-select: none; }
+.menu-item { flex: none; display: grid; grid-template-columns: 1.1em minmax(0, 1fr) auto; align-items: baseline; column-gap: 4px; min-height: 22px; padding: 2px 8px 2px 4px; text-align: left; border-color: transparent; background: transparent; }
+.menu-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-hint { margin-left: 16px; font: 10px var(--mono); color: var(--muted); white-space: nowrap; }
+.menu-note { grid-column: 2 / -1; font-size: 10.5px; color: var(--muted); overflow-wrap: anywhere; }
+.menu .menu-item:hover, .menu .menu-item:focus, .menu-item[aria-expanded="true"] { background: #22303d; }
+.menu:focus-visible { outline-offset: -1px; }
+/* Dimmed text only: the reason under it stays readable. */
+.menu-item[aria-disabled="true"] { cursor: default; }
+.menu-item[aria-disabled="true"] > .menu-label, .menu-item[aria-disabled="true"] > .menu-hint { opacity: .5; }
+.menu-item[data-danger]:not([aria-disabled="true"]) > .menu-label { color: var(--bad); }
+.menu-line { flex: none; height: 1px; margin: 3px 4px; background: var(--line); }
 
 /* pane finder */
 .finder { position: absolute; right: 8px; top: 32px; z-index: 35; width: min(720px, calc(100vw - 16px)); max-height: min(70vh, 560px); display: flex; flex-direction: column; gap: 4px; padding: 6px; background: var(--head); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 8px 24px rgb(0 0 0 / .55); }
