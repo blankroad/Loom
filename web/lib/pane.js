@@ -6,11 +6,11 @@
 
 import { CAPTURE_KINDS, READ_ONLY_KINDS } from './api.js';
 import { DocView } from './docview.js';
-import { epochStillValid, leaseEpoch } from './gesture.js';
 import { LogStore } from './logstore.js';
 import { LogView } from './logview.js';
+import { headState, inputMark, isOlder, markStillValid, questionHolds } from './share.js';
 import { InputQueue, OutputPoller } from './streams.js';
-import { creatorName, creatorTag, displayName, headerText, ownerName, renameValue, watchersOf } from './tabs.js';
+import { creatorName, creatorTag, displayName, headerText, renameValue, watchersOf } from './tabs.js';
 import { TermView } from './termview.js';
 
 const KIND_LABEL = { shell: 'sh', ssh: 'ssh', uart: 'uart', can: 'CAN', eth: 'ETH', doc: 'DOC' };
@@ -37,7 +37,8 @@ export class PaneView {
   /**
    * @param {object} info backend pane record
    * @param {object} ws workspace callbacks: api, notify, focus, swapWith, close, reopen,
-   *   toggleInput, paneOptions, shortcut, onReset, authFailed, refresh
+   *   toggleInput, takeInput, toggleShare, toggleLock, paneOptions, shortcut, onReset, authFailed,
+   *   refresh
    */
   constructor(info, ws) {
     this.id = info.id;
@@ -96,7 +97,7 @@ export class PaneView {
     this.term = new TermView({
       kind: info.kind,
       onUserInput: (data, epoch) => this.userInput(data, epoch),
-      epoch: () => leaseEpoch(this.info),
+      epoch: () => this.inputMark(),
       onDroppedInput: ({ reason }) => (reason === 'replay'
         ? this.throttledNotice('replay', `Pane #${this.id}: keys pressed while retained output was redrawing were not sent.`)
         : this.staleNotice()),
@@ -106,8 +107,8 @@ export class PaneView {
     this.term.open(this.screen);
 
     this.input = new InputQueue({
-      send: (data, generation) => this.sendInput(data, generation),
-      onDrop: ({ chars, error }) => this.inputDropped(chars, error),
+      send: (data, generation, run) => this.sendInput(data, generation, run),
+      onDrop: dropped => this.inputDropped(dropped),
     });
 
     this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
@@ -183,10 +184,17 @@ export class PaneView {
       el('span', { className: 'tag-mark', textContent: 'A' }), this.agentHead, this.agentTail);
     this.agentMade.title = 'Opened by the agent';
     this.dirtyEl = el('span', { className: 'tag tag-dirty', textContent: 'draft', hidden: true });
-    this.dirtyEl.title = 'You typed here and have not marked the terminal ready. The agent cannot take input until you release it as ready.';
+    this.dirtyEl.title = 'You typed here and have not marked the terminal ready. Until you release it as ready or share it, an agent needs a forced take to get input.';
     this.watchEl = el('span', { className: 'tag tag-watch', textContent: 'watched', hidden: true });
     this.watchEl.title = 'The agent is observing this pane (observation does not take input)';
     this.ownerBtn = el('button', { type: 'button', className: 'owner' });
+    // Two switches of their own (aria-pressed): sharing input with an agent, and the user's lock.
+    // A narrow pane shows only the marks (style.css @container pane).
+    this.shareBtn = el('button', { type: 'button', className: 'icon share' },
+      el('span', { className: 'sw-mark', textContent: '👥' }), el('span', { className: 'sw-word', textContent: 'Share' }));
+    this.lockMark = el('span', { className: 'sw-mark' });
+    this.lockWord = el('span', { className: 'sw-word' });
+    this.lockBtn = el('button', { type: 'button', className: 'icon lock' }, this.lockMark, this.lockWord);
     this.logBtn = el('button', { type: 'button', className: 'icon log', textContent: 'log' });
     this.logBtn.setAttribute('aria-pressed', 'false');
     this.logBtn.title = 'Full log view (Ctrl+Shift+L)';
@@ -195,10 +203,10 @@ export class PaneView {
     this.closeBtn = el('button', { type: 'button', className: 'icon close', textContent: '×' });
     // One row in a wide pane. A narrow pane (style.css @container pane) wraps at the break:
     // number, name, rename, move and close stay on the first row; status, creator, marks,
-    // input holder and log go to the second.
+    // input holder, Share, Lock and log go to the second.
     this.head = el('header', { className: 'phead' },
       this.grip, this.titleEl, this.detailEl, this.renameInput, this.renameBtn, this.statusEl, this.agentMade, this.dirtyEl, this.watchEl,
-      el('span', { className: 'spacer' }), this.ownerBtn, this.logBtn, this.moveSel, this.closeBtn, el('span', { className: 'pbreak' }));
+      el('span', { className: 'spacer' }), this.ownerBtn, this.shareBtn, this.lockBtn, this.logBtn, this.moveSel, this.closeBtn, el('span', { className: 'pbreak' }));
 
     this.screen = el('div', { className: 'screen' });
     this.endedText = el('span');
@@ -230,6 +238,10 @@ export class PaneView {
       if (this.renaming && document.activeElement !== this.renameInput) this.finishRename(false, { refocus: false });
     }, 0));
     this.ownerBtn.addEventListener('click', () => this.ws.toggleInput(this.id));
+    // A pointer click on a switch gives the keyboard back to the terminal; a key press on it
+    // (detail 0) leaves the focus where it is.
+    this.shareBtn.addEventListener('click', event => { this.ws.toggleShare(this.id); if (event.detail) this.focusContent(); });
+    this.lockBtn.addEventListener('click', event => { this.ws.toggleLock(this.id); if (event.detail) this.focusContent(); });
     this.logBtn.addEventListener('click', () => this.toggleLog());
     this.moveSel.addEventListener('change', () => {
       const value = this.moveSel.value;
@@ -243,9 +255,10 @@ export class PaneView {
     this.endedSave.addEventListener('click', () => this.logView.saveText.click());
   }
 
-  /** Apply a backend record. */
+  /** Apply a backend record. One from before the record shown (a late list) changes nothing. */
   update(info) {
     const before = this.info;
+    if (isOlder(before, info)) return;
     this.info = { ...this.info, ...info };
     // The same pane ID in another run as another kind of body (the server numbers panes from 1
     // again after a restart): a document where a terminal was, or the other way round. The pane
@@ -260,8 +273,13 @@ export class PaneView {
     const status = this.info.status;
     const ended = status === 'exited' || status === 'error';
     if (ended && (remounted || !(before.status === 'exited' || before.status === 'error'))) this.poller.finish();
-    // Unsent keys typed under an older lease are dropped, never carried into the new one.
-    if (this.info.generation !== before.generation || this.info.owner !== 'human') this.input?.expire(this.info.generation);
+    // Unsent keys typed under an older marker are dropped, never carried into the new one. When
+    // sharing starts over the user's own lease the marker stays, and so do the keys.
+    const mark = this.inputMark();
+    this.input?.expire(mark?.generation, mark?.run);
+    // The lease a release question asks about is gone (an agent forced a take, or shared the
+    // pane): the question ends as Cancel.
+    if (this.releaseAsk && !questionHolds(before, this.info)) this.cancelRelease();
     if (this.docView) {
       // Another run of this pane ID is another document view: the old one and its late replies
       // go, the new one takes the same place in the pane (and so in its tab).
@@ -324,21 +342,25 @@ export class PaneView {
     this.watchEl.textContent = watchers.length === 1 && watchers[0] === 'agent' ? 'watched' : '◉ ' + watchers.join(' ');
     this.watchEl.title = watchers.length
       ? `Observed by ${watchers.join(', ')} (observation does not take input)` : '';
-    const label = ownerName(this.info) ?? 'free';
-    this.ownerBtn.textContent = isDoc ? 'read only' : readOnly ? 'RX only' : '⌨ ' + label;
-    this.ownerBtn.dataset.owner = owner ?? 'none';
-    this.ownerBtn.title = readOnly ? captureLabel
-      : owner === 'human'
-      ? 'You have keyboard input. Click to release (Ctrl+Shift+X).'
-      : owner === 'agent'
-        ? `${label === 'agent' ? 'The agent' : 'Agent ' + label} has keyboard input. Click to take over (Ctrl+Shift+X).`
-        : 'Nobody has input. Keys are not sent until you take it: click or press Ctrl+Shift+X.';
-    this.ownerBtn.setAttribute('aria-label', readOnly ? captureLabel : `Pane ${this.id} input: ${label}`);
+    const input = headState(this.info);
+    this.ownerBtn.textContent = isDoc ? 'read only' : readOnly ? 'RX only' : '⌨ ' + input.label;
+    this.ownerBtn.dataset.owner = input.state;
+    this.ownerBtn.title = readOnly ? captureLabel : input.title;
+    this.ownerBtn.setAttribute('aria-label', readOnly ? captureLabel : input.name);
     this.ownerBtn.disabled = readOnly || status === 'exited' || status === 'error';
-    this.term?.setInputEnabled(owner === 'human');
+    for (const [button, state] of [[this.shareBtn, input.share], [this.lockBtn, input.lock]]) {
+      button.hidden = !input.switches;
+      button.disabled = state.disabled;
+      button.title = state.title;
+      button.setAttribute('aria-pressed', String(state.pressed));
+      button.setAttribute('aria-label', state.name);
+    }
+    this.lockMark.textContent = input.lock.mark;
+    this.lockWord.textContent = input.lock.text;
+    this.term?.setInputEnabled(input.canType);
     this.node.setAttribute('aria-label', `Pane ${this.id}, ${shown.name}, ${KIND_LABEL[kind] ?? kind}, ${title || ''}`
       + (creator ? `, opened by ${creator === 'agent' ? 'the agent' : 'agent ' + creator}` : '')
-      + `, ${isDoc ? 'read-only document' : readOnly ? 'read-only capture' : 'input ' + label}`
+      + `, ${isDoc ? 'read-only document' : readOnly ? 'read-only capture' : 'input ' + input.label + (input.lock.pressed ? ', locked' : '')}`
       + (watchers.length ? `, watched by ${watchers.join(' ')}` : ''));
     this.closeBtn.title = creator ? `Close agent pane #${this.id}` : `Close pane #${this.id}`;
     this.closeBtn.setAttribute('aria-label', this.closeBtn.title);
@@ -450,21 +472,32 @@ export class PaneView {
 
   // ---- input ----
 
-  /** Final check of a user gesture: it sends only under the lease it began in. */
-  userInput(data, epoch) {
-    const { owner, status } = this.info;
+  /**
+   * What the user types under now (lib/share.js inputMark), or null. The same object while it
+   * stays valid, so the terminal compares gestures by identity.
+   */
+  inputMark() {
+    if (!markStillValid(this.mark, this.info)) this.mark = inputMark(this.info);
+    return this.mark;
+  }
+
+  /** Final check of a user gesture: it sends only under the lease or share epoch it began in. */
+  userInput(data, mark) {
+    const { status } = this.info;
     if (status !== 'running') {
       this.throttledNotice('status', `Pane #${this.id} is ${status}; keys were not sent.`);
       return;
     }
-    if (owner !== 'human') {
-      const who = owner === 'agent' ? 'The agent has input' : 'Nobody has input';
+    if (!this.inputMark()) {
+      const { label, state } = headState(this.info);
+      const who = state !== 'agent' ? 'Nobody has input' : label === 'agent' ? 'The agent has input' : `${label} has input`;
+      // Only takes: by the time it is pressed the user may hold input, and a toggle would release it.
       this.throttledNotice('owner', `Pane #${this.id}: ${who}. Keys are not sent until you take input.`,
-        { action: 'Take input', run: () => this.ws.toggleInput(this.id) });
+        { action: 'Take input', run: () => this.ws.takeInput(this.id) });
       return;
     }
-    if (!epochStillValid(epoch, this.info)) return this.staleNotice();
-    this.input.push(data, epoch);
+    if (!markStillValid(mark, this.info)) return this.staleNotice();
+    this.input.push(data, mark.generation, { run: mark.run });
   }
 
   staleNotice() {
@@ -478,11 +511,11 @@ export class PaneView {
     this.ws.notify(text, 'warn', action);
   }
 
-  async sendInput(data, generation) {
-    await this.ws.api.input(this.id, data, generation);
+  async sendInput(data, generation, run) {
+    await this.ws.api.input(this.id, data, generation, run);
     // The backend marks a pane dirty on every accepted human write; mirror it at once so a
     // release right after typing asks the ready question without waiting for the next list.
-    if (!this.info.dirty && this.info.generation === generation) {
+    if (!this.info.dirty && markStillValid({ run, generation }, this.info)) {
       this.info.dirty = true;
       this.renderHeader();
     }
@@ -494,7 +527,8 @@ export class PaneView {
     this.cancelRelease();
     return new Promise(resolve => {
       const ready = el('button', { type: 'button', textContent: 'Ready · release' });
-      const plain = el('button', { type: 'button', textContent: 'Release, keep protected' });
+      const plain = el('button', { type: 'button', textContent: 'Release · keep draft flag' });
+      plain.title = 'An ordinary agent take stays refused. A forced take does not, unless you lock the pane.';
       const cancel = el('button', { type: 'button', textContent: 'Cancel' });
       const box = el('div', { className: 'release-ask' },
         el('p', { textContent: `You typed in pane #${this.id}. Is the program back at a clean prompt, with nothing half-typed, so the agent can use it?` }),
@@ -520,7 +554,7 @@ export class PaneView {
     });
   }
 
-  /** Close a pending release question as Cancel (its run's body is going): nothing is released. */
+  /** Close a pending release question as Cancel (its run's body or its lease is gone): nothing is released. */
   cancelRelease() {
     if (this.releaseCancel) this.releaseCancel();
     else this.releaseAsk?.remove();
@@ -528,11 +562,15 @@ export class PaneView {
     this.releaseCancel = null;
   }
 
-  inputDropped(chars, error) {
+  /** Say what was lost: a failed request may have arrived in part, what waited behind it did not. */
+  inputDropped({ chars, sent = 0, error }) {
     if (error?.status === 401) return this.ws.authFailed();
     const why = error?.stale ? 'input lease changed'
       : error?.status === 409 ? `refused: ${error.message}` : error?.message ?? 'send failed';
-    this.ws.notify(`Pane #${this.id}: ${chars} typed characters not sent (${why}). Nothing is resent automatically.`, 'warn');
+    const waiting = chars - sent;
+    const what = sent ? `${sent} typed characters were sent but not confirmed (${why}); some may have arrived, so check the line.${waiting ? ` ${waiting} more not sent.` : ''}`
+      : `${chars} typed characters not sent (${why}).`;
+    this.ws.notify(`Pane #${this.id}: ${what} Nothing is resent automatically.`, 'warn');
     if (error?.status === 409 || error?.status === 404) this.ws.refresh();
   }
 

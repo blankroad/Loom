@@ -65,6 +65,8 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
   }
 
   const pane = id => '/panes/' + encodeURIComponent(String(id));
+  const control = (id, body) => request(pane(id) + '/control', { method: 'POST', body }).then(r => r.pane);
+  const expected = ({ run, controlRevision }) => ({ ...(run === undefined ? {} : { run }), ...(controlRevision === undefined ? {} : { controlRevision }) });
   return {
     list: signal => request('/panes', { signal }).then(r => (Array.isArray(r.panes) ? r.panes : [])),
     /** `spec.name`, when given, is the user's display name for the new pane. */
@@ -72,16 +74,26 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
     /** The user's display name for one pane run; null or '' clears it (the purpose shows again). */
     rename: (id, run, name) => request(pane(id), { method: 'PATCH', body: { run, name } }).then(r => r.pane),
     output: (id, cursor, signal) => request(pane(id) + '/output?cursor=' + encodeURIComponent(String(cursor)), { signal }),
-    take: id => request(pane(id) + '/control', { method: 'POST', body: { action: 'take' } }).then(r => r.pane),
+    /**
+     * `expect` ({ run, controlRevision }) binds a control request to what the user saw: the server
+     * refuses it (409 run_changed, stale_control) when that is no longer so. share and guard need
+     * the run and name the state wanted (`on`), so repeating one changes nothing.
+     */
+    take: (id, expect = {}) => control(id, { action: 'take', ...expected(expect) }),
+    share: (id, on, expect) => control(id, { action: 'share', on, ...expected(expect) }),
+    guard: (id, on, expect) => control(id, { action: 'guard', on, ...expected(expect) }),
     /**
      * Release the lease captured when the release action began ({generation, inputRevision}).
      * ready:true only after the user confirmed the terminal is ready; the server refuses (409)
      * if the lease or the input revision moved since the capture.
      */
-    release: (id, captured, { ready = false } = {}) => request(pane(id) + '/control',
-      { method: 'POST', body: releaseBody(captured, { ready }) }).then(r => r.pane),
-    /** Input is bound to the lease generation it was typed under; the server rejects stale input. */
-    input: (id, data, generation) => request(pane(id) + '/input', { method: 'POST', body: { data, generation } }),
+    release: (id, captured, { ready = false } = {}) => control(id, releaseBody(captured, { ready })),
+    /**
+     * Input is bound to the pane run and to the lease generation it was typed under, or the share
+     * epoch while the pane is shared (lib/share.js inputMark); the server rejects stale input.
+     */
+    input: (id, data, generation, run) => request(pane(id) + '/input',
+      { method: 'POST', body: { data, generation, ...(run === undefined ? {} : { run }) } }),
     resize: (id, cols, rows) => request(pane(id) + '/resize', { method: 'POST', body: { cols, rows } }),
     close: id => request(pane(id), { method: 'DELETE' }),
     /**

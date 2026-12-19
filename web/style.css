@@ -170,6 +170,10 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .pbreak { display: none; }
 /* A long agent ID in the input button gives way before the pane's name; the tooltip has it whole. */
 .owner { min-width: 5ch; max-width: 26ch; overflow: hidden; text-overflow: ellipsis; flex: 0 3 auto; }
+/* Share and Lock are switches: pressed is tinted. They never shrink; the lock always has its
+   mark, Share a word where there is room for it. */
+.share, .lock { flex: none; display: inline-flex; align-items: center; gap: 3px; }
+.share .sw-mark { display: none; }
 /* A narrow pane: two header rows, so the name, move and close keep their room. Row one: number,
    name, rename, move, close. Row two: status, creator, draft and watch marks, then input holder
    and log. The dimmed kind and title go; they stay in the tooltip and the finder. */
@@ -184,6 +188,8 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
   .pstatus, .tag-agent > span, .tag-dirty, .tag-watch { order: 2; }
   .owner { order: 2; margin-left: auto; }
   .log { order: 2; }
+  .share, .lock { order: 2; }
+  .lock .sw-word { display: none; }
   /* Row two never wraps into a third row: its items start from zero width (so they never force
      a break) and grow back to their text, cut with an ellipsis when the row is short. The cap
      on two rows keeps at least one terminal line in the lowest split (MIN_PANE_H, 64px). */
@@ -201,10 +207,17 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
   .phead { column-gap: 3px; }
   .rename { order: 2; }
   .log, .grip .kind { display: none; }
+  .share .sw-mark { display: inline; }
+  .share .sw-word { display: none; }
+  .phead .share, .phead .lock { padding: 0 1px; }
+  /* Marks come after the buttons here: when they don't all fit, a mark drops out of the two rows
+     and no button does. The draft mark goes last. */
+  .tag-dirty { order: 3; }
+  .pstatus, .tag-watch { order: 4; }
 }
 .tag-watch { color: var(--agent); background: #16263a; }
 .spacer { flex: 1; }
-.owner[data-owner="human"] { color: var(--human); }
+.owner[data-owner="human"], .owner[data-owner="shared"] { color: var(--human); }
 .owner[data-owner="agent"] { color: var(--agent); }
 .owner[data-owner="none"] { color: var(--muted); }
 .icon[aria-pressed="true"] { color: var(--human); background: #1c2c26 !important; }
@@ -244,9 +257,9 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .lv-row time { color: var(--muted); margin-right: 10px; }
 .lv-gap span { color: var(--warn); }
 
-/* notices */
-.notices { position: fixed; right: 10px; bottom: 10px; display: flex; flex-direction: column; gap: 6px; z-index: 30; max-width: min(460px, 90vw); }
-.notice { display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: var(--head); border: 1px solid var(--line); border-left: 3px solid var(--agent); border-radius: 4px; box-shadow: 0 4px 16px rgb(0 0 0 / .4); }
+/* notices: some stay until dismissed, so the box scrolls and leaves at least part of the panes free */
+.notices { position: fixed; right: 10px; bottom: 10px; display: flex; flex-direction: column; gap: 6px; z-index: 30; max-width: min(460px, 90vw); max-height: min(calc(100vh - 20px), max(140px, 50vh)); overflow-y: auto; overscroll-behavior: contain; }
+.notice { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: var(--head); border: 1px solid var(--line); border-left: 3px solid var(--agent); border-radius: 4px; box-shadow: 0 4px 16px rgb(0 0 0 / .4); }
 .notice span { flex: 1; }
 .notice.warn { border-left-color: var(--warn); }
 .notice.error { border-left-color: var(--bad); }
@@ -272,6 +285,12 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 /* show requests: a badge on the tab, notices that stay */
 .tshow { font-size: 10px; color: #0b0f14; background: var(--warn); padding: 0 4px; border-radius: 3px; }
 .notice.show { border-left-color: var(--warn); }
+
+/* input notices (an agent shared or took input): they stay; a button that no longer applies is
+   disabled, with how the pane stands now beside it */
+.notice.input { border-left-color: var(--warn); flex-wrap: wrap; }
+.notice.input > span:first-child { flex: 1 1 200px; }
+.notice .notice-now { flex: none; color: var(--muted); }
 
 /* tab menu */
 .menu { position: fixed; z-index: 40; display: flex; flex-direction: column; padding: 3px; background: var(--head); border: 1px solid var(--line); border-radius: 5px; box-shadow: 0 6px 20px rgb(0 0 0 / .5); }

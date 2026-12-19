@@ -1,11 +1,13 @@
 // Input and output plumbing for one pane, free of DOM so it can be tested with fake timers.
 //
 // InputQueue: keystrokes are coalesced for a few milliseconds (Ctrl-C flushes at once) and sent
-// strictly in order, one request in flight. Every chunk carries the lease generation it was typed
-// under; chunks of different generations are never merged, and a generation change discards
-// whatever older input has not been sent. A failed send is never retried: the failed batch and
-// anything typed behind it are dropped and reported, so a network hiccup or a lease change can't
-// replay or reorder terminal input. The server rejects an in-flight batch whose generation is stale.
+// strictly in order, one request in flight. Every chunk carries the marker it was typed under:
+// the pane run and the lease generation (or the share epoch, lib/share.js inputMark). Chunks of
+// different markers are never merged, and a marker change discards whatever older input has not
+// been sent. A failed send is never retried: the failed batch and anything typed behind it under
+// the same marker are dropped and reported, so a network hiccup or a lease change can't replay or
+// reorder terminal input. Input typed since under a newer marker is not part of that failure and
+// goes out once. The server rejects an in-flight batch whose marker is stale.
 //
 // OutputPoller: reads output by cursor with adaptive delay. Read polling is the only thing that
 // retries. A reset reply tells the consumer to clear stale screen state.
@@ -20,8 +22,10 @@ const realTimers = {
 
 export class InputQueue {
   /**
-   * @param {{send:(data:string, generation:number)=>Promise<unknown>,
-   *   onDrop?:(info:{chars:number,error:unknown})=>void, timers?:object}} options
+   * @param {{send:(data:string, generation:number, run?:string)=>Promise<unknown>,
+   *   onDrop?:(info:{chars:number,sent?:number,error:unknown})=>void, timers?:object}} options
+   *   onDrop: `chars` were dropped. `sent` of them were in the request that failed, and part of
+   *   those may have arrived (a UART takes a long write in pieces); the rest never left.
    */
   constructor({ send, onDrop = () => {}, timers = realTimers }) {
     this.send = send;
@@ -29,29 +33,31 @@ export class InputQueue {
     this.timers = timers;
     this.pending = '';
     this.generation = null;
+    this.run = undefined;
     this.timer = null;
     this.inflight = null;
     this.closed = false;
   }
 
-  push(data, generation, { immediate = false } = {}) {
+  push(data, generation, { run, immediate = false } = {}) {
     if (this.closed || !data) return false;
     if (!Number.isSafeInteger(generation)) return false;
-    if (this.pending && this.generation !== generation) this.expire(generation);
+    this.expire(generation, run);
     if (this.pending.length + data.length > MAX_PENDING_INPUT_CHARS) {
       this.onDrop({ chars: data.length, error: new Error('input queue full') });
       return false;
     }
     this.generation = generation;
+    this.run = run;
     this.pending += data;
     if (immediate || data.includes('\x03')) this.flush();
     else if (this.timer === null) this.timer = this.timers.setTimeout(() => this.flush(), INPUT_COALESCE_MS);
     return true;
   }
 
-  /** The lease moved to `generation`: drop unsent input typed under another generation. */
-  expire(generation) {
-    if (!this.pending || this.generation === generation) return 0;
+  /** The marker moved to `generation` in `run`: drop unsent input typed under another one. */
+  expire(generation, run) {
+    if (!this.pending || (this.generation === generation && this.run === run)) return 0;
     const chars = this.pending.length;
     this.discard();
     this.onDrop({ chars, error: Object.assign(new Error('input lease changed'), { stale: true }) });
@@ -65,15 +71,18 @@ export class InputQueue {
     }
     if (this.inflight || !this.pending || this.closed) return this.inflight;
     const batch = this.pending;
-    const generation = this.generation;
+    const { generation, run } = this;
     this.pending = '';
     this.inflight = (async () => {
       try {
-        await this.send(batch, generation);
+        await this.send(batch, generation, run);
       } catch (error) {
-        const dropped = batch.length + this.pending.length;
-        this.discard();
-        this.onDrop({ chars: dropped, error });
+        let dropped = batch.length;
+        if (this.generation === generation && this.run === run) {
+          dropped += this.pending.length;
+          this.discard();
+        }
+        this.onDrop({ chars: dropped, sent: batch.length, error });
       } finally {
         this.inflight = null;
       }

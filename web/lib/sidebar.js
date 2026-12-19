@@ -8,6 +8,7 @@
 // badges; this module only decides.
 
 import * as F from './find.js';
+import { STATE_WORDS } from './share.js';
 
 export const MODES = ['kind', 'group', 'creator'];
 export const MODE_TITLES = { kind: 'Kind', group: 'Group', creator: 'Opened by' };
@@ -25,21 +26,19 @@ const YOU = 'c0';
 const kindTitle = kind => (typeof kind === 'string' && Object.hasOwn(KIND_TITLES, kind) ? KIND_TITLES[kind]
   : kind == null || kind === '' ? 'unknown' : String(kind));
 
-// Agent IDs that read like a holder word on line two get "agent" in front there.
-const HOLDER_WORDS = new Set(['free', 'you']);
-
 /**
  * Who holds a row's input, from its inputKey ('free', 'human' or 'agent:ID'; never from the shown
  * text, since an agent may be called "free" or "you"): null when free, else `short` for line two
- * and `long` for the accessible name and tooltip.
+ * and `long` for the accessible name and tooltip. A shared row says so, with the agent typing in it.
  */
 function holderOf(row) {
   const key = typeof row.inputKey === 'string' ? row.inputKey : 'free';
   if (key === 'human') return { short: 'You', long: 'you' };
-  if (!key.startsWith('agent:')) return null;
+  if (!key.startsWith('agent:')) return row.shared ? { short: 'shared', long: 'shared' } : null;
   const id = key.slice('agent:'.length);
   const long = id === 'agent' ? 'agent' : 'agent ' + id;
-  return { short: HOLDER_WORDS.has(id) ? long : id, long };
+  const short = STATE_WORDS.has(id) ? long : id;
+  return row.shared ? { short: 'shared: ' + short, long: 'shared with ' + short } : { short, long };
 }
 
 /** The key and label of the group a row falls in for a mode. */
@@ -83,24 +82,27 @@ export const paneKey = row => `p:${row.id}:${row.run ?? ''}`;
 /**
  * The text of a row. `head` is line one ("#3 Boot console"); `detail` is line two: the kind
  * (except in the kind mode, where the group says it), status, input holder (You, or the agent's
- * ID, "agent free" and "agent you" for agents with those IDs; none when free), "read only" for documents and "RX only" for CAN and Ethernet captures, and
- * the tab. `label` is the accessible name and `title` the tooltip: both carry everything.
+ * ID, "agent free" and "agent you" for agents with those IDs; "shared" or "shared: ID" while
+ * shared; none when free), "locked" while the user's lock is on, "read only" for documents and
+ * "RX only" for CAN and Ethernet captures, and the tab. `label` is the accessible name and `title` the tooltip: both carry everything.
  */
 export function rowText(row, mode = 'kind', { show = false } = {}) {
   const kind = kindTitle(row.kind);
   const tab = row.tabLabel ?? 'no tab';
   const access = row.kind === 'doc' ? 'read only' : row.kind === 'can' || row.kind === 'eth' ? 'RX only' : null;
   const holder = holderOf(row);
-  const detail = [mode === 'kind' ? null : kind, row.status, holder?.short, access, tab].filter(Boolean).join(' · ');
+  const locked = row.locked ? 'locked' : null;
+  const detail = [mode === 'kind' ? null : kind, row.status, holder?.short, locked, access, tab].filter(Boolean).join(' · ');
+  const input = !holder ? 'input free' : row.shared ? `input ${holder.long}` : `input held by ${holder.long}`;
   const by = row.by === 'human' ? 'you' : row.by;
   const parts = [
-    `Pane ${row.id}`, row.name, kind, row.status, access ?? (holder ? `input held by ${holder.long}` : 'input free'),
+    `Pane ${row.id}`, row.name, kind, row.status, access ?? input, locked && 'locked against agents',
     row.tabLabel == null ? 'in no tab' : `tab ${row.tabLabel}`,
     row.group == null ? 'no group' : `group “${row.group}”`, `opened by ${by}`,
     show ? 'an agent asked you to look at it' : null,
   ].filter(Boolean);
   const title = [
-    `#${row.id} ${row.name}`, [kind, row.status, holder && `input: ${holder.short === 'You' ? 'You' : holder.long}`, access].filter(Boolean).join(' · '),
+    `#${row.id} ${row.name}`, [kind, row.status, holder && `input: ${row.shared || holder.short === 'You' ? holder.short : holder.long}`, locked, access].filter(Boolean).join(' · '),
     `tab: ${tab}`, `group: ${row.group ?? '(none)'}`, `opened by: ${by}`,
     row.purpose && row.purpose !== row.name ? `purpose: ${row.purpose}` : null, row.title ? `title: ${row.title}` : null,
     show ? 'show request: an agent asked you to look at it' : null,

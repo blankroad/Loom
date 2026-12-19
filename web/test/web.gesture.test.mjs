@@ -116,6 +116,36 @@ test('IME commit without a trusted compositionstart is not user input', () => {
   assert.deepEqual(sent, []);
 });
 
+test('an IME commit is sent when Chrome marks its compositionend untrusted; the trusted start decides', () => {
+  const { host, term, sent } = setup();
+  host.handlers.compositionstart({ isTrusted: true });
+  host.handlers.compositionend({ isTrusted: false, data: '한' }); // what Chrome 159 dispatches for every way of ending
+  term.emit('\x1b[0n'); // a terminal reply before the commit is still not input
+  term.emit('한');
+  term.emit('한'); // one commit only
+  assert.deepEqual(sent, [['한', 1]]);
+  host.handlers.compositionstart({ isTrusted: false });
+  host.handlers.compositionend({ isTrusted: false, data: 'x' });
+  term.emit('x');
+  assert.deepEqual(sent, [['한', 1]], 'an untrusted start opens nothing');
+});
+
+test('a cancelled (empty) composition leaves no epoch behind for the next key', () => {
+  const { host, term, sent, state } = setup();
+  host.handlers.compositionstart({ isTrusted: true });
+  host.handlers.compositionend({ isTrusted: false, data: '' });
+  state.lease = { owner: 'human', status: 'running', generation: 3 };
+  during(host, 'keydown', () => term.emit('\r'));
+  during(host, 'keydown', () => term.emit('\r'));
+  assert.deepEqual(sent, [['\r', 3], ['\r', 3]]);
+  // A composition with text, flushed by the next key, still goes under the epoch it began in.
+  host.handlers.compositionstart({ isTrusted: true });
+  host.handlers.compositionend({ isTrusted: false, data: '한' });
+  state.lease = { owner: 'human', status: 'running', generation: 5 };
+  during(host, 'keydown', () => { term.emit('한'); term.emit('\r'); });
+  assert.deepEqual(sent.slice(2), [['한', 3], ['\r', 5]]);
+});
+
 test('synchronous keydown flush keeps the pending IME epoch, even if the text differs', () => {
   const { host, term, sent, state, view } = setup();
   host.handlers.compositionstart({ isTrusted: true });

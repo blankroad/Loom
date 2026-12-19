@@ -9,13 +9,15 @@
 //     OSC 8 (links) are blocked; titles are only reported as plain text.
 //  2. Exact provenance instead of a time window: onData is accepted only while the browser is
 //     dispatching a trusted keydown/keypress/input/paste event to this terminal, during our own
-//     user-initiated paste call, or as the text committed by a trusted IME composition. Any other
-//     data (replies produced while parsing output, focus or mouse reports) is dropped, even if it
+//     user-initiated paste call, or as the text committed by an IME composition with a trusted
+//     start. Any other data (replies produced while parsing output, focus or mouse reports) is dropped, even if it
 //     happens to coincide with a gesture.
-//     Each accepted chunk carries the gesture epoch: the input lease (options.epoch()) in force
-//     when the gesture began. Asynchronous gestures (Ctrl+Shift+V clipboard read, IME composition,
-//     large-paste confirmation) capture it at the start and are discarded at completion if the
-//     lease moved, even when the human holds input again by then.
+//     Each accepted chunk carries the gesture epoch: the input lease, or the share epoch of a
+//     shared pane, in force when the gesture began. options.epoch() gives it, or null; it is
+//     opaque here and compared by identity, so the same value means the same lease and run.
+//     Asynchronous gestures (Ctrl+Shift+V clipboard read, IME composition, large-paste
+//     confirmation) capture it at the start and are discarded at completion if the lease moved,
+//     even when the human holds input again by then.
 //  3. Replay is display-only: while retained output is being parsed (initial load, retention
 //     reset) every onData is dropped until xterm's write callback confirms the parse finished.
 //  4. Screen writes are capped while xterm is behind; the dropped span is noted on screen with a
@@ -58,8 +60,8 @@ export class TermView {
   /**
    * @param {{
    *   kind:'shell'|'ssh'|'uart',
-   *   onUserInput:(data:string, epoch:number|null)=>void,
-   *   epoch:()=>number|null,
+   *   onUserInput:(data:string, epoch:object|number|null)=>void,
+   *   epoch:()=>object|number|null,
    *   onDroppedInput?:(info:{reason:string, chars:number})=>void,
    *   onTitle?:(title:string)=>void,
    *   onLargePaste?:(text:string)=>boolean,
@@ -108,7 +110,10 @@ export class TermView {
     this.listen(host, 'compositionend', event => {
       const started = this.composing;
       this.composing = null;
-      if (event.isTrusted && started) this.composed = { text: event.data, epoch: started.epoch };
+      // The trusted start decides: Chrome dispatches the end itself with isTrusted false, however
+      // the composition ended (seen in 159). Terminal output can't dispatch either event.
+      // A cancelled composition (no text) commits nothing, so its epoch must not wait for the next key.
+      if (started && event.data) this.composed = { text: event.data, epoch: started.epoch };
     }, true);
   }
 

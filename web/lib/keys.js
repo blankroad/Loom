@@ -4,7 +4,8 @@
 //   Alt+Shift+Arrow         move the nearest divider of the focused pane
 //   Ctrl+Shift+Enter        new pane (toolbar profile) split from the focused pane
 //   Ctrl+Shift+L            toggle the pane's full log view
-//   Ctrl+Shift+X            take or release keyboard input for the focused pane
+//   Ctrl+Shift+X            take the focused pane's input alone (from an agent or from sharing
+//                           too), or release it when the user already holds it alone
 //   Ctrl+Shift+[ / ]        previous / next workspace tab
 //   Ctrl+Shift+F            find a pane in any tab and go to it
 //   Ctrl+Shift+B            go to the pane list (opens it when closed; again: back to the pane)
@@ -17,7 +18,7 @@ export const SHORTCUT_HELP = [
   ['Alt+Shift+Arrow', 'resize (move nearest divider)'],
   ['Ctrl+Shift+Enter', 'new pane from toolbar profile'],
   ['Ctrl+Shift+L', 'toggle full log view'],
-  ['Ctrl+Shift+X', 'take / release input'],
+  ['Ctrl+Shift+X', 'take input alone (ends sharing, takes it back from an agent); again: release'],
   ['Ctrl+Shift+[ / ]', 'previous / next tab'],
   ['Ctrl+Shift+F', 'find a pane in any tab'],
   ['Ctrl+Shift+B', 'go to the pane list (again: back to the pane)'],

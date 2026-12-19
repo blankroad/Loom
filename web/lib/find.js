@@ -4,6 +4,7 @@
 // a pane to another tab.
 
 import * as L from './layout.js';
+import { inputText } from './share.js';
 import { creatorName, displayName, ownerName, tabLabel } from './tabs.js';
 
 const KINDS = ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'];
@@ -19,8 +20,9 @@ export function locate(tabs) {
 }
 
 /**
- * Rows for the finder. `input` and `by` are what the row shows; `inputKey` is the filter value:
- * 'free', 'human' or 'agent:ID' (an agent may be called "free").
+ * Rows for the finder. `inputText` and `by` are what the row shows, sharing and the lock included.
+ * The input filter is about the lease only: `inputKey` is its value ('free', 'human' or
+ * 'agent:ID'; an agent may be called "free") and `input` its label.
  */
 export function rowsFor(infos, tabs) {
   const where = locate(tabs);
@@ -31,6 +33,7 @@ export function rowsFor(infos, tabs) {
       id: info.id, run: info.run, kind: info.kind, name: displayName(info),
       purpose: typeof info.purpose === 'string' ? info.purpose : null, title: typeof info.title === 'string' ? info.title : null,
       group: typeof info.group === 'string' && info.group ? info.group : null, status: info.status,
+      inputText: inputText(info), shared: !!info.shared, locked: !!info.guarded,
       input: owner ?? 'free', inputKey: info.owner === 'human' ? 'human' : info.owner === 'agent' ? 'agent:' + owner : 'free',
       by: creatorName(info) ?? 'human',
       tabKey: place?.key ?? null, tabLabel: place?.label ?? null, tabIndex: place?.tabIndex ?? null, position: place?.position ?? null,

@@ -2,11 +2,15 @@
 // confirmation) is bound to the input lease in force when it began. Asynchronous completions
 // (clipboard read, IME commit, a confirm dialog) are checked against that epoch at the end and
 // discarded when the lease moved in between, even if the human holds input again by then.
+// While a pane is shared the human types without a lease, under its share epoch; when sharing is
+// turned on over the human's own lease the epoch is that generation, so a gesture begun before
+// it completes after it.
 
-/** The human's current lease generation, or null when the human can't type into the pane. */
+/** What the human types under: the share epoch while shared, else the human's lease generation, or null when the human can't type into the pane. */
 export function leaseEpoch(info) {
-  if (!info || info.owner !== 'human' || info.status !== 'running') return null;
-  return Number.isSafeInteger(info.generation) ? info.generation : null;
+  if (!info || info.status !== 'running' || !(info.shared || info.owner === 'human')) return null;
+  const epoch = info.shared ? info.shareEpoch : info.generation;
+  return Number.isSafeInteger(epoch) ? epoch : null;
 }
 
 /** True only while the lease captured at the gesture is still the one in force. */
@@ -21,7 +25,7 @@ export function epochStillValid(epoch, info) {
  */
 export function releaseBody(captured, { ready = false } = {}) {
   if (!captured || !Number.isSafeInteger(captured.generation)) throw new Error('release needs the captured generation');
-  const body = { action: 'release', generation: captured.generation };
+  const body = { action: 'release', generation: captured.generation, ...(captured.run === undefined ? {} : { run: captured.run }) };
   if (ready) {
     if (!Number.isSafeInteger(captured.inputRevision)) throw new Error('ready release needs the captured inputRevision');
     body.ready = true;

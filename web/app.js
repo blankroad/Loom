@@ -14,6 +14,11 @@
 // a pane is in this window now. An agent's show request (`loom show ID`) switches to the pane
 // only while the user is not busy (lib/reveal.js); otherwise it leaves a notice that stays and a
 // badge on the tab and the pane's row.
+//
+// Input: the user and one agent can share a pane's input, a named agent can take it from the user,
+// and the user can lock a pane against both (pane header: ⌨, Share, Lock). An agent turning
+// sharing on or taking input leaves a notice that stays, with a button that undoes it while
+// nothing has changed since (lib/share.js).
 
 import { CAPTURE_KINDS, createApi, forgetToken, loadToken, takesInput, validateSpec } from './lib/api.js';
 import * as F from './lib/find.js';
@@ -21,6 +26,7 @@ import * as L from './lib/layout.js';
 import { shortcut, SHORTCUT_HELP } from './lib/keys.js';
 import { closeQuestion, PaneView } from './lib/pane.js';
 import * as R from './lib/reveal.js';
+import * as SH from './lib/share.js';
 import * as S from './lib/sidebar.js';
 import * as T from './lib/tabs.js';
 import { loadTerminalFont } from './lib/termview.js';
@@ -55,7 +61,8 @@ function applyRatio(box, ratio) {
   if (second) second.style.flex = '1 1 0';
 }
 
-class Workspace {
+/** The window. Exported for the tests, which run its methods on fakes. */
+export class Workspace {
   constructor(api) {
     this.api = api;
     this.views = new Map();
@@ -77,6 +84,10 @@ class Workspace {
     this.showNotices = new Map(); // notice key (pane:run:seq) → its DOM
     this.showList = []; // open show requests, oldest first
     this.showBadges = new Map(); // pane:run → { id, run } asked and not yet answered (lib/reveal.js pollShows)
+    // Input events: the last one this window knows per pane ({ run, seq }) and the open notices
+    // (key → { notice, item, button, now }), oldest first.
+    this.inputSeen = new Map();
+    this.inputNotices = new Map();
     this.lastInputAt = 0;
     this.lastSwitchAt = 0;
     this.composing = false;
@@ -308,8 +319,84 @@ class Workspace {
     for (const tab of touched) if (tab && this.tabs.includes(tab)) this.render(tab);
     if (renamed && !touched.size) this.refreshPeers();
     this.reactToReveals(live, firstList, new Set(fresh.map(info => info.id)));
+    this.inputChanged({ baseline: firstList });
+  }
+
+  // ---- input changes by agents ----
+
+  /**
+   * After a listing or a control reply: notices for the input events new to this window, the open
+   * notices' buttons, and every view that names the input holder. It reads the views, which never
+   * go back to an older record, so a late listing tells nothing twice.
+   */
+  inputChanged({ baseline = false } = {}) {
+    const current = this.currentInfos();
+    const { notices, seen } = SH.planEvents(current.values(), { seen: this.inputSeen, baseline });
+    this.inputSeen = seen;
+    this.changeNotices(() => {
+      for (const notice of notices) this.showInputNotice(notice);
+      for (const entry of this.inputNotices.values()) this.syncInputNotice(entry, current);
+    });
     this.renderTabs();
     if (this.finder) this.renderFinder();
+  }
+
+  /**
+   * One input event's notice, in whichever tab its pane is: it stays until dismissed or used.
+   * Its button sends the run and controlRevision of the event, so the server also refuses it
+   * once anything changed. Show goes to the pane, where the header has the current controls.
+   */
+  showInputNotice(notice) {
+    const key = SH.noticeKey(notice);
+    const item = el('div', { className: 'notice input' }, el('span', { textContent: SH.noticeText(notice) }));
+    const now = el('span', { className: 'notice-now', hidden: true });
+    item.append(now);
+    let button = null;
+    if (notice.action) {
+      button = el('button', { type: 'button', textContent: notice.action === 'take' ? 'Take back' : 'Turn off' });
+      button.setAttribute('aria-label', notice.action === 'take' ? `Take back input of pane ${notice.id}` : `Turn off shared input of pane ${notice.id}`);
+      button.addEventListener('click', () => this.useInputNotice(key));
+      item.append(button);
+    }
+    const show = el('button', { type: 'button', textContent: 'Show' });
+    show.setAttribute('aria-label', `Show pane ${notice.id}`);
+    show.addEventListener('click', () => {
+      if (R.showState(this.currentInfos(), notice) === 'ok') this.goTo(notice.id);
+    });
+    const dismiss = el('button', { type: 'button', textContent: '×', className: 'dismiss' });
+    dismiss.setAttribute('aria-label', 'Dismiss');
+    dismiss.addEventListener('click', () => this.removeInputNotice(key));
+    item.append(show, dismiss);
+    this.inputNotices.set(key, { notice, item, button, show, now, busy: false });
+    this.addNotice(item);
+  }
+
+  syncInputNotice({ notice, button, show, now, busy }, current) {
+    show.disabled = R.showState(current, notice) !== 'ok';
+    if (!button) return;
+    const state = SH.noticeState(notice, current);
+    button.disabled = busy || !state.active;
+    now.hidden = state.active;
+    if (now.textContent !== (state.now ?? '')) now.textContent = state.now ?? '';
+  }
+
+  removeInputNotice(key) {
+    this.inputNotices.get(key)?.item.remove();
+    this.inputNotices.delete(key);
+  }
+
+  /** Take back (always a take, never a toggle, then to the pane) or Turn off, under the event's own revision. */
+  async useInputNotice(key) {
+    const entry = this.inputNotices.get(key);
+    if (!entry || entry.busy || !SH.noticeState(entry.notice, this.currentInfos()).active) return;
+    const { notice } = entry;
+    const expect = { run: notice.run, controlRevision: notice.controlRevision };
+    entry.busy = true;
+    this.syncInputNotice(entry, this.currentInfos());
+    const done = notice.action === 'take' ? await this.takeInput(notice.id, { expect, go: true }) : await this.setShare(notice.id, false, expect);
+    entry.busy = false;
+    if (done) this.removeInputNotice(key);
+    else this.syncInputNotice(entry, this.currentInfos());
   }
 
   // ---- show requests ----
@@ -321,8 +408,10 @@ class Workspace {
   /** What decides whether a show request may switch tabs now (lib/reveal.js decideReveal). */
   busyState() {
     const active = this.tab;
+    // In a shared pane the user types without holding the lease: with the focus there, keys go to it.
+    const holds = view => view.info.owner === 'human' || (view.info.shared && view.node.contains(document.activeElement));
     return {
-      humanHolds: [...this.views.values()].some(view => view.info.owner === 'human'),
+      humanHolds: [...this.views.values()].some(holds),
       typing: R.isTypingTarget(document.activeElement),
       overlay: this.overlayOpen(),
       composing: this.composing,
@@ -393,7 +482,7 @@ class Workspace {
       this.renderTabs();
     });
     dismiss.addEventListener('click', () => this.forgetNotice(key));
-    $('#notices').append(item);
+    this.addNotice(item);
   }
 
   /** Dismissed or used: the notice goes; its badge is the caller's business. */
@@ -558,12 +647,16 @@ class Workspace {
     for (let i = 0; i < attempts; i++) {
       const view = this.views.get(id);
       if (!view || !takesInput(view.info.kind) || view.info.status === 'exited' || view.info.status === 'error') return;
-      if (view.info.owner === 'human') return;
+      // Shared meanwhile (an agent may be that quick): the user types there without a take.
+      if (view.info.owner === 'human' || view.info.shared) return;
       if (view.info.status === 'running' && view.info.owner == null) {
+        const { run, controlRevision } = view.info;
         try {
-          const pane = await this.api.take(id);
+          // Only for the state seen here: a take nobody pressed must not end a share made since.
+          const pane = await this.api.take(id, { run, controlRevision });
+          if (!this.sameRun(id, view, run)) return;
           if (pane) view.update(pane);
-          this.renderTabs();
+          this.inputChanged();
         } catch (error) {
           if (error?.status === 401) this.authFailed();
         }
@@ -649,30 +742,99 @@ class Workspace {
     return tab;
   }
 
+  /** Whether a pane is still the view and run an action began in. A restarted server reuses pane numbers. */
+  sameRun(id, view, run) {
+    return this.views.get(id) === view && view.info.run === run;
+  }
+
   /**
-   * Explicit human take or release. Typing never takes input. A release is bound to the lease
-   * captured when the action begins: its generation, and for a ready release the input revision
-   * the user confirmed against. Newer input or a lease change makes the server refuse it.
+   * One control request and what it changes on screen. It acts on the pane run shown when it was
+   * asked for: `send` gets that run, and a reply that comes once the pane is another run changes
+   * nothing. Returns whether the server accepted it for the run shown; a refusal is said once and
+   * never sent again (draining: the server's text says when to retry).
+   */
+  async control(id, what, send) {
+    const view = this.views.get(id);
+    if (!view) return false;
+    const { run } = view.info;
+    try {
+      const pane = await send(view, run);
+      if (!this.sameRun(id, view, run)) return false;
+      if (pane) view.update(pane);
+      this.inputChanged();
+      return true;
+    } catch (error) {
+      if (error?.status === 401) { this.authFailed(); return false; }
+      this.notify(`Pane #${id}: could not ${what} (${SH.controlError(error)})`, 'warn');
+      this.refresh();
+      return false;
+    }
+  }
+
+  /**
+   * The user takes input alone, from an agent or from sharing too. Never a toggle: the notices
+   * call it, and by then the user may hold input already. Keys typed while shared go out first.
+   */
+  async takeInput(id, { expect, go = false } = {}) {
+    const view = this.views.get(id);
+    if (!view || !takesInput(view.info.kind) || this.leaseBusy?.has(id)) return false;
+    (this.leaseBusy ??= new Set()).add(id);
+    try {
+      const took = await this.control(id, 'take input', async (_, run) => {
+        if (view.info.shared) await view.input?.flush();
+        return this.api.take(id, expect ?? { run });
+      });
+      if (took && go) this.goTo(id);
+      else if (took) view.focusContent();
+      return took;
+    } finally {
+      this.leaseBusy.delete(id);
+    }
+  }
+
+  /** Turn sharing on or off. `expect`: a notice's run and controlRevision; the header names the run only. */
+  setShare(id, on, expect) {
+    return this.control(id, on ? 'share input' : 'turn off shared input', async (view, run) => {
+      // Keys typed while shared go out before their epoch ends.
+      if (!on) await view.input?.flush();
+      return this.api.share(id, on, expect ?? { run });
+    });
+  }
+
+  toggleShare(id) {
+    const view = this.views.get(id);
+    if (view) this.setShare(id, !view.info.shared);
+  }
+
+  /** The user's lock: while on, no agent forces a take or turns sharing on. */
+  toggleLock(id) {
+    const view = this.views.get(id);
+    if (!view) return;
+    const on = !view.info.guarded;
+    this.control(id, on ? 'lock it' : 'unlock it', (_, run) => this.api.guard(id, on, { run }));
+  }
+
+  /**
+   * The input button and Ctrl+Shift+X: take input alone, or release what the user already holds
+   * alone (lib/share.js inputAction). Typing never takes input. A release is bound to the lease
+   * captured when the action begins: its pane run and generation (a new run can have the same
+   * number), and for a ready release the input revision the user confirmed against. Newer input or
+   * a lease change makes the server refuse it.
    */
   async toggleInput(id) {
     const view = this.views.get(id);
     if (!view || !takesInput(view.info.kind) || this.leaseBusy?.has(id)) return;
+    if (SH.inputAction(view.info) === 'take') { await this.takeInput(id); return; }
     (this.leaseBusy ??= new Set()).add(id);
-    const releasing = view.info.owner === 'human';
-    const clickedGeneration = view.info.generation;
+    const { run, generation } = view.info;
     try {
-      if (!releasing) {
-        const pane = await this.api.take(id);
-        if (pane) view.update(pane);
-        view.focusContent();
-        this.renderTabs();
-        return;
-      }
       // Deliver keys already typed under this lease, then capture the lease as the release begins.
       await view.input.flush();
       const captured = await this.capture(id);
-      if (!captured || captured.owner !== 'human' || captured.generation !== clickedGeneration) {
-        if (captured) view.update(captured);
+      const same = this.sameRun(id, view, run);
+      if (!same || captured?.run !== run || captured.owner !== 'human' || captured.generation !== generation) {
+        // A snapshot read for the run the window has since left is not put on the new one.
+        if (captured && same) view.update(captured);
         this.notify(`Pane #${id}: input changed hands before the release started; nothing was released.`, 'warn');
         return;
       }
@@ -684,12 +846,11 @@ class Workspace {
         if (!answer || this.views.get(id) !== view || view.info.run !== captured.run) return;
         ready = answer === 'ready';
       }
-      const pane = await this.api.release(id, captured, { ready });
-      if (pane) view.update(pane);
-      this.renderTabs();
+      await this.control(id, 'release input', () => this.api.release(id, captured, { ready }));
     } catch (error) {
+      // The snapshot could not be read: nothing was released.
       if (error?.status === 401) return this.authFailed();
-      this.notify(`Pane #${id}: could not ${releasing ? 'release' : 'take'} input (${error.message})`, 'warn');
+      this.notify(`Pane #${id}: could not release input (${error.message})`, 'warn');
       this.refresh();
     } finally {
       this.leaseBusy.delete(id);
@@ -951,6 +1112,7 @@ class Workspace {
     if (members.length) details.push(T.paneNamesText(members));
     if (tab.group != null) details.push(`group “${tab.group}”`);
     if (summary.owners.length) details.push(`input held by ${summary.owners.join(', ')}`);
+    details.push(...SH.tabNotes(members));
     if (summary.watchers.length) details.push(`watched by ${summary.watchers.join(', ')}`);
     if (asked) details.push(`${asked} show request${asked === 1 ? '' : 's'} from agents`);
     button.title = details.join(' · ') + '\nRight-click for tab actions';
@@ -1361,13 +1523,14 @@ class Workspace {
         el('span', { className: 'fkind', textContent: row.kind }),
         el('span', { className: 'fwhere', textContent: where }),
         el('span', { className: 'fstatus', textContent: row.status ?? '' }),
-        el('span', { className: 'finput', textContent: '⌨ ' + row.input }),
+        // The column can cut the text: the lock's mark comes first, the whole text is in the tooltip.
+        el('span', { className: 'finput', textContent: (row.locked ? '🔒 ' : '') + '⌨ ' + row.inputText }),
         el('span', { className: 'fby', textContent: 'by ' + (row.by === 'human' ? 'you' : row.by) }));
       option.dataset.pane = String(row.id);
       option.dataset.status = row.status ?? '';
       option.setAttribute('role', 'option');
       option.setAttribute('aria-selected', String(at === finder.selected));
-      option.title = [row.purpose && `purpose ${row.purpose}`, row.title, row.group && `group “${row.group}”`].filter(Boolean).join(' · ');
+      option.title = [row.purpose && `purpose ${row.purpose}`, row.title, row.group && `group “${row.group}”`, `input: ${row.inputText}`].filter(Boolean).join(' · ');
       return option;
     }));
     $('#find-count').textContent = `${finder.shown.length} of ${rows.length} pane${rows.length === 1 ? '' : 's'}`;
@@ -1698,6 +1861,19 @@ class Workspace {
 
   // ---- notices ----
 
+  /** Change the notices (add some, or their text). The box scrolls: it stays at the newest unless the user scrolled up. */
+  changeNotices(change) {
+    const box = $('#notices');
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 8;
+    change(box);
+    if (atEnd) box.scrollTop = box.scrollHeight;
+  }
+
+  /** Add a notice below the others. */
+  addNotice(item) {
+    this.changeNotices(box => box.append(item));
+  }
+
   notify(text, level = 'info', action) {
     const box = $('#notices');
     const item = el('div', { className: 'notice ' + level });
@@ -1711,9 +1887,9 @@ class Workspace {
     dismiss.setAttribute('aria-label', 'Dismiss');
     dismiss.addEventListener('click', () => item.remove());
     item.append(dismiss);
-    box.append(item);
-    // Show notices stay until dismissed and are trimmed on their own (showNotice).
-    const passing = [...box.children].filter(node => !node.classList.contains('show'));
+    this.addNotice(item);
+    // Input notices all stay until dismissed or used; show notices have their own limit (showNotice).
+    const passing = [...box.children].filter(node => !node.classList.contains('show') && !node.classList.contains('input'));
     for (const old of passing.slice(0, Math.max(0, passing.length - MAX_NOTICES))) old.remove();
     setTimeout(() => item.remove(), level === 'error' ? 12000 : 6000);
   }
