@@ -1407,7 +1407,7 @@ class Workspace {
   bindSidebar() {
     const els = {
       aside: $('#sidebar'), toggle: $('#side-toggle'), tree: $('#side-tree'), mode: $('#side-mode'),
-      count: $('#side-count'), empty: $('#side-empty'), find: $('#side-find'),
+      count: $('#side-count'), empty: $('#side-empty'), find: $('#side-find'), hide: $('#side-hide'),
     };
     this.sideEls = els;
     // One boundary for CSS and JS: docked at and above it, a peek below (lib/sidebar.js WIDE_QUERY).
@@ -1424,6 +1424,8 @@ class Workspace {
       this.renderSidebar();
     });
     els.find.addEventListener('click', () => this.openFinder());
+    // The « in the list's head hides it (or closes a peek); the focus goes back to the Panes toggle.
+    els.hide.addEventListener('click', () => { if (this.sideShown()) this.toggleSidebar(); });
     els.tree.addEventListener('click', event => {
       const item = this.sideItem(event.target);
       if (!item) return;

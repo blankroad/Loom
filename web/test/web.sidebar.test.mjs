@@ -385,6 +385,8 @@ test('structure: the Panes toggle comes first; the list and the layout sit side 
   assert.match(work, /<ul id="side-tree" class="side-tree" role="tree"/);
   assert.match(work, /<select id="side-mode"[^>]*aria-label="Group panes by"/);
   assert.match(work, /<button id="side-find"[^>]*>Find panes<\/button>/);
+  assert.match(work, /<button id="side-hide"[^>]*aria-controls="sidebar"[^>]*aria-label="Hide the pane list"[^>]*>«<\/button>/, 'the list head has its own hide button');
+  assert.match(read('../app.js'), /els\.hide\.addEventListener\('click', \(\) => \{ if \(this\.sideShown\(\)\) this\.toggleSidebar\(\); \}\)/);
   for (const id of ['finder', 'find-query', 'tabs', 'layout', 'auth', 'help-panel', 'notices']) assert.match(html, new RegExp(`id="${id}"`), id);
   assert.ok(html.indexOf('id="finder"') < html.indexOf('<div class="work">'), 'panels stay outside the wrapper');
   const css = read('../style.css');

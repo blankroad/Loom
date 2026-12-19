@@ -94,6 +94,8 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .side-title { font-weight: 650; }
 .side-count { font: 10px var(--mono); color: var(--muted); }
 #side-find { margin-left: auto; flex: none; }
+.side-hide { flex: none; min-height: 20px; height: 20px; padding: 0 6px; border-color: transparent; background: transparent; color: var(--muted); font-size: 13px; line-height: 1; }
+.side-hide:hover { color: var(--text); border-color: var(--line); }
 .side-mode { display: flex; align-items: center; gap: 6px; padding: 2px 6px 4px; flex: none; color: var(--muted); border-bottom: 1px solid var(--line); white-space: nowrap; }
 .side-mode select { flex: 1; min-width: 0; color: var(--text); }
 .side-tree { list-style: none; margin: 0; padding: 2px 0 8px; flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #2b3642 transparent; }
