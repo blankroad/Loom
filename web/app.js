@@ -324,15 +324,20 @@ export class Workspace {
     return true;
   }
 
-  /** Close the name field; `save` renames the tab if the name is new and not empty; `back` gives the keyboard to the tab. */
+  /**
+   * Close the name field; `save` renames the tab if the name is new and not empty; `back` gives the
+   * keyboard to the tab. A new name kept by leaving the field gives it back too (R6), at once, so
+   * the press that left the field still does what it does (a tab pressed is chosen, a button runs).
+   */
   endRename(editing, save, back) {
     if (this.editing !== editing) return;
     const { tab, input } = editing;
     const name = save ? T.normalizeGroup(input.value) : null;
     this.dropEditor();
     const there = this.tabs.includes(tab);
-    if (back && there) tab.button?.focus();
-    if (name && there && name !== tab.label) this.renameTab(tab, name);
+    const renamed = Boolean(name && there && name !== tab.label);
+    if ((back || renamed) && there) tab.button?.focus();
+    if (renamed) this.renameTab(tab, name);
   }
 
   /** Take the name field away, sending nothing: its tab is drawn again in its place. */
@@ -1417,7 +1422,16 @@ export class Workspace {
         for (const node of nodes.slice(0, at)) this.tabBar.insertBefore(node, field);
         for (const node of nodes.slice(at + 1)) this.tabBar.append(node);
         for (const node of current) if (!nodes.includes(node)) node.remove();
-      } else this.tabBar.replaceChildren(...nodes);
+      } else {
+        // Only what changed moves: a tab being pressed stays in the page, so its click still comes
+        // (a press on a tab that ends a name field redraws the strip between mousedown and click).
+        for (const node of current) if (!nodes.includes(node)) node.remove();
+        nodes.forEach((node, i) => {
+          const at = this.tabBar.children[i];
+          if (at === node) return;
+          if (at) this.tabBar.insertBefore(node, at); else this.tabBar.append(node);
+        });
+      }
       if (focusedTab?.isConnected && document.activeElement !== focusedTab) focusedTab.focus();
     }
     this.revealActive();

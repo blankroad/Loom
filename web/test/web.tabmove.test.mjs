@@ -679,7 +679,7 @@ test('Rename tab: double-click, F2 or the menu edits the name in place; Enter re
   }
 });
 
-test('Rename tab: Esc, an empty name and the same name send nothing; leaving the field renames it and the keyboard stays where it went', async t => {
+test('Rename tab: Esc, an empty name and the same name send nothing; leaving the field renames it and the keyboard goes back to the tab', async t => {
   const h = await four(t);
   for (const [value, key] of [['Other', 'Escape'], ['   ', 'Enter'], [' Bench ', 'Enter']]) {
     button(h, 't2').fire('dblclick');
@@ -691,13 +691,29 @@ test('Rename tab: Esc, an empty name and the same name send nothing; leaving the
   editor(h).value = '';
   h.doc.querySelector('#find').focus();
   assert.equal(editor(h), null);
+  assert.equal(h.doc.activeElement, h.doc.querySelector('#find'), 'an empty name renames nothing: the keyboard stays where it went');
   button(h, 't2').fire('dblclick');
   editor(h).value = 'Rig 2';
   h.doc.querySelector('#find').focus();
   await settle();
   assert.deepEqual(h.tabEdits, [['rename', 't2', 'Rig 2']]);
-  assert.deepEqual([editor(h), h.doc.activeElement], [null, h.doc.querySelector('#find')]);
+  assert.deepEqual([editor(h), h.doc.activeElement], [null, button(h, 't2')], 'R6: after the name is kept, the tab has the keyboard');
   assert.equal(h.ws.tabByKey('t2').label, 'Rig 2');
+  // A press elsewhere still does what it does, and the name is sent once.
+  button(h, 't2').fire('dblclick');
+  editor(h).value = 'Rig 3';
+  button(h, 't3').press();
+  await settle();
+  assert.deepEqual(h.tabEdits, [['rename', 't2', 'Rig 2'], ['rename', 't2', 'Rig 3']]);
+  assert.deepEqual([editor(h), h.ws.activeKey, h.ws.tabByKey('t2').label], [null, 't3', 'Rig 3']);
+  // The field left for nothing (the page): the tab has the keyboard too.
+  button(h, 't2').fire('dblclick');
+  editor(h).value = 'Rig 4';
+  const field = editor(h);
+  h.doc.activeElement = h.doc.body;
+  field.fire('blur', { bubbles: false, relatedTarget: null });
+  await settle();
+  assert.deepEqual([h.tabEdits.length, h.doc.activeElement, h.ws.tabByKey('t2').label], [3, button(h, 't2'), 'Rig 4']);
 });
 
 test('Rename tab: keys typed in the field reach no pane, tab or shortcut; main and a draft have none', async t => {
