@@ -305,7 +305,7 @@ test('keys: the context key and Shift+F10, not with other modifiers, not while c
 const byId = items => Object.fromEntries(items.filter(item => !item.separator).map(item => [item.id, item]));
 const ids = items => items.map(item => (item.separator ? '|' : item.id));
 const term = (info, extra = {}) => M.terminalMenu(info, { selection: '', mark: inputMark(info), busy: false, current: true, ...extra });
-const moves = M.moveChoices(3, [{ id: 3, info: pane() }, { id: 5, info: pane({ id: 5, name: 'fw' }) }], [{ key: 'g:1:lab', label: 'lab' }]);
+const moves = M.moveChoices(3, [{ id: 3, info: pane() }, { id: 5, info: pane({ id: 5, name: 'fw' }) }], [{ key: 't1', label: 'lab' }]);
 const head = (info, extra = {}) => M.headMenu(info, { busy: false, current: true, logShown: false, moves, ...extra });
 const row = (info, extra = {}) => M.rowMenu(info, { busy: false, current: false, moves, ...extra });
 
@@ -432,7 +432,7 @@ test('swap or move: the panes of the tab, then the other tabs, as the header sel
   const { move } = byId(head(pane()));
   assert.equal(move.label, 'Swap or move');
   assert.deepEqual(move.submenu.map(item => item.label ?? '|'), ['Swap with #5 fw', '|', 'Move to lab']);
-  assert.deepEqual(moves.map(choice => choice.value), ['5', 'tab:g:1:lab']);
+  assert.deepEqual(moves.map(choice => choice.value), ['5', 'tab:t1']);
   const only = byId(head(pane(), { moves: M.moveChoices(3, [{ id: 3, info: pane() }], []) })).move;
   assert.ok(only.disabled && only.reason);
 });

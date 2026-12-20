@@ -179,7 +179,7 @@ test('one menu at a time; a closed pane, another tab, a hidden or signed-out win
   await h.relist(records => records.filter(record => record.id !== 4));
   assert.equal(h.menus().length, 0, 'its pane is gone');
   for (const [name, end] of [
-    ['tab', () => h.ws.activate('g:1:lab')], ['hidden', () => { h.doc.hidden = true; h.doc.listeners.filter(each => each.type === 'visibilitychange').forEach(each => each.listener({})); h.doc.hidden = false; }],
+    ['tab', () => h.ws.activate('t1')], ['hidden', () => { h.doc.hidden = true; h.doc.listeners.filter(each => each.type === 'visibilitychange').forEach(each => each.listener({})); h.doc.hidden = false; }],
     ['finder', () => h.ws.openFinder()], ['auth', () => h.ws.authFailed()],
   ]) {
     h.ws.closeFinder(false);
@@ -398,9 +398,9 @@ test('swap and move: from the submenu, as the ⇄ select does it; the panes and 
   choose(h, 'swap:4');
   assert.deepEqual(order(), [...before].reverse());
   title(h).rightClick();
-  choose(h, 'tab:g:1:lab', 'move');
-  assert.equal(h.ws.tabOf(3).key, 'g:1:lab');
-  assert.equal(h.ws.activeKey, 'g:1:lab', 'it goes along, as from the select');
+  choose(h, 'tab:t1', 'move');
+  assert.equal(h.ws.tabOf(3).key, 't1');
+  assert.equal(h.ws.activeKey, 't1', 'it goes along, as from the select');
   assert.ok(h.pane(3) === views[0] && h.pane(4) === views[1], 'the same panes');
   nothingSent(h);
 });
@@ -414,7 +414,7 @@ test('swap and move: a target that left, or a pane that moved meanwhile, moves n
   const tree = JSON.stringify(h.ws.tab.tree);
   item.press();
   assert.equal(JSON.stringify(h.ws.tab.tree), tree, 'another run under that number');
-  item = open('tab:g:1:lab');
+  item = open('tab:t1');
   await h.relist(records => records.filter(record => record.id !== 5));
   if (item.isConnected) item.press();
   assert.equal(h.ws.tabOf(3).key, 'main', 'its tab went away');
@@ -702,7 +702,7 @@ test('list: a row goes, renames, swaps, takes and locks its pane without first o
   assert.deepEqual(asks(h)[1], ['take', 5, { run: 'run-5' }]);
   h.controls[1].resolve(agentPane(5, { group: 'lab', ...held, controlRevision: 2 }));
   await settle();
-  assert.equal(h.ws.activeKey, 'g:1:lab', 'then to the pane');
+  assert.equal(h.ws.activeKey, 't1', 'then to the pane');
   assert.equal(h.doc.activeElement, body(h, 5));
   rowNode(h, 3).rightClick();
   choose(h, 'rename');
@@ -1609,7 +1609,7 @@ test('followup 1: notices, a divider, the toolbar\'s space and a tab without pan
   h.ws.showInputNotice({ id: 3, run: 'run-3', seq: 9, type: 'force', by: 'checker', action: 'take', controlRevision: 4, dropped: 0 });
   const notices = h.doc.querySelector('#notices').children;
   assert.deepEqual(notices.map(item => item.querySelectorAll('button').length), [2, 2, 3]);
-  const tab = h.ws.addTab({ key: 'g:1:lab', group: 'lab', draft: true });
+  const tab = h.ws.addTab({ key: 't1', group: 'lab', draft: true });
   const native = (name, nodes) => {
     assert.ok(nodes.length && nodes.every(Boolean), name);
     for (const node of nodes) {

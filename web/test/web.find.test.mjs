@@ -6,7 +6,7 @@ import * as L from '../lib/layout.js';
 import * as T from '../lib/tabs.js';
 
 const tree = ids => ids.reduce((built, id) => L.split(built, L.ids(built).at(-1), id, 'right'), null);
-const tab = (group, index, ids) => ({ key: T.tabKey(group, index), group, index, tree: tree(ids) });
+const tab = (key, label, group, index, ids) => ({ key, label, group, index, tree: tree(ids) });
 
 // Five kinds; a group with a space and a Korean group; pane 7 was opened in group "fw" and the
 // user dragged it to Main; "fw" overflowed into a second tab; pane 8 is an old view (no purpose,
@@ -21,7 +21,8 @@ const infos = [
   { id: 7, run: 'r-7', kind: 'ssh', title: 'pi@board-a', group: 'fw', createdBy: 'agent', createdByAgent: 'bob', owner: null, status: 'error', purpose: 'board', name: 'board', nameBy: 'bob' },
   { id: 8, run: 'r-8', kind: 'shell', title: 'shell', group: 'bench rig', createdBy: 'agent', createdByAgent: null, owner: 'agent', ownerAgent: null, status: 'running' },
 ];
-const tabs = [tab(null, 1, [1, 7]), tab('fw', 1, [2, 3]), tab('fw', 2, [4]), tab('펌웨어 검증', 1, [6, 5]), tab('bench rig', 1, [8])];
+const tabs = [tab('main', 'Main', null, 1, [1, 7]), tab('t1', 'fw', 'fw', 1, [2, 3]), tab('t2', 'fw · 2', 'fw', 2, [4]),
+  tab('t3', '펌웨어 검증', '펌웨어 검증', 1, [6, 5]), tab('t4', 'bench rig', 'bench rig', 1, [8])];
 const rows = F.rowsFor(infos, tabs);
 const ids = (options = {}) => F.matchRows(rows, options).map(row => row.id);
 
@@ -34,7 +35,7 @@ test('every row carries its current tab label, overflow index included, and its 
   const moved = rows.find(row => row.id === 7);
   assert.equal(moved.group, 'fw', 'the group it was opened in');
   assert.equal(moved.tabKey, T.MAIN, 'but the tab it is in now');
-  assert.equal(rows.find(row => row.id === 4).tabKey, T.tabKey('fw', 2));
+  assert.equal(rows.find(row => row.id === 4).tabKey, 't2');
 });
 
 test('rows show the display name, kind, status, input holder and creator', () => {
