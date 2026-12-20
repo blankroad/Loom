@@ -605,8 +605,8 @@ test('C11 list filters AND together; plain output keeps its 8 columns; --details
   assert.equal(exitedRow, [e1.id, 'shell', 'exited(1)', 'input:free', 'by:alice', '-', 'group:fw', 'shell'].join('\t') + '\n');
   const details = (await cli(['list', '--details', '--group', group], alice)).out.split('\n').filter(Boolean);
   assert.deepEqual(details, [
-    [h1.id, 'shell', 'running', 'input:free', 'by:human', '-', 'group:' + group, 'shell', 'name:-', 'purpose:-'].join('\t'),
-    [a1.id, 'shell', 'running', 'input:agent:alice', 'by:alice', '-', 'group:' + group, 'shell', 'name:build', 'purpose:build'].join('\t'),
+    [h1.id, 'shell', 'running', 'input:free', 'by:human', '-', 'group:' + group, 'shell', 'name:-', 'purpose:-', 'tab:t1'].join('\t'),
+    [a1.id, 'shell', 'running', 'input:agent:alice', 'by:alice', '-', 'group:' + group, 'shell', 'name:build', 'purpose:build', 'tab:t1'].join('\t'),
   ]);
   const json = JSON.parse((await cli(['list', '--json', '--input', 'agent:free'], alice)).out);
   assert.ok(Array.isArray(json));
