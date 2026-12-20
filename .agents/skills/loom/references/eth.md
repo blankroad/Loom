@@ -20,7 +20,7 @@ Loom decodes Ethernet itself, so every host shows the same rows. It handles Ethe
 |---|---|---|
 | Simulator | `open eth` or `open eth sim` | Nothing. Works on every host |
 | Live interface | `open eth en5 [--filter BPF]` | tcpdump (Linux/macOS) or Wireshark's dumpcap, plus capture rights. On Windows, give the interface *number* from `dumpcap -D` |
-| Replay a file | `open eth file:/absolute/path.pcapng` | An absolute path to a pcap or pcapng file. A relative path is refused |
+| Replay a file | `open eth file:/absolute/path.pcapng` | An absolute path to a pcap or pcapng file. A relative path gives exit 1 with `Give a capture file as file:/absolute/path.pcapng` |
 
 Common flags: `--display FILTER`, `--decode-as RULES`, and on every agent open `--name PURPOSE --group LABEL` (exit 2 without them), for example `open eth en5 --filter "tcp port 13400" --display doip --name doip --group diag`. Opening the same purpose and group again returns the same pane only with the same target, capture filter, display filter and Decode As list (in order). Otherwise it is exit 3 (`spec_mismatch`), and you use another `--name` for the other view. A running ETH capture is a live connection that `tidy` keeps; `close ID` it yourself when the task is done with it. The pane is read-only: `take` exits 1, and `send`/`run` exit 3. It never sends packets or changes the interface. Send diagnostic requests from a visible shell pane, and watch the replies in the ETH pane.
 
@@ -37,7 +37,7 @@ The first column is the packet number. Cite it in reports and pass it to `eth sh
 | | `--filter` (capture) | `--display` (display) |
 |---|---|---|
 | Syntax | libpcap/BPF, e.g. `udp port 13400`, `tcp port 13400` | Loom's Wireshark subset, e.g. `doip`, `uds.sid == 0x22` |
-| Applies to | Live interfaces only. Using it on sim or a file is an error | Pane rows, and the `eth list/stats/export` output |
+| Applies to | Live interfaces only. On sim or a file, exit 1 with `A capture filter applies to a live interface; use a display filter for sim and files` | Pane rows, and the `eth list/stats/export` output |
 | Effect on the recording | Packets it drops are never captured | None. The recording keeps every captured packet |
 | Limits | Printable ASCII, at most 256 characters, can't start with `-` | At most 4096 bytes. Errors give a byte offset (exit 2 in `eth` commands) |
 
@@ -101,18 +101,24 @@ The `eth` commands decode in the CLI process. The source is a pane ID, which nee
 | `eth stats SRC [--by proto\|conv] [--display F] [--decode-as R]` | Packet and byte counts per protocol, or per conversation (`a:port ↔ b:port tcp/udp`) |
 | `eth export SRC --out NEW.pcapng [--display F] [--decode-as R]` | Writes matching packets to a new file. Refuses to overwrite (exit 1, `EEXIST`). Packets are renumbered from 1 in the new file |
 
-Typical diagnostic pass:
+To inspect a negative response in the simulator, use the ID returned by open and the packet number from the first column of a matching row.
 
 ```sh
-loom eth stats 3 --by conv                      # who talks to whom
-loom eth list 3 --display "uds.nrc"             # negative responses
-loom eth list 3 --display "uds.sid == 0x22"     # the matching requests
-loom eth show 3 42 --hex                        # inspect one packet; cite "packet 42"
-loom eth export 3 --display "doip" --out diag.pcapng
-loom eth list ./bench.pcapng                    # a file: no server needed
+ETH=$(loom open eth sim --name diag --group fw)
+loom read "$ETH" --cursor end --until NRC --timeout 10
+loom eth stats "$ETH" --by conv
+loom eth list "$ETH" --display uds.nrc --max 1
+PACKET=$(loom eth list "$ETH" --display uds.nrc --max 1 | awk '$1 ~ /^[0-9]+$/ {print $1}')
+test -n "$PACKET" && loom eth show "$ETH" "$PACKET" --hex
+loom eth export "$ETH" --display doip --out diag.pcapng
+loom eth list diag.pcapng --max 1
 ```
 
-Errors: `Packet N is not in this capture (1..T)` (exit 1), `Pane N has no Ethernet recording` (exit 2, not an ETH pane), and `Cannot read PATH: …` (exit 1).
+Before reporting counts or exporting, check the source list's final line for `partial:` and the total packet count. A missing file can give `(0 of 0 packets · partial: ENOENT …)` with exit 0 from list or stats. Export can also report `0 packets written` for that source. A readable source with zero matching rows still shows its actual total.
+
+Use a fresh output path. Check the export exit status and written count before handing off the file. A failed export can leave a partial file, even a header with no packets. Preserve it for diagnosis and retry at a new path once the cause is understood. Reusing an existing path gives exit 1 (`EEXIST`).
+
+An out-of-range packet gives `Packet N is not in this capture (1..T)` (exit 1). A non-ETH pane gives `Pane N has no Ethernet recording` (exit 2).
 
 ## Capture permissions and errors
 

@@ -26,14 +26,15 @@ mv reports/.test-report.md.tmp reports/test-report.md
 ID=$(loom open doc reports/test-report.md --name test-report --group fw)
 # 3. Ask the user to look at it.
 loom show $ID
-# 4. At handoff: keep it for the user (write its ID in the handoff), or close it when nobody needs it.
-loom close $ID
+# 4. Keep it open for the user and write its ID in the handoff: show does not mean the user saw it.
+#    Only when nobody needs the report any more: loom close $ID
 ```
 
-- `loom open doc FILE --name P --group G [--json]`. A relative FILE is resolved from the CLI's own directory, so `reports/test-report.md` and its absolute path name the same pane. `--json` prints the pane record.
+- `loom open doc FILE --name P --group G [--json]`. A relative FILE is resolved from the current directory of the shell that runs `loom`, so `reports/test-report.md` and its absolute path name the same pane. `--json` prints the pane record.
 - The extension must be `.md`, `.markdown`, `.html` or `.htm` in any case; another one is exit 2 before anything is sent.
 - `--name` and `--group` work as for every other pane: a purpose that names the work (`test-report`, `build-summary`, `log-analysis`).
 - Reuse: the same agent, group and purpose with the same file (the same real file, whatever path or link leads to it) prints the same pane, `reused pane N` on stderr. Another file under that purpose is `spec_mismatch` (exit 3): use another `--name`.
+
 ## Path rules and `LOOM_DOC_ROOT`
 
 The server receives an absolute path and checks, before any pane exists:
@@ -148,9 +149,8 @@ A document nested deeper than 32 levels, or with more than 10,000 elements, rend
 |---|---|---|
 | 1 | `No document file at that path` (`doc_missing`) | Check the path; write the file first |
 | 1 | `A document must be a .md, .markdown, .html or .htm file (checked on the real file after links)` (`doc_type`) | A link points at another kind of file |
-| 1 | `A document must be a regular file, not a folder, pipe or device` (`doc_not_file`) | Name the file, not its folder |
 | 1 | `A document is at most 1048576 bytes (1 MiB)` (`doc_too_large`) | Split or shorten the report |
-| 1 | `A document must be a regular file …` / `The document changed while it was opened …; open it again` (`doc_not_file`) | Name the file; for the second, open again once the write is done |
+| 1 | `A document must be a regular file, not a folder, pipe or device` / `The document changed while it was opened …; open it again` (`doc_not_file`) | Name the file; for the second, open again once the write is done |
 | 1 | `The document is outside LOOM_DOC_ROOT …` (`doc_denied`) | Write the report in that folder |
 | 1 | `Permission to read the document was refused` (`doc_denied`) | Fix the file's permissions |
 | 1 | `Give the document as an absolute path` / `… control characters` / `The document path cannot be opened (file system error)` / Windows path messages (`doc_path`) | Rename the file or fix the path |

@@ -22,7 +22,7 @@ This page covers shell, SSH, UART and CAN panes, how the input lease works, what
 | `can` | `candump` on a Linux SocketCAN interface, or the simulator | Never. Read-only | The capture tool exits |
 | `eth` | tcpdump/dumpcap, a pcap file, or the simulator | Never. Read-only | The capture ends, or a file finishes replaying |
 
-Status values: `starting`, `running`, `exited`, `error`. A pane that fails to start shows `error`, and its output has a `[loom] cannot start …` line.
+Status values: `starting`, `running`, `exited`, `error`. A successful `open` returns a pane ID. Check `list --mine` for its connection status and `read ID` for the diagnostic if it shows `error`: a pane that fails to start has a `[loom] cannot start …` line in its output. It still holds its purpose until `tidy --apply` or `close`.
 
 Pick the pane by the target. Local builds go in `shell`. A remote device's own toolchain or service goes in `ssh`. Bootloader and console work goes in `uart`. Run builds, flashes and device tests in one of these visible panes so the user sees the output in the terminal that runs the command.
 
@@ -36,7 +36,7 @@ The lease belongs to exactly one principal at a time: the user, or one agent by 
 - **Lease changes drop queued input.** On UART, bytes not yet sent are dropped at the next 256-byte chunk once the lease or connection changes. Nothing is retried.
 - **Finish cleanly.** `release` right after your input is done. If the program is still running, leave it running. Your lease only controls typing.
 
-If `take` returns exit 3, keep observing with `read`/`watch` and tell the user who holds input. Don't loop on `take`.
+If `take` returns exit 3, keep observing with `read`/`watch` and tell the user who holds input. Don't loop on `take`; only `draining` is worth one retry after a pause, and `locked` means stop and ask. `take` on a read-only pane (`can`, `eth`, `doc`) is exit 1, `send` and `run` there exit 3.
 
 ### Share a pane
 
@@ -82,7 +82,7 @@ Never replay earlier input automatically after a reconnect. Check the prompt or 
 ## CAN panes
 
 - `open can sim` (or no target) produces the synthetic periodic frame `sim 310#…` on every host, with no rights needed.
-- `open can can0` needs Linux, an already configured SocketCAN interface, and `candump` from can-utils on the Loom host. On other OSes it fails with `Live CAN requires a Linux SocketCAN host; use sim here`.
+- `open can can0` needs Linux, an already configured SocketCAN interface, and `candump` from can-utils on the Loom host. On other OSes `open` still prints an ID and exits 0, and the pane goes to `error` with `[loom] cannot start can: Live CAN requires a Linux SocketCAN host; use sim here` in its output.
 - Lines follow `candump -L` format: `(seconds) IFACE ID#DATA`.
 - `watch` and `read` work as on any pane. `take`, `send` and `run` are refused. Loom never sends frames or changes the interface. For a long capture, redirect `read ID --follow` to a file while it runs.
 
@@ -90,15 +90,15 @@ Never replay earlier input automatically after a reconnect. Check the prompt or 
 
 `open … --name PURPOSE --group LABEL` places the pane in that task's tab in the UI. Labels are trimmed, inner whitespace is folded to one space, and they are limited to 64 characters. If you don't pass `--group`, the CLI uses `LOOM_PANE_GROUP`, which an allocator worker receives with its task group.
 
-Every agent open needs a group and a purpose. The purpose (`--name`, a task-and-target slug such as `fw-build` or `uart-boot-log`, see [Naming](cli.md#naming)) says what the pane is for and is the name the user sees first, and the same agent, group and purpose return the same pane while it runs ([reuse rules](cli.md#organized-panes-purpose-reuse-limits-tidy)).
+Every agent open needs a group and a purpose (`--name`, see [Naming](cli.md#naming)). Purpose, reuse, the pane limit and every reason `tidy` keeps a pane are in [Organized panes](cli.md#organized-panes-purpose-reuse-limits-tidy).
 
-Lifetime by group: a pane stays until it is closed, also after it exits, so its output stays readable. An exited pane still holds its purpose (`name_in_use`) and counts toward your pane limit (8 by default). At handoff, release input, clear your watch list, then run `tidy --group LABEL` to see which of your panes in the group can go (ended ones) and which stay and why (running ones, panes someone holds or another agent watches, panes the user typed in or named). Close the ended ones you no longer need with `tidy --group LABEL --apply ID:RUN …`, and a shell of yours that still runs with `close ID`. Keep the connections the user was watching and the failures the user should see, and list their IDs in the handoff. Herdr tabs and Loom panes are separate: closing a Herdr task tab does not close Loom panes.
+A pane stays until it is closed, also after it exits, so its output stays readable. At handoff: `release` input, clear your watch list (`watch`), preview with `tidy --group LABEL`, close the ended panes you no longer need with `tidy --group LABEL --apply ID:RUN …`. Close an owned running shell or document with `close ID` only when nobody needs it. Hand off the ID of a report the user should see. `tidy` does not read `LOOM_PANE_GROUP`; give `--group`. Keep the connections the user was watching and the failures the user should see, and list their IDs in the handoff. Herdr tabs and Loom panes are separate: closing a Herdr task tab does not close Loom panes.
 
 The group decides only where a new pane first appears: in the group's first tab with fewer than five running agent panes, else in a new one, `LABEL · 2`. After that the user or any agent may move it, also to a tab of another name, and its group, purpose, input and watchers stay as they are. An open that reuses a pane returns it where it is now.
 
 Loom keeps the tabs, so every window and `tab list` show the same ones in the same order, also while no window is open. `move ID --tab TAB` or `--new-tab NAME` moves any pane, `tab new NAME` makes an empty tab, and `tab rm TAB` deletes one: its panes keep running and go to the end of the tab on its left. `TAB` is the ID from `tab list` (`main`, `t3`), never a label, since two tabs can have the same one. A tab goes away with its last pane; one made empty waits until it is used or deleted. Restarting Loom ends its panes and starts again with `main` only, and tab IDs start again too. The user may be typing in the pane you move: their window stays where it is and their next keys go nowhere until they go to the pane, so move panes you did not open only when the task calls for it. How a tab is split is each window's own.
 
-The user's pane list (Panes button, Ctrl+Shift+B) groups every pane by kind and shows its current tab; the pane finder (Find button, Ctrl+Shift+F) filters by group label and creator too and shows the pane's place in that tab. `show ID` leaves a notice and a tab badge and never switches the user's window ([`show`](cli.md#commands)). A tab's menu has "Close finished agent panes", which closes the exited and failed panes any agent opened in that tab after the user confirms the list.
+The user finds panes by name, group and creator in the pane list and the pane finder ([README](../../../../README.md)). `show ID` leaves a notice and a tab badge and never switches the user's window ([`show`](cli.md#commands)). A tab's menu has "Close finished agent panes", which closes the exited and failed panes any agent opened in that tab after the user confirms the list.
 
 ## Job runner
 
