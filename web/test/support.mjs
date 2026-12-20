@@ -432,6 +432,14 @@ function fakeTabs(h, instance) {
   };
   const tabOf = id => layout.tabs.find(tab => tab.panes.includes(id));
   const ofGroup = group => (group == null ? layout.tabs[0] : layout.tabs.find(tab => tab.group === group) ?? add(group, group));
+  // Where the user's own go: the group's tab 1, made before its others if it is gone.
+  const firstOf = group => {
+    const at = layout.tabs.findIndex(tab => tab.group === group);
+    if (group == null || at < 0 || layout.tabs[at].index === 1) return ofGroup(group);
+    const tab = add(group, group);
+    layout.tabs.splice(at, 0, layout.tabs.pop());
+    return tab;
+  };
   const take = id => {
     const tab = tabOf(id);
     if (!tab) return null;
@@ -458,10 +466,10 @@ function fakeTabs(h, instance) {
       }
     },
     put(id, tab) { tab.panes.push(id); commit('open', [id], null, tab.id); },
-    add, ofGroup,
+    add, ofGroup, firstOf,
     get: id => layout.tabs.find(tab => tab.id === id),
     move(id, to, by) {
-      const tab = to.tab ? this.get(to.tab) : to.draftGroup ? ofGroup(to.draftGroup) : add(to.newTab.name);
+      const tab = to.tab ? this.get(to.tab) : to.draftGroup ? firstOf(to.draftGroup) : add(to.newTab.name);
       if (tab.panes.includes(id)) return;
       const from = take(id);
       tab.panes.push(id);
@@ -560,7 +568,7 @@ export async function windowHarness(t, infos, { wide = true, instance = 'loom-1'
       h.opens.push(spec);
       const { placement, group = null } = spec;
       if (placement) sameInstance(placement.instance);
-      const tab = placement ? h.tabs.get(placement.tab) : h.tabs.ofGroup(group);
+      const tab = placement ? h.tabs.get(placement.tab) : h.tabs.firstOf(group);
       if (!tab) throw refusal(404, 'tab_gone');
       const info = pane({ id: 90 + h.opens.length, run: 'new-' + h.opens.length, kind: spec.kind, group });
       h.records.push(info);

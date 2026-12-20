@@ -585,6 +585,22 @@ test('+: a new group is this window\'s until something is opened or moved there'
     same(h);
     assert.deepEqual([h.ws.activeKey, h.ws.tabs.length], ['t1', 2]);
   });
+  for (const how of ['open', 'move']) {
+    await t.test('only the group\'s second tab is left: the first pane makes the first one, by ' + how, async t => {
+      const h = await windowHarness(t, [mine(3), mine(4), mine(6)], { setup: h => {
+        Object.assign(h.tabs.add('rig · 2', 'rig'), { index: 2 });
+        h.tabs.move(6, { tab: 't1' }, 'builder');
+      } });
+      await draft(h, 'rig');
+      assert.equal(h.ws.tab.draft, true, how);
+      if (how === 'open') await h.ws.openPane({ kind: 'shell' });
+      else await h.ws.moveToTab(4, 'draft:rig');
+      if (how === 'open') assert.deepEqual([h.opens[0].group, h.opens[0].placement, 'draftGroup' in h.opens[0]], ['rig', undefined, false]);
+      same(h);
+      assert.deepEqual(h.ws.tabs.map(tab => [tab.key, tab.index, tab.draft]), [['main', 1, false], ['t2', 1, false], ['t1', 2, false]], how);
+      assert.equal(h.ws.activeKey, 't2', how);
+    });
+  }
   await t.test('a group that has a tab is visited', async t => {
     const h = await windowHarness(t, [mine(3), agentPane(5)]);
     await draft(h, 'lab');

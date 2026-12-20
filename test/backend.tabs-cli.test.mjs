@@ -137,6 +137,31 @@ test('K1 a delete that raced is read again and tried once more, then given up wi
   }
 });
 
+test('K1 a delete that raced is not tried on another run of Loom, whatever its tabs are', async context => {
+  const tabs = {
+    'the same ID again': [{ id: 'main', label: 'Main', panes: [1] }, { id: 't1', label: 'other', panes: [2] }],
+    'no such ID': [{ id: 'main', label: 'Main', panes: [1] }],
+  };
+  for (const [what, after] of Object.entries(tabs)) {
+    const requests = [];
+    const fake = await fakeAgentSocket(context, (req, res) => {
+      requests.push(req.method + ' ' + req.url);
+      const reply = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+      const restarted = requests.some(request => request.startsWith('DELETE'));
+      if (req.method === 'GET') {
+        return reply(200, { panes: [], layout: restarted ? { instance: 'B', revision: 1, lastChange: null, tabs: after }
+          : { instance: 'A', revision: 9, lastChange: null, tabs: [{ id: 'main', label: 'Main', panes: [] }, { id: 't1', label: 'mine', panes: [5] }] } });
+      }
+      if (req.url.includes('instance=A')) return reply(409, { error: 'Tab t1 changed', reason: 'stale_layout' });
+      return reply(200, { removed: 't1', to: 'main', moved: [2], layout: {} });
+    });
+    const result = await cli(['tab', 'rm', 't1'], { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: 'alice' });
+    assert.deepEqual(requests, ['GET /api/panes', 'DELETE /api/tabs/t1?instance=A&to=main&panes=5', 'GET /api/panes'], what);
+    assert.deepEqual([result.code, result.out], [3, ''], what + ': ' + result.err);
+    assert.match(result.err, /Loom was restarted/, what);
+  }
+});
+
 test('K1 any other 409 is not tried again', async context => {
   const requests = [];
   const fake = await fakeAgentSocket(context, (req, res) => {

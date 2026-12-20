@@ -271,6 +271,38 @@ test('a group the user typed: its first pane, opened or moved there, finds or ma
   assert.equal((await t.api('/panes')).panes[0].group, null, 'a move does not change the group of the pane');
 });
 
+test('the user opens in a group whose first tab is gone: it is made again before the others, which stay', async context => {
+  const t = await serve(context, { maxAgentPanes: 32 });
+  const panes = [];
+  for (const name of ['a', 'b', 'c', 'd', 'e', 'f']) panes.push(await t.agent(name, 'lab'));
+  await t.remove('t1');
+  const before = await t.layout();
+  assert.deepEqual(before.tabs.slice(1).map(tab => [tab.id, tab.label, tab.index, tab.panes]), [['t2', 'lab · 2', 2, [panes[5].id]]]);
+
+  const first = await t.human_({ group: 'lab' });
+  const after = await consistent(t);
+  assert.deepEqual(after.tabs.slice(1).map(tab => [tab.id, tab.label, tab.index, tab.panes]),
+    [['t3', 'lab', 1, [first.id]], ['t2', 'lab · 2', 2, [panes[5].id]]]);
+  assert.deepEqual([after.revision, after.lastChange.kind, after.lastChange.to], [before.revision + 1, 'open', 't3'], 'one change');
+  assert.equal((await t.human_({ group: 'lab' })).tab, 't3', 'the next one finds it');
+
+  // A tab that is named wins, also the second one; an agent still goes to the first with room.
+  const { instance } = after;
+  assert.equal((await t.human_({ group: 'lab', placement: { instance, tab: 't2' } })).tab, 't2');
+  const live = [];
+  for (const name of ['g', 'h', 'i', 'j', 'k', 'l']) live.push((await t.agent(name, 'lab')).tab);
+  assert.deepEqual(live, ['t3', 't3', 't3', 't3', 't3', 't2'], 'five live agent panes, the user\'s do not count');
+  await consistent(t);
+});
+
+test('an agent opens in a group whose first tab is gone: the one left takes it, as before', async context => {
+  const t = await serve(context);
+  for (const name of ['a', 'b', 'c', 'd', 'e', 'f']) await t.agent(name, 'lab');
+  await t.remove('t1');
+  assert.equal((await t.agent('g', 'lab')).tab, 't2');
+  assert.equal((await t.tabs()).length, 2);
+});
+
 // ---- opening in a tab ----
 
 test('a window opens in the tab it shows, or not at all; agents cannot choose', async context => {

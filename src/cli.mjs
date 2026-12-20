@@ -884,8 +884,11 @@ export async function main(argv, {
       return 0;
     }
     const id = tabId(given);
+    let decided; // the run of Loom the command was given for: another one may use the ID for another tab
     for (let retry = true; ; retry = false) {
       const { instance, tabs } = (await placed()).layout;
+      decided ??= instance;
+      if (instance !== decided) throw new CliError('Loom was restarted since this was decided; nothing was deleted. See loom tab list', 3);
       const at = tabs.findIndex(each => each.id === id);
       if (at < 0) throw new CliError('No tab ' + id + '; see loom tab list');
       const shown = new URLSearchParams({ instance, to: tabs[at - 1]?.id ?? '', panes: tabs[at].panes.join(',') });

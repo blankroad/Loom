@@ -66,13 +66,14 @@ export class Tabs {
 
   /**
    * A new pane joins the tab `to`, else one of its group, else main. An agent's pane (`agent`) goes
-   * to the group's first tab with room for another live one (`isLive(id)`), the user's to its first.
+   * to the group's first tab with room for another live one (`isLive(id)`), the user's to its tab 1,
+   * made again if only later ones are left.
    */
   join(pane, by, { to = null, group = null, agent = false, isLive = () => false } = {}) {
     let tab = this.get(to ?? MAIN);
     if (to == null && group !== null) {
-      const same = this.#tabs.filter(each => each.group === group);
-      tab = same.find(each => !agent || each.panes.filter(isLive).length < GROUP_CAPACITY)
+      const same = agent ? this.#tabs.filter(each => each.group === group) : [];
+      tab = same.find(each => each.panes.filter(isLive).length < GROUP_CAPACITY)
         ?? this.#groupTab(group, same.length ? same.at(-1).index + 1 : 1);
     }
     tab.panes.push(pane);
