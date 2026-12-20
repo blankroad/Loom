@@ -2,7 +2,7 @@
 // pure JS. Used by `loom eth list|show|stats|export`. Reads pcap or pcapng, tolerates a file that is
 // still being written (a partial last packet is ignored and reported).
 
-import { closeSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 
 import { CaptureStreamReader } from './capture-stream.mjs';
 import { decodedJson } from './json.mjs';
@@ -16,11 +16,12 @@ export const LIST_MAX = 1000;
 
 /** Packets of a capture file: { packets: [{ linktype, tsNs, data, origLen }], truncated, error }. */
 export function readCapture(path) {
+  const bytes = readFileSync(path); // a file that cannot be read is an error, not an empty capture
   const reader = new CaptureStreamReader();
   let packets = [];
   let error = null;
   try {
-    packets = reader.push(readFileSync(path));
+    packets = reader.push(bytes);
     const rest = reader.end();
     if (Array.isArray(rest)) packets.push(...rest);
   } catch (failure) { error = failure.message; }
@@ -127,23 +128,45 @@ export function stats(capture, { display, decodeAs, by = 'proto' } = {}) {
   ];
 }
 
-/** Writes the selected packets to a new pcapng file (never overwrites). Returns the count. */
+/** Resolutions tried for an export, finest first: the first that holds every timestamp exactly. */
+const EXPORT_RESOLUTIONS = [TimestampResolution.NANO, TimestampResolution.MICRO, TimestampResolution.decimal(3),
+  TimestampResolution.decimal(0)];
+
+function exportResolution(selected) {
+  for (const resolution of EXPORT_RESOLUTIONS) {
+    try {
+      for (const { packet } of selected) resolution.ticks(packet.tsNs);
+      return resolution;
+    } catch { /* try a coarser resolution */ }
+  }
+  throw new Error('Cannot export: a packet timestamp does not fit a pcapng file');
+}
+
+/**
+ * Writes the packets the display filter selects to a new pcapng file (never overwrites) and returns
+ * how many. The timestamp resolution is the finest that holds every timestamp. On failure no file is left.
+ */
 export function exportPackets(capture, out, { display, decodeAs } = {}) {
+  const selected = [...decodeCapture(capture.packets, { display, decodeAs })];
+  const tsresol = exportResolution(selected);
   const fd = openSync(out, 'wx', 0o600);
-  let count = 0;
   try {
     const writer = new PcapNgWriter(bytes => { let at = 0; while (at < bytes.length) at += writeSync(fd, bytes, at, bytes.length - at); });
     const ids = new Map();
-    for (const { packet } of decodeCapture(capture.packets, { display, decodeAs })) {
+    for (const { packet } of selected) {
       let id = ids.get(packet.linktype);
       if (id === undefined) {
-        id = writer.writeInterface({ linktype: packet.linktype, snaplen: 0, name: '', tsresol: TimestampResolution.NANO });
+        id = writer.writeInterface({ linktype: packet.linktype, snaplen: 0, name: '', tsresol });
         ids.set(packet.linktype, id);
       }
       writer.writePacket({ ...Packet.default(), interfaceId: id, tsNs: packet.tsNs, caplen: packet.data.length,
         origlen: Math.max(packet.origLen ?? packet.data.length, packet.data.length), data: packet.data });
-      count++;
     }
-  } finally { closeSync(fd); }
-  return count;
+  } catch (error) {
+    closeSync(fd);
+    unlinkSync(out);
+    throw error;
+  }
+  closeSync(fd);
+  return selected.length;
 }
