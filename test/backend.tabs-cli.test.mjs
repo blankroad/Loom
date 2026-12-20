@@ -1,4 +1,4 @@
-// loom tab list|new|rm and loom move: output, exit codes, what is checked before any request, the
+// loom tab list|new|rm|rename|move and loom move: output, exit codes, what is checked before any request, the
 // one version question, and the single retry of a delete that raced with another change.
 
 import assert from 'node:assert/strict';
@@ -70,6 +70,46 @@ test('AC7 new, move, list and rm: one line per result, tab IDs as the server giv
   await run(['tab', 'list'], 'main\tMain\t1,2\n');
 });
 
+test('R8 tab rename and tab move: one line each, the tab and its result; one read and one change', async context => {
+  const { workspace, requests, as } = await serve(context);
+  const run = async (args, expected, sent) => {
+    requests.length = 0;
+    const result = await cli(args, as('alice'));
+    assert.deepEqual([result.code, result.out, result.err], [0, expected, ''], args.join(' '));
+    if (sent) assert.deepEqual(requests, ['GET /api/whoami', 'GET /api/panes', sent], args.join(' '));
+  };
+  for (const name of ['one', 'two', 'three']) await run(['tab', 'new', name], 't' + (name === 'one' ? 1 : name === 'two' ? 2 : 3) + '\n');
+  await run(['tab', 'rename', 't2', '  build   logs '], 't2\tbuild logs\n', 'POST /api/tabs/t2/rename');
+  const { revision } = workspace.layout();
+  await run(['tab', 'rename', 't2', 'build logs'], 't2\tbuild logs\n');
+  await run(['tab', 'move', 't3', '--before', 't1'], 't3\tt1\n', 'POST /api/tabs/t3/order');
+  await run(['tab', 'move', 't1', '--end'], 't1\t-\n', 'POST /api/tabs/t1/order');
+  assert.equal(workspace.layout().revision, revision + 2, 'the same name again changed nothing');
+  await run(['tab', 'move', 't1', '--end'], 't1\t-\n');
+  await run(['tab', 'move', 't2', '--before=t2'], 't2\tt1\n');
+  assert.equal(workspace.layout().revision, revision + 2, 'a tab already there changed nothing');
+  await run(['tab', 'move', 't2', '--before=t3'], 't2\tt3\n');
+  await run(['tab', 'rename', 't3', '--', '-x'], 't3\t-x\n');
+  await run(['tab', 'list'], 'main\tMain\t-\nt2\tbuild logs\t-\nt3\t-x\t-\nt1\tone\t-\n');
+  assert.deepEqual(workspace.layout().lastChange, { revision: revision + 4, by: 'alice', kind: 'rename', panes: [], from: null, to: 't3' });
+});
+
+test('R8 exit codes: 3 for main, 1 for a tab that is not there; nothing changes', async context => {
+  const { workspace, as } = await serve(context);
+  workspace.createTab('human', { instance: workspace.layout().instance, name: 'one' });
+  const before = workspace.layout();
+  for (const [args, code, message] of [
+    [['tab', 'rename', 'main', 'Home'], 3, /main tab keeps its name/], [['tab', 'move', 'main', '--end'], 3, /main tab stays first/],
+    [['tab', 'move', 't1', '--before', 'main'], 3, /main tab stays first/],
+    [['tab', 'rename', 't9', 'x'], 1, /No tab "t9"/], [['tab', 'move', 't9', '--end'], 1, /No tab "t9"/], [['tab', 'move', 't1', '--before', 't9'], 1, /No tab "t9"/],
+  ]) {
+    const result = await cli(args, as('alice'));
+    assert.deepEqual([result.code, result.out], [code, ''], args.join(' ') + ': ' + result.err);
+    assert.match(result.err, message);
+  }
+  assert.deepEqual(workspace.layout(), before);
+});
+
 test('AC7 exit codes: 3 for main, 1 for a missing tab or pane and for the tab limit', async context => {
   const { workspace, as } = await serve(context);
   workspace.open({ kind: 'shell' }, 'human');
@@ -99,11 +139,18 @@ test('AC6 a bad command, name or ID is exit 2 and nothing is sent', async contex
     ['tab', 'rm', 't0'], ['tab', 'rm', 't1', 't2'], ['tab', 'rm', 't1', '--json'], ['move'], ['move', '1'], ['move', 'x', '--tab', 't1'], ['move', '0', '--tab', 't1'],
     ['move', '1', '2', '--tab', 't1'], ['move', '1', '--tab'], ['move', '1', '--tab', 'fw'], ['move', '1', '--new-tab', ' '], ['move', '1', '--new-tab='],
     ['move', '1', '--tab', 't1', '--new-tab', 'x'], ['move', '1', '--tab', 't1', '--tab', 't2'], ['move', '1', '--tab', 't1', '--json'], ['move', '1', '--to', 't1'],
+    ['tab', 'rename'], ['tab', 'rename', 't1'], ['tab', 'rename', 't1', ''], ['tab', 'rename', 't1', ' \t '], ['tab', 'rename', 't1', 'a', 'b'], ['tab', 'rename', 'fw', 'x'],
+    ['tab', 'rename', '2', 'x'], ['tab', 'rename', 't1', 'x'.repeat(65)], ['tab', 'rename', 't1', 'a\x07b'], ['tab', 'rename', 't1', '-x'], ['tab', 'rename', 't1', 'x', '--json'],
+    ['tab', 'rename', 't1', 'x', '--end'], ['tab', 'rename', 't1', 'x', '--before', 't2'], ['tab', 'move'], ['tab', 'move', 't1'], ['tab', 'move', 't1', 't2'],
+    ['tab', 'move', 't1', '--end', '--before', 't2'], ['tab', 'move', 't1', '--before'], ['tab', 'move', 't1', '--before', 'fw'], ['tab', 'move', 't1', '--before='],
+    ['tab', 'move', 'fw', '--end'], ['tab', 'move', 't1', '--end', '--end'], ['tab', 'move', 't1', '--before', 't2', '--before', 't3'], ['tab', 'move', 't1', '--end', '--json'],
+    ['tab', 'move', 't1', 't2', '--end'], ['tab', 'move', '--end'], ['tab', 'new', 'x', '--end'], ['tab', 'list', '--end'], ['tab', 'rm', 't1', '--before', 't2'],
   ]) {
     const result = await cli(args, env);
     assert.deepEqual([result.code, result.out], [2, ''], JSON.stringify(args) + ': ' + result.err);
   }
   assert.deepEqual(requests, []);
+  assert.equal((await cli(['tab'], env)).err, 'loom: tab list [--json] | tab new NAME | tab rm TAB | tab rename TAB NAME | tab move TAB (--before TAB | --end)\n');
 });
 
 test('AC6 the longest name is accepted, and one that starts with a dash after --', async context => {
@@ -172,7 +219,7 @@ test('K1 any other 409 is not tried again', async context => {
       : { error: 'Loom was restarted', reason: 'instance_changed' }));
   });
   const env = { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: 'alice' };
-  for (const args of [['tab', 'rm', 't1'], ['move', '5', '--tab', 'main'], ['tab', 'new', 'x']]) {
+  for (const args of [['tab', 'rm', 't1'], ['move', '5', '--tab', 'main'], ['tab', 'new', 'x'], ['tab', 'rename', 't1', 'x'], ['tab', 'move', 't1', '--end']]) {
     requests.length = 0;
     assert.equal((await cli(args, env)).code, 3, args.join(' '));
     assert.equal(requests.length, 2, args.join(' '));
@@ -182,6 +229,8 @@ test('K1 any other 409 is not tried again', async context => {
 test('the help names the commands and the version is the one this CLI was made for', async () => {
   const { code, out } = await cli(['--help'], {});
   assert.equal(code, 0);
-  for (const line of ['tab list [--json]', 'tab new NAME', 'tab rm TAB', 'move <id> --tab TAB | --new-tab NAME']) assert.ok(out.includes(line), line);
-  assert.equal(API_VERSION, 3);
+  for (const line of ['tab list [--json]', 'tab new NAME', 'tab rm TAB', 'tab rename TAB NAME', 'tab move TAB (--before TAB | --end)',
+    'move <id> --tab TAB | --new-tab NAME']) assert.ok(out.includes(line), line);
+  // 4: tab rename and tab move (TAB2).
+  assert.equal(API_VERSION, 4);
 });

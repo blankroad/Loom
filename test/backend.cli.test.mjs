@@ -92,7 +92,8 @@ test('each command asks for the server version once; another one gets no further
     odd({ principal: 'human', agent: null }), { status: 404, text: '{"error":"Not found"}' }, { status: 405, text: '{"error":"Use POST"}' }]) {
     for (const args of [['whoami'], ['list', '--mine'], ['open', 'shell', '--name', 'build', '--group', 'fw'], ['rename', '7', 'x'], ['show', '7'],
       ['tidy', '--group', 'fw', '--apply', '7:r-7'], ['take', '7'], ['take', '7', '--force'], ['share', '7'], ['search', '7', '--literal', 'x'],
-      ['tab', 'list'], ['tab', 'new', 'x'], ['tab', 'rm', 't1'], ['move', '7', '--tab', 't1'], ['move', '7', '--new-tab', 'x']]) {
+      ['tab', 'list'], ['tab', 'new', 'x'], ['tab', 'rm', 't1'], ['tab', 'rename', 't1', 'x'], ['tab', 'move', 't1', '--end'], ['tab', 'move', 't1', '--before', 't2'],
+      ['move', '7', '--tab', 't1'], ['move', '7', '--new-tab', 'x']]) {
       requests.length = 0;
       const result = await cli(args, env);
       assert.deepEqual([result.code, result.out], [1, ''], reply.text + ' ' + args.join(' '));

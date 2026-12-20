@@ -166,6 +166,11 @@ Commands
   tab rm TAB                          Delete a tab by ID. Its panes keep running and go to the end
                                       of the tab on its left. Prints the tab, where its panes went
                                       and how many. The main tab stays (exit 3).
+  tab rename TAB NAME                 Rename any tab but main (exit 3) and print its ID and new
+                                      name. A group tab keeps its group: its agents still join it.
+  tab move TAB (--before TAB | --end)
+                                      Put a tab before another or last, and print its ID and the
+                                      tab now after it ("-" at the end). Main stays first (exit 3).
   move <id> --tab TAB | --new-tab NAME
                                       Move any pane to a tab by ID, or to a new one, and print the
                                       pane and tab IDs. Only its place changes: who holds its input,
@@ -246,7 +251,7 @@ const COMMAND_OPTIONS = {
   tidy: { valued: ['group'], switches: ['json', 'help'], many: ['apply'] },
   take: { valued: [], switches: ['force', 'help'], once: true },
   share: { valued: [], switches: ['off', 'help'], once: true },
-  tab: { valued: [], switches: ['json', 'help'], once: true },
+  tab: { valued: ['before'], switches: ['json', 'end', 'help'], once: true },
   move: { valued: ['tab', 'new-tab'], switches: ['help'], once: true },
 };
 
@@ -865,12 +870,33 @@ export async function main(argv, {
     return { panes, layout };
   }
 
-  // loom tab list [--json] | new NAME | rm TAB
+  // loom tab list [--json] | new NAME | rm TAB | rename TAB NAME | move TAB (--before TAB | --end)
   async function tab([action, given, ...extra]) {
-    if (!['list', 'new', 'rm'].includes(action) || extra.length || (action === 'list' && given !== undefined)) {
-      throw new CliError('tab list [--json] | tab new NAME | tab rm TAB', 2);
+    const words = { list: 0, new: 1, rm: 1, rename: 2, move: 1 }[action];
+    if (words === undefined || [given, ...extra].filter(word => word !== undefined).length !== words) {
+      throw new CliError('tab list [--json] | tab new NAME | tab rm TAB | tab rename TAB NAME | tab move TAB (--before TAB | --end)', 2);
     }
     if (flags.json && action !== 'list') throw new CliError('--json applies to tab list', 2);
+    if ((flags.before !== undefined || flags.end) && action !== 'move') throw new CliError('--before and --end apply to tab move', 2);
+    if (action === 'rename') {
+      const id = tabId(given);
+      const name = tabName(extra[0]);
+      const { instance } = (await placed()).layout;
+      const { tab: renamed } = await call('/tabs/' + id + '/rename', { method: 'POST', body: { instance, name } });
+      stdout.write(renamed.id + '\t' + renamed.label + '\n');
+      return 0;
+    }
+    if (action === 'move') {
+      if ((flags.before === undefined) === !flags.end) throw new CliError('tab move TAB (--before TAB | --end)', 2);
+      const id = tabId(given);
+      const before = flags.end ? null : tabId(flags.before);
+      const { instance } = (await placed()).layout;
+      const { tab: moved, layout } = await call('/tabs/' + id + '/order', { method: 'POST', body: { instance, before } });
+      // The tab now after it, or "-" at the end.
+      const at = layout?.tabs?.findIndex?.(each => each.id === moved.id) ?? -1;
+      stdout.write(moved.id + '\t' + (at >= 0 ? layout.tabs[at + 1]?.id ?? '-' : '-') + '\n');
+      return 0;
+    }
     if (action === 'list') {
       const { tabs } = (await placed()).layout;
       stdout.write(flags.json ? JSON.stringify(tabs, null, 2) + '\n'
