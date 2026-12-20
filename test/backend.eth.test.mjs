@@ -210,3 +210,20 @@ test('eth commands read a file without a server and export a filtered copy', asy
   assert.match(output, /^0000  02 00 00 00 00 10 02 00 00 00 00 01 08 00 45 00/m);
   assert.equal(readFileSync(file).length > 0, true);
 });
+
+test('eth commands refuse a missing file, and export keeps timestamps a nanosecond file cannot hold', async context => {
+  const dir = scratch(context);
+  const stdout = { write: () => true };
+  const env = { LOOM_SESSION_FILE: join(dir, 'no-session.json') };
+  const missing = join(dir, 'missing.pcap');
+  for (const args of [['eth', 'list', missing], ['eth', 'stats', missing], ['eth', 'export', missing, '--out', join(dir, 'x.pcapng')]]) {
+    await assert.rejects(main(args, { env, stdout }), error => error.code === 1 && /Cannot read .*ENOENT/.test(error.message), args.join(' '));
+  }
+  assert.equal(existsSync(join(dir, 'x.pcapng')), false, 'no output from a missing source');
+  // r1-sol.pcapng has microsecond ticks beyond what u64 nanoseconds hold: the export falls back to
+  // microseconds and keeps every timestamp.
+  const fixture = new URL('./fixtures/eth/r1-sol.pcapng', import.meta.url).pathname;
+  const out = join(dir, 'sol.pcapng');
+  assert.equal(await main(['eth', 'export', fixture, '--display', 'frame.len > 0', '--out', out], { env, stdout }), 0);
+  assert.deepEqual(readCapture(out).packets.map(p => p.tsNs), readCapture(fixture).packets.map(p => p.tsNs));
+});

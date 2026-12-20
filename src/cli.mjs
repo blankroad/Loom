@@ -1234,6 +1234,11 @@ function invokedDirectly() {
 }
 
 if (invokedDirectly()) {
+  // A reader that stops early (`loom list | head`) is not an error: stop writing and exit quietly.
+  process.stdout.on('error', error => {
+    if (error.code !== 'EPIPE') throw error;
+    process.exit(process.exitCode ?? 0);
+  });
   main(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => {
     process.stderr.write('loom: ' + error.message + '\n');
     process.exitCode = error instanceof CliError ? error.code : 1;
