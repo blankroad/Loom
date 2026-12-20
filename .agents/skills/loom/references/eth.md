@@ -114,9 +114,9 @@ loom eth export "$ETH" --display doip --out diag.pcapng
 loom eth list diag.pcapng --max 1
 ```
 
-Before reporting counts or exporting, check the source list's final line for `partial:` and the total packet count. A missing file can give `(0 of 0 packets · partial: ENOENT …)` with exit 0 from list or stats. Export can also report `0 packets written` for that source. A readable source with zero matching rows still shows its actual total.
+Before reporting counts or exporting, check the source list's final line for `partial:` (a recording still being written, or a damaged end) and the total packet count. A file that cannot be read is exit 1 `Cannot read FILE: …` from every `eth` command. A readable source with zero matching rows still shows its actual total.
 
-Use a fresh output path. Check the export exit status and written count before handing off the file. A failed export can leave a partial file, even a header with no packets. Preserve it for diagnosis and retry at a new path once the cause is understood. Reusing an existing path gives exit 1 (`EEXIST`).
+Use a fresh output path. Check the export exit status and written count before handing off the file. A failed export leaves no file. Reusing an existing path gives exit 1 (`EEXIST`) and leaves that file as it was. Timestamps are written in nanoseconds, or in a coarser unit when a source's timestamps do not fit nanoseconds; their values are kept.
 
 An out-of-range packet gives `Packet N is not in this capture (1..T)` (exit 1). A non-ETH pane gives `Pane N has no Ethernet recording` (exit 2).
 

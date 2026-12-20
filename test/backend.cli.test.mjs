@@ -1,6 +1,7 @@
 // Agent CLI: the session socket as the only connection, lease-bound input, send vs run, plain output.
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -203,4 +204,17 @@ test('run --expect times out with status 4', async context => {
 
 test('stripAnsi removes escapes, OSC clipboard writes and stray controls', () => {
   assert.equal(stripAnsi('\x1b[1;31mred\x1b[0m\r\n\x1b]52;c;ZXZpbA==\x07ok\x1b]0;title\x1b\\\x07\x08!'), 'red\nok!');
+});
+
+test('a reader that closes early ends the CLI quietly', async () => {
+  // `loom … | head`: the pipe is closed before the CLI writes; no EPIPE stack, exit 0.
+  const child = spawn(process.execPath, [new URL('../src/cli.mjs', import.meta.url).pathname, 'eth', 'list',
+    new URL('./fixtures/eth/r1-sol.pcapng', import.meta.url).pathname], {
+    env: { ...process.env, LOOM_SESSION_FILE: '/nonexistent/loom-session.json' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.destroy();
+  let err = '';
+  child.stderr.on('data', chunk => { err += chunk; });
+  const code = await new Promise(resolve => child.on('close', resolve));
+  assert.deepEqual([code, err], [0, '']);
 });
