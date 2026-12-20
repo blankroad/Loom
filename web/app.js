@@ -8,12 +8,11 @@
 //
 // Names: every view of a pane (header, menus, notices, pane list, finder, tab tooltip) shows
 // T.displayName: the user's or agent's name, else the purpose, the title, the kind. The pane
-// list (Panes button, Ctrl+Shift+B; lib/sidebar.js) groups every tab's panes by kind, group or
-// creator beside the layout, or over it in a narrow window, and a row goes to the pane. The
-// finder (Find button, the list's Find panes, Ctrl+Shift+F) searches every tab and goes to where
-// a pane is in this window now. An agent's show request (`loom show ID`) switches to the pane
-// only while the user is not busy (lib/reveal.js); otherwise it leaves a notice that stays and a
-// badge on the tab and the pane's row.
+// list (Panes button, Ctrl+Shift+B; lib/sidebar.js) groups every tab's panes by kind beside the
+// layout, or over it in a narrow window, and a row goes to the pane. The finder (Find button, the
+// list's Find panes, Ctrl+Shift+F) searches every tab and goes to where a pane is in this window
+// now. An agent's show request (`loom show ID`) leaves a notice that stays and a badge on the tab
+// and the pane's row (lib/reveal.js); only the user's own click goes to the pane.
 //
 // Input: the user and one agent can share a pane's input, a named agent can take it from the user,
 // and the user can lock a pane against both (pane header: ⌨, Share, Lock). An agent turning
@@ -51,7 +50,7 @@ const MAX_SHOW_NOTICES = 4;
 
 const $ = selector => document.querySelector(selector);
 // The browser's store, or null where reading it throws (blocked storage): the list then keeps its
-// state for this page only (lib/sidebar.js loadState, saveState).
+// state for this page only (lib/sidebar.js loadOpen, saveOpen).
 const sideStore = () => { try { return window.localStorage; } catch { return null; } };
 const el = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
@@ -93,8 +92,7 @@ export class Workspace {
     this.listTimer = 0;
     this.listing = null;
     this.online = true;
-    // Show requests: what this window has seen (id → "run:seq"), its open notices (id → notice),
-    // and the user's activity that decides whether a request may switch tabs.
+    // Show requests: what this window has seen (id → "run:seq"), its open notices and badges.
     this.revealSeen = new Map();
     this.showNotices = new Map(); // notice key (pane:run:seq) → its DOM
     this.showList = []; // open show requests, oldest first
@@ -103,9 +101,7 @@ export class Workspace {
     // (key → { notice, item, button, now }), oldest first.
     this.inputSeen = new Map();
     this.inputNotices = new Map();
-    this.lastInputAt = 0;
-    this.lastSwitchAt = 0;
-    this.composing = false;
+    this.composing = false; // an input method composes: menu gestures are the browser's (bindMenus)
     this.finder = null;
     // The open context menu (lib/menu.js), what it belongs to ({ id } or { tab }), and how the last
     // key asked for one: 'taken' here or 'passed' to the shell (bindMenus).
@@ -115,10 +111,10 @@ export class Workspace {
     this.menuPress = false; // the last press can ask for a menu, so its contextmenu has a pointer
     this.pressComposing = false;
     this.menuRuns = new Set(); // panes a menu's Close, Reopen or clean-up is working on
-    // The pane list: the saved choices (open, mode, collapsed groups) and what is only this
-    // page's: the peek of a narrow window, the window width, the items on screen and the
+    // The pane list: the saved open choice and what is only this page's: the peek of a narrow
+    // window, the window width, the items on screen, the keys of the folded groups and the
     // keyboard's place in the tree. Ready before the first render (lib/sidebar.js).
-    this.side = { ...S.loadState(sideStore()), peek: false, wide: true, groups: [], items: [], collapsedSet: new Set(), signature: null, cursor: null };
+    this.side = { open: S.loadOpen(sideStore()), peek: false, wide: true, groups: [], items: [], collapsed: new Set(), signature: null, cursor: null };
     this.sideEls = null;
     this.root = $('#layout');
     this.tabBar = $('#tabs');
@@ -429,42 +425,12 @@ export class Workspace {
     return Number.isSafeInteger(info.reveal?.seq) && this.revealSeen.get(info.id) !== `${info.run}:${info.reveal.seq}`;
   }
 
-  /** What decides whether a show request may switch tabs now (lib/reveal.js decideReveal). */
-  busyState() {
-    const active = this.tab;
-    // In a shared pane the user types without holding the lease: with the focus there, keys go to it.
-    const holds = view => view.info.owner === 'human' || (view.info.shared && view.node.contains(document.activeElement));
-    return {
-      humanHolds: [...this.views.values()].some(holds),
-      typing: R.isTypingTarget(document.activeElement),
-      overlay: this.overlayOpen(),
-      composing: this.composing,
-      draftTab: !!active?.draft && !active.tree,
-      now: Date.now(),
-      lastInputAt: this.lastInputAt,
-      lastSwitchAt: this.lastSwitchAt,
-    };
-  }
-
-  /** A palette, dialog, menu, panel or name editor the user has open. */
-  overlayOpen() {
-    if (this.finder || this.menu || this.side.peek) return true;
-    if (!$('#help-panel').hidden || !$('#new-tab-name').hidden) return true;
-    for (const view of this.views.values()) if (view.renaming || view.releaseAsk) return true;
-    return false;
-  }
-
+  /** Notices and badges for the new requests, and for panes that closed or restarted since (lib/reveal.js). */
   reactToReveals(live, baseline, freshIds) {
-    const { actions, seen } = R.planReveals(live, { seen: this.revealSeen, baseline, ...this.busyState() });
+    const { requests, seen } = R.planReveals(live, { seen: this.revealSeen, baseline });
     this.revealSeen = seen;
-    const known = actions.filter(request => this.views.has(request.id));
+    const known = requests.filter(request => this.views.has(request.id));
     const opened = id => freshIds.has(id) ? ' (just opened)' : '';
-    for (const request of known.filter(entry => entry.action === 'switch')) {
-      this.lastSwitchAt = Date.now();
-      this.goTo(request.id);
-      this.notify(`Agent ${request.by} showed you #${request.id} ${T.displayName(this.views.get(request.id).info)}${opened(request.id)}.`, 'info');
-    }
-    // Notices and badges for the rest, and for panes that closed or restarted since (lib/reveal.js).
     const result = R.pollShows({ list: this.showList, badges: this.showBadges }, known, this.currentInfos(), MAX_SHOW_NOTICES);
     this.showList = result.list;
     this.showBadges = result.badges;
@@ -1363,12 +1329,12 @@ export class Workspace {
       else this.focusTree();
     };
     if (item.type === 'group') {
-      const { mode } = this.side;
       return this.showMenu({}, {
         label: `Group ${item.group.label} actions`, at, anchor: anchor.querySelector('.side-group'), restoreFocus: back,
-        items: M.groupMenu(this.side.collapsedSet.has(item.key)),
+        items: M.groupMenu(this.side.collapsed.has(item.key)),
         onSelect: ({ on }) => {
-          if (this.side.mode === mode) this.toggleGroup(item.key, on);
+          // Its last pane may have closed meanwhile.
+          if (this.side.groups.some(group => group.key === item.key)) this.toggleGroup(item.key, on);
           back();
         },
       });
@@ -1654,13 +1620,10 @@ export class Workspace {
     this.bindDrag();
   }
 
-  /** The user's own key and pointer input, and IME composition: show requests wait for quiet. */
+  /** IME composition, and the window hidden or shown again. */
   bindActivity() {
-    const active = () => { this.lastInputAt = Date.now(); };
-    for (const type of ['keydown', 'pointerdown']) window.addEventListener(type, active, true);
-    window.addEventListener('wheel', active, { capture: true, passive: true });
-    window.addEventListener('compositionstart', () => { this.composing = true; active(); }, true);
-    window.addEventListener('compositionend', () => { this.composing = false; active(); }, true);
+    window.addEventListener('compositionstart', () => { this.composing = true; }, true);
+    window.addEventListener('compositionend', () => { this.composing = false; }, true);
     // A window hidden: its documents cancel their requests. Shown again: the visible ones ask
     // once for the newest now rather than on the next list.
     document.addEventListener('visibilitychange', () => {
@@ -1929,7 +1892,7 @@ export class Workspace {
 
   bindSidebar() {
     const els = {
-      aside: $('#sidebar'), toggle: $('#side-toggle'), tree: $('#side-tree'), mode: $('#side-mode'),
+      aside: $('#sidebar'), toggle: $('#side-toggle'), tree: $('#side-tree'),
       count: $('#side-count'), empty: $('#side-empty'), find: $('#side-find'), hide: $('#side-hide'),
     };
     this.sideEls = els;
@@ -1939,13 +1902,6 @@ export class Workspace {
     media.addEventListener('change', () => this.sideWidth(media.matches));
     // A keyboard press of the toggle (no pointer: detail 0) goes on into the tree.
     els.toggle.addEventListener('click', event => this.toggleSidebar({ keyboard: event.detail === 0 }));
-    els.mode.value = this.side.mode;
-    els.mode.addEventListener('change', () => {
-      this.side.mode = S.MODES.includes(els.mode.value) ? els.mode.value : 'kind';
-      this.side.cursor = null;
-      this.saveSide();
-      this.renderSidebar();
-    });
     els.find.addEventListener('click', () => this.openFinder());
     // The « in the list's head hides it (or closes a peek); the focus goes back to the Panes toggle.
     els.hide.addEventListener('click', () => { if (this.sideShown()) this.toggleSidebar(); });
@@ -1962,7 +1918,7 @@ export class Workspace {
       const item = this.sideItem(event.target);
       if (item && item.key !== this.side.cursor) { this.side.cursor = item.key; this.syncRoving(); }
     });
-    // Escape anywhere in a peek (the mode choice, Find panes) closes it and returns to the toggle.
+    // Escape anywhere in a peek (Find panes too) closes it and returns to the toggle.
     els.aside.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || !this.side.peek) return;
       event.preventDefault();
@@ -1992,7 +1948,7 @@ export class Workspace {
   }
 
   saveSide() {
-    S.saveState(sideStore(), this.side);
+    S.saveOpen(sideStore(), this.side.open);
   }
 
   sideShown() {
@@ -2049,9 +2005,10 @@ export class Workspace {
     if (inside && !this.sideShown()) this.sideEls.toggle.focus();
   }
 
-  toggleGroup(key, collapse = !this.side.collapsedSet.has(key)) {
-    this.side = S.setCollapsed(this.side, this.side.mode, key, collapse);
-    this.saveSide();
+  /** Fold or open a group, for this page only. */
+  toggleGroup(key, collapse = !this.side.collapsed.has(key)) {
+    if (collapse) this.side.collapsed.add(key);
+    else this.side.collapsed.delete(key);
     this.renderSidebar();
   }
 
@@ -2078,7 +2035,7 @@ export class Workspace {
   /** Focus a tree item; `reveal` false keeps the list's scroll (a redraw keeping the focus). */
   focusSideItem(key, { reveal = true } = {}) {
     const node = key == null ? null : this.sideNode(key);
-    if (!node) { this.sideEls.mode.focus(); return; }
+    if (!node) { this.sideEls.find.focus(); return; }
     this.side.cursor = key;
     this.syncRoving();
     node.focus({ preventScroll: true });
@@ -2089,13 +2046,13 @@ export class Workspace {
   focusTree({ start = false } = {}) {
     const keys = new Set(this.side.items.map(item => item.key));
     const key = !start && keys.has(this.side.cursor) ? this.side.cursor
-      : S.startKey(this.side.groups, this.side.collapsedSet, this.focusedId);
+      : S.startKey(this.side.groups, this.side.collapsed, this.focusedId);
     this.focusSideItem(key);
   }
 
   sideKey(event) {
     const item = this.sideItem(event.target);
-    const action = S.treeKey(event, item, { expanded: item?.type === 'group' && !this.side.collapsedSet.has(item.key) });
+    const action = S.treeKey(event, item, { expanded: item?.type === 'group' && !this.side.collapsed.has(item.key) });
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -2151,15 +2108,14 @@ export class Workspace {
     els.aside.hidden = !shown;
     els.aside.toggleAttribute('data-peek', shown && !side.wide);
     els.toggle.setAttribute('aria-expanded', String(shown));
-    if (els.mode.value !== side.mode) els.mode.value = side.mode;
     if (!shown) { side.signature = null; return; }
+    const { collapsed } = side;
     const rows = F.rowsFor([...this.views.values()].map(view => view.info), this.tabs);
-    const groups = S.groupsFor(rows, side.mode);
-    const collapsed = new Set(side.collapsed[side.mode]);
+    const groups = S.groupsFor(rows);
     const items = S.visibleItems(groups, collapsed);
     const badged = new Set([...this.showBadges.keys()]);
     const current = this.focusedId;
-    const signature = JSON.stringify([side.mode, groups.map(group => [group.key, group.label, group.rows]), [...collapsed],
+    const signature = JSON.stringify([groups.map(group => [group.key, group.label, group.rows]), [...collapsed],
       this.activeKey, current, [...badged], this.listed]);
     if (!force && signature === side.signature) return;
     side.signature = signature;
@@ -2167,10 +2123,9 @@ export class Workspace {
     const active = document.activeElement;
     const focusKey = els.tree.contains(active) ? active.closest?.('[role="treeitem"]')?.dataset.key ?? null : null;
     const scroll = els.tree.scrollTop;
-    Object.assign(side, { groups, items, collapsedSet: collapsed });
+    Object.assign(side, { groups, items });
     els.tree.replaceChildren(...groups.map(group => this.sideGroupNode(group, collapsed.has(group.key), { badged, current })));
     els.tree.scrollTop = scroll;
-    els.tree.setAttribute('aria-label', `Panes by ${S.MODE_TITLES[side.mode].toLowerCase()}`);
     els.count.textContent = String(rows.length);
     els.count.title = `${rows.length} pane${rows.length === 1 ? '' : 's'} in every tab`;
     els.empty.hidden = rows.length > 0;
@@ -2205,7 +2160,7 @@ export class Workspace {
   }
 
   sideRowNode(row, { show, current }) {
-    const text = S.rowText(row, this.side.mode, { show });
+    const text = S.rowText(row, { show });
     const here = row.tabKey != null && row.tabKey === this.activeKey;
     const node = el('li', { className: 'side-row', tabIndex: -1, title: text.title },
       el('span', { className: 'side-line1' },

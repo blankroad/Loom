@@ -392,7 +392,6 @@ export function fakePage() {
   const aside = make('aside', 'sidebar');
   make('button', 'side-find', aside);
   make('button', 'side-hide', aside);
-  make('select', 'side-mode', aside, { value: 'kind' });
   make('ul', 'side-tree', aside);
   make('main', 'layout').rect = { left: 220, top: 30, width: 1000, height: 600 };
   make('div', 'notices');

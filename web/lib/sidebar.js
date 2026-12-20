@@ -1,7 +1,7 @@
 // Pane list beside the workspace (the "Panes" sidebar). Pure helpers, so every rule is tested
-// without a DOM: the groups of the list by kind, group label or creator, the rows' text, the
-// items the arrow keys walk, the tree keys, the saved state (`loom.sidebar.v1`), whether a row
-// may still be gone to, and where the keyboard focus goes when its item disappears.
+// without a DOM: the groups of the list by kind, the rows' text, the items the arrow keys walk,
+// the tree keys, the saved open choice (`loom.sidebar.v1`), whether a row may still be gone to,
+// and where the keyboard focus goes when its item disappears.
 //
 // Rows are the finder's rows (lib/find.js rowsFor): the pane's tab is where it is in this window
 // now, never its group. The Workspace (app.js) owns the DOM, the focus, the events and the show
@@ -10,17 +10,10 @@
 import * as F from './find.js';
 import { STATE_WORDS } from './share.js';
 
-export const MODES = ['kind', 'group', 'creator'];
-export const MODE_TITLES = { kind: 'Kind', group: 'Group', creator: 'Opened by' };
 export const KIND_TITLES = { shell: 'Shell', ssh: 'SSH', uart: 'UART', can: 'CAN', eth: 'ETH', doc: 'DOC' };
 /** CSS and JS share this one query: at and above it the list is docked, below it it is a peek. */
 export const WIDE_QUERY = '(min-width: 900px)';
 export const STORE_KEY = 'loom.sidebar.v1';
-/** Collapsed group keys kept per mode; past this the oldest go. */
-export const MAX_COLLAPSED = 200;
-
-const NO_GROUP = 'g0';
-const YOU = 'c0';
 
 // Own keys only: an unknown kind named like an object member ("constructor") keeps its own name.
 const kindTitle = kind => (typeof kind === 'string' && Object.hasOwn(KIND_TITLES, kind) ? KIND_TITLES[kind]
@@ -41,58 +34,43 @@ function holderOf(row) {
   return row.shared ? { short: 'shared: ' + short, long: 'shared with ' + short } : { short, long };
 }
 
-/** The key and label of the group a row falls in for a mode. */
-function groupOf(row, mode) {
-  if (mode === 'group') return row.group == null ? { key: NO_GROUP, label: 'Ungrouped' } : { key: 'g:' + row.group, label: row.group };
-  if (mode === 'creator') return row.by === 'human' ? { key: YOU, label: 'You' } : { key: 'c:' + row.by, label: row.by };
-  return { key: 'k:' + String(row.kind ?? ''), label: kindTitle(row.kind) };
-}
-
 /**
- * The list's groups for a mode: [{ key, label, rows, count }]. Each row appears exactly once.
- * Rows in a group go by tab, then place in the tab, then ID; rows in no tab come last.
- *  - kind: the known kinds present, in the finder's order (Shell, SSH, UART, CAN, ETH, DOC),
- *    then unknown kinds by name with their own label.
- *  - group: panes without a group label first ("Ungrouped", key g0, apart from a real group
- *    named "Ungrouped"), then group labels by name. Overflow tabs of a group stay in it.
- *  - creator: the user's panes first ("You"), then agent IDs by name.
+ * The list's groups by kind: [{ key, label, rows, count }]. Each row appears exactly once. The
+ * known kinds present come in the finder's order (Shell, SSH, UART, CAN, ETH, DOC), then unknown
+ * kinds by name with their own label. Rows in a group go by tab, then place in the tab, then ID;
+ * rows in no tab come last.
  */
-export function groupsFor(rows, mode = 'kind') {
+export function groupsFor(rows) {
   const sorted = F.matchRows(rows);
   const groups = new Map();
   for (const row of sorted) {
-    const { key, label } = groupOf(row, mode);
-    if (!groups.has(key)) groups.set(key, { key, label, rows: [] });
+    const key = 'k:' + String(row.kind ?? '');
+    if (!groups.has(key)) groups.set(key, { key, label: kindTitle(row.kind), rows: [] });
     groups.get(key).rows.push(row);
   }
-  const list = [...groups.values()].map(group => ({ ...group, count: group.rows.length }));
-  const byLabel = (a, b) => a.label.localeCompare(b.label) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-  if (mode === 'kind') {
-    const known = F.filterValues(sorted).kind.map(kind => 'k:' + kind);
-    const rank = group => { const at = known.indexOf(group.key); return at < 0 ? known.length : at; };
-    return list.sort((a, b) => rank(a) - rank(b) || byLabel(a, b));
-  }
-  const first = mode === 'group' ? NO_GROUP : YOU;
-  return list.sort((a, b) => (b.key === first) - (a.key === first) || byLabel(a, b));
+  const known = F.filterValues(sorted).kind.map(kind => 'k:' + kind);
+  const rank = group => { const at = known.indexOf(group.key); return at < 0 ? known.length : at; };
+  return [...groups.values()].map(group => ({ ...group, count: group.rows.length }))
+    .sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label) || (a.key < b.key ? -1 : 1));
 }
 
 /** The item key of a pane row: its ID and run, so a restarted pane is another item. */
 export const paneKey = row => `p:${row.id}:${row.run ?? ''}`;
 
 /**
- * The text of a row. `head` is line one ("#3 Boot console"); `detail` is line two: the kind
- * (except in the kind mode, where the group says it), status, input holder (You, or the agent's
- * ID, "agent free" and "agent you" for agents with those IDs; "shared" or "shared: ID" while
- * shared; none when free), "locked" while the user's lock is on, "read only" for documents and
- * "RX only" for CAN and Ethernet captures, and the tab. `label` is the accessible name and `title` the tooltip: both carry everything.
+ * The text of a row. `head` is line one ("#3 Boot console"); `detail` is line two: the status,
+ * input holder (You, or the agent's ID, "agent free" and "agent you" for agents with those IDs;
+ * "shared" or "shared: ID" while shared; none when free), "locked" while the user's lock is on,
+ * "read only" for documents and "RX only" for CAN and Ethernet captures, and the tab. `label` is
+ * the accessible name and `title` the tooltip: both carry everything, the kind too.
  */
-export function rowText(row, mode = 'kind', { show = false } = {}) {
+export function rowText(row, { show = false } = {}) {
   const kind = kindTitle(row.kind);
   const tab = row.tabLabel ?? 'no tab';
   const access = row.kind === 'doc' ? 'read only' : row.kind === 'can' || row.kind === 'eth' ? 'RX only' : null;
   const holder = holderOf(row);
   const locked = row.locked ? 'locked' : null;
-  const detail = [mode === 'kind' ? null : kind, row.status, holder?.short, locked, access, tab].filter(Boolean).join(' · ');
+  const detail = [row.status,holder?.short, locked, access, tab].filter(Boolean).join(' · ');
   const input = !holder ? 'input free' : row.shared ? `input ${holder.long}` : `input held by ${holder.long}`;
   const by = row.by === 'human' ? 'you' : row.by;
   const parts = [
@@ -193,8 +171,8 @@ export function goCheck(row, current, tabKeyOf) {
 /**
  * The item to focus when the focused item (`lost`) is gone from the list: the nearest item of
  * the same group that is still there (next first, then previous), else that group, else the
- * first item, else null (the caller focuses the mode choice). A lost group goes to the nearest
- * group still there.
+ * first item, else null (the caller focuses Find panes). A lost group goes to the nearest group
+ * still there.
  */
 export function fallbackKey(before, after, lost) {
   const present = new Set(after.map(item => item.key));
@@ -216,7 +194,7 @@ export function fallbackKey(before, after, lost) {
  * tree, and a redraw never takes it). An item still listed keeps it without being scrolled to
  * (reveal false), so the user's scroll stays even when that item is out of view; a replacement
  * (fallbackKey) is scrolled into view (reveal true). Key null: nothing left, the caller focuses
- * the mode choice.
+ * Find panes.
  */
 export function refocus(before, after, focusKey) {
   if (focusKey == null) return null;
@@ -239,56 +217,21 @@ export function toggleKey(event, { peek }) {
 
 // ---- saved state ----
 
-const emptyCollapsed = () => Object.fromEntries(MODES.map(mode => [mode, []]));
-
-/** First visit, or a value that cannot be read: open, by kind, nothing collapsed. */
-export const defaultState = () => ({ open: true, mode: 'kind', collapsed: emptyCollapsed() });
-
 /**
- * Read the saved value (the stored string, or null). Anything wrong falls back field by field:
- * a broken or foreign value never closes the list, never picks an unknown mode and never keeps
- * keys that are not strings. Each mode keeps at most MAX_COLLAPSED keys (the newest).
+ * The user's saved open choice from a Storage-like object: only a boolean `open` counts (an older
+ * Loom also saved how the list was grouped and folded). A first visit, a broken value or a store
+ * that throws (blocked, private mode) is open.
  */
-export function parseState(raw) {
-  const state = defaultState();
-  let value = null;
-  try { value = typeof raw === 'string' ? JSON.parse(raw) : null; } catch { value = null; }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return state;
-  if (typeof value.open === 'boolean') state.open = value.open;
-  if (MODES.includes(value.mode)) state.mode = value.mode;
-  const saved = value.collapsed && typeof value.collapsed === 'object' && !Array.isArray(value.collapsed) ? value.collapsed : {};
-  for (const mode of MODES) {
-    const keys = Array.isArray(saved[mode]) ? saved[mode].filter(key => typeof key === 'string' && key.length <= 512) : [];
-    state.collapsed[mode] = [...new Set(keys)].slice(-MAX_COLLAPSED);
-  }
-  return state;
+export function loadOpen(storage) {
+  try {
+    const open = JSON.parse(storage.getItem(STORE_KEY))?.open;
+    return typeof open === 'boolean' ? open : true;
+  } catch { return true; }
 }
 
-/** The stored string: the user's open choice, mode and collapsed keys only (never a peek or focus). */
-export function serializeState(state) {
-  const collapsed = emptyCollapsed();
-  for (const mode of MODES) collapsed[mode] = [...(state.collapsed?.[mode] ?? [])].slice(-MAX_COLLAPSED);
-  return JSON.stringify({ open: !!state.open, mode: MODES.includes(state.mode) ? state.mode : 'kind', collapsed });
-}
-
-/** Read from a Storage-like object; a store that throws (blocked, private mode) gives the default. */
-export function loadState(storage) {
-  try { return parseState(storage?.getItem(STORE_KEY) ?? null); } catch { return defaultState(); }
-}
-
-/** Write to a Storage-like object. Returns false when the store refuses; the list keeps working. */
-export function saveState(storage, state) {
-  try { storage.setItem(STORE_KEY, serializeState(state)); return true; } catch { return false; }
-}
-
-/**
- * Collapse or expand a group in one mode. The other modes keep their keys, also those of groups
- * not listed now. A key collapsed again moves to the newest place; past MAX_COLLAPSED the oldest go.
- */
-export function setCollapsed(state, mode, key, on) {
-  const keys = (state.collapsed?.[mode] ?? []).filter(each => each !== key);
-  if (on) keys.push(key);
-  return { ...state, collapsed: { ...emptyCollapsed(), ...state.collapsed, [mode]: keys.slice(-MAX_COLLAPSED) } };
+/** Save the open choice. Returns false when the store refuses; the list keeps working. */
+export function saveOpen(storage, open) {
+  try { storage.setItem(STORE_KEY, JSON.stringify({ open: !!open })); return true; } catch { return false; }
 }
 
 // ---- docked or peek ----

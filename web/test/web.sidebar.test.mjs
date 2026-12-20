@@ -1,5 +1,5 @@
-// The pane list beside the workspace (lib/sidebar.js): groups by kind, group and creator, row
-// text, tree keys and focus, saved state, the go check and the focus fallback. Plus structure
+// The pane list beside the workspace (lib/sidebar.js): groups by kind, row text, tree keys and
+// focus, the saved open choice, the go check and the focus fallback. Plus structure
 // checks of index.html, style.css and app.js that back up the browser checks.
 
 import assert from 'node:assert/strict';
@@ -10,6 +10,7 @@ import * as F from '../lib/find.js';
 import * as L from '../lib/layout.js';
 import * as S from '../lib/sidebar.js';
 import * as T from '../lib/tabs.js';
+import { pane as record, windowHarness } from './support.mjs';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const tree = ids => ids.reduce((built, id) => L.split(built, L.ids(built).at(-1), id, 'right'), null);
@@ -39,7 +40,7 @@ const rows = F.rowsFor(infos, tabs);
 const shape = groups => groups.map(group => [group.key, group.label, group.count, group.rows.map(row => row.id)]);
 
 test('by kind: the six kinds present in the finder order, unknown kinds last, rows by tab, place, then ID', () => {
-  assert.deepEqual(shape(S.groupsFor(rows, 'kind')), [
+  assert.deepEqual(shape(S.groupsFor(rows)), [
     ['k:shell', 'Shell', 5, [1, 2, 10, 8, 12]],
     ['k:ssh', 'SSH', 1, [7]],
     ['k:uart', 'UART', 2, [3, 4]],
@@ -48,52 +49,22 @@ test('by kind: the six kinds present in the finder order, unknown kinds last, ro
     ['k:doc', 'DOC', 1, [9]],
     ['k:gpib', 'gpib', 1, [11]],
   ]);
-  assert.deepEqual(shape(S.groupsFor(rows)), shape(S.groupsFor(rows, 'kind')), 'kind is the default');
   // Two unknown kinds go by name, after every known one; a missing kind still has a label.
   const odd = F.rowsFor([human(20, { kind: 'zz' }), human(21, { kind: 'aa' }), human(22, { kind: undefined }), human(23, { kind: 'shell' })], []);
-  assert.deepEqual(shape(S.groupsFor(odd, 'kind')), [['k:shell', 'Shell', 1, [23]], ['k:aa', 'aa', 1, [21]], ['k:', 'unknown', 1, [22]], ['k:zz', 'zz', 1, [20]]]);
+  assert.deepEqual(shape(S.groupsFor(odd)), [['k:shell', 'Shell', 1, [23]], ['k:aa', 'aa', 1, [21]], ['k:', 'unknown', 1, [22]], ['k:zz', 'zz', 1, [20]]]);
 });
 
-test('by group: no group first, a real "Ungrouped" group apart from it, overflow tabs and moved panes stay in their group', () => {
-  const groups = S.groupsFor(rows, 'group');
-  assert.deepEqual(shape(groups), [
-    ['g0', 'Ungrouped', 3, [1, 11, 12]],
-    ['g:bench rig', 'bench rig', 1, [8]],
-    ['g:diag', 'diag', 2, [5, 6]],
-    ['g:fw', 'fw', 5, [7, 2, 3, 4, 9]],
-    ['g:Ungrouped', 'Ungrouped', 1, [10]],
-  ]);
-  const fw = groups.find(group => group.key === 'g:fw');
-  // Pane 7 is in group fw but its row says Main; panes 4 and 9 say fw · 2.
-  assert.deepEqual(fw.rows.map(row => row.tabLabel), ['Main', 'fw', 'fw', 'fw · 2', 'fw · 2']);
-  assert.equal(S.rowText(fw.rows[0], 'group').detail, 'SSH · error · Main');
-  assert.equal(S.rowText(fw.rows[3], 'group').detail, 'UART · running · fw · 2');
+test('every pane appears exactly once, and the counts add up', () => {
+  const groups = S.groupsFor(rows);
+  assert.deepEqual(groups.flatMap(group => group.rows.map(row => row.id)).sort((a, b) => a - b), infos.map(info => info.id));
+  assert.ok(groups.every(group => group.count === group.rows.length && group.count > 0), 'no empty group');
+  assert.equal(new Set(groups.map(group => group.key)).size, groups.length, 'keys are unique');
+  assert.deepEqual(S.groupsFor([]), []);
 });
 
-test('by creator: You first, then agent IDs by name; the legacy agent has its own group', () => {
-  assert.deepEqual(shape(S.groupsFor(rows, 'creator')), [
-    ['c0', 'You', 3, [1, 11, 12]],
-    ['c:agent', 'agent', 1, [8]],
-    ['c:alice', 'alice', 4, [2, 3, 4, 9]],
-    ['c:bob', 'bob', 3, [7, 5, 6]],
-    ['c:carol', 'carol', 1, [10]],
-  ]);
-});
-
-test('every pane appears exactly once in every mode, and the counts add up', () => {
-  for (const mode of S.MODES) {
-    const groups = S.groupsFor(rows, mode);
-    const listed = groups.flatMap(group => group.rows.map(row => row.id)).sort((a, b) => a - b);
-    assert.deepEqual(listed, infos.map(info => info.id), mode);
-    assert.ok(groups.every(group => group.count === group.rows.length && group.count > 0), mode + ': no empty group');
-    assert.equal(new Set(groups.map(group => group.key)).size, groups.length, mode + ': keys are unique');
-  }
-  assert.deepEqual(S.groupsFor([], 'kind'), []);
-});
-
-test('two-line rows: no kind on line two inside a kind group; holder, read only, RX only, tab and no tab', () => {
+test('two-line rows: the group says the kind, line two does not; holder, read only, RX only, tab and no tab', () => {
   const byId = Object.fromEntries(rows.map(row => [row.id, row]));
-  const text = (id, mode = 'kind', extra) => S.rowText(byId[id], mode, extra);
+  const text = (id, extra) => S.rowText(byId[id], extra);
   assert.deepEqual([text(3).head, text(3).detail], ['#3 Boot console', 'running · fw']);
   assert.equal(text(1).detail, 'running · You · Main');
   assert.equal(text(2).detail, 'running · alice · fw', 'an agent holding input');
@@ -103,12 +74,9 @@ test('two-line rows: no kind on line two inside a kind group; holder, read only,
   assert.equal(text(5).detail, 'exited · RX only · diag');
   assert.equal(text(12).detail, 'starting · no tab');
   assert.equal(text(11).detail, 'running · Main');
-  // Other modes put the kind first.
-  assert.equal(text(3, 'group').detail, 'UART · running · fw');
-  assert.equal(text(9, 'creator').detail, 'DOC · running · read only · fw · 2');
-  assert.equal(text(11, 'creator').detail, 'gpib · running · Main');
+  assert.equal(text(7).detail, 'error · Main', 'where it is now, not its group');
   // The accessible name and tooltip carry everything, show requests included.
-  const label = text(3, 'kind', { show: true }).label;
+  const label = text(3, { show: true }).label;
   for (const part of ['Pane 3', 'Boot console', 'UART', 'running', 'input free', 'tab fw', 'group “fw”', 'opened by alice', 'asked you to look']) {
     assert.ok(label.includes(part), part);
   }
@@ -121,7 +89,7 @@ test('two-line rows: no kind on line two inside a kind group; holder, read only,
 });
 
 test('visible items: groups and the rows of expanded groups; collapsed rows are skipped', () => {
-  const groups = S.groupsFor(rows, 'kind');
+  const groups = S.groupsFor(rows);
   const all = S.visibleItems(groups);
   assert.equal(all.length, groups.length + rows.length);
   assert.deepEqual(all.slice(0, 3).map(item => item.key), ['k:shell', 'p:1:r-1', 'p:2:r-2']);
@@ -161,7 +129,7 @@ test('tree keys: arrows, Home/End, expand, collapse, child, parent, Enter and Sp
 });
 
 test('moves stop at the ends; child and parent stay put where there is none', () => {
-  const items = S.visibleItems(S.groupsFor(rows, 'kind'), new Set(['k:ssh']));
+  const items = S.visibleItems(S.groupsFor(rows), new Set(['k:ssh']));
   const at = key => items.findIndex(item => item.key === key);
   assert.equal(S.moveIndex(items, 0, 'previous'), 0);
   assert.equal(S.moveIndex(items, items.length - 1, 'next'), items.length - 1);
@@ -175,7 +143,7 @@ test('moves stop at the ends; child and parent stay put where there is none', ()
 });
 
 test('the keyboard enters at the current pane, its collapsed group, or the first item', () => {
-  const groups = S.groupsFor(rows, 'kind');
+  const groups = S.groupsFor(rows);
   assert.equal(S.startKey(groups, new Set(), 4), 'p:4:r-4');
   assert.equal(S.startKey(groups, new Set(['k:uart']), 4), 'k:uart');
   assert.equal(S.startKey(groups, new Set(), null), 'k:shell');
@@ -203,19 +171,19 @@ test('go check: a closed pane, another run and a pane in no tab move nowhere; on
 });
 
 test('focus fallback: nearest row of the same group, then the group, then the first item, then nothing', () => {
-  const groups = S.groupsFor(rows, 'kind');
+  const groups = S.groupsFor(rows);
   const before = S.visibleItems(groups);
-  const without = (...ids) => S.visibleItems(S.groupsFor(rows.filter(row => !ids.includes(row.id)), 'kind'));
+  const without = (...ids) => S.visibleItems(S.groupsFor(rows.filter(row => !ids.includes(row.id))));
   assert.equal(S.fallbackKey(before, before, 'p:2:r-2'), 'p:2:r-2', 'still there');
   assert.equal(S.fallbackKey(before, without(2), 'p:2:r-2'), 'p:10:r-10', 'the next row of the group');
   assert.equal(S.fallbackKey(before, without(12), 'p:12:r-12'), 'p:8:r-8', 'the last row: the previous one');
   assert.equal(S.fallbackKey(before, without(3, 4), 'p:3:r-3'), 'k:shell', 'its group went with it: the first item');
   assert.equal(S.fallbackKey(before, without(7), 'p:7:r-7'), 'k:shell', 'the only row of a group');
   // The row went but its collapsed group is still there.
-  const folded = S.visibleItems(S.groupsFor(rows.filter(row => row.id !== 4), 'kind'), new Set(['k:uart']));
+  const folded = S.visibleItems(S.groupsFor(rows.filter(row => row.id !== 4)), new Set(['k:uart']));
   assert.equal(S.fallbackKey(before, folded, 'p:4:r-4'), 'k:uart', 'the nearer row is hidden: its group');
   // A restarted pane is another item.
-  const restarted = S.visibleItems(S.groupsFor(F.rowsFor(infos.map(info => info.id === 3 ? { ...info, run: 'r-new' } : info), tabs), 'kind'));
+  const restarted = S.visibleItems(S.groupsFor(F.rowsFor(infos.map(info => info.id === 3 ? { ...info, run: 'r-new' } : info), tabs)));
   assert.equal(S.fallbackKey(before, restarted, 'p:3:r-3'), 'p:4:r-4');
   assert.equal(S.fallbackKey(before, [], 'p:3:r-3'), null, 'an empty list');
   assert.equal(S.fallbackKey([], before, 'p:404:x'), 'k:shell', 'unknown: the first item');
@@ -225,53 +193,32 @@ test('focus fallback: nearest row of the same group, then the group, then the fi
 
 // ---- saved state ----
 
-test('saved state round-trips; broken, foreign or partial values fall back field by field', () => {
-  const state = S.setCollapsed(S.setCollapsed({ ...S.defaultState(), open: false, mode: 'group' }, 'group', 'g:fw', true), 'kind', 'k:uart', true);
-  assert.deepEqual(S.parseState(S.serializeState(state)), state);
-  assert.deepEqual(S.parseState(null), S.defaultState());
-  assert.deepEqual(S.defaultState(), { open: true, mode: 'kind', collapsed: { kind: [], group: [], creator: [] } });
-  for (const raw of ['{', 'null', '[]', '"x"', '42', 'true', '{"open":"yes","mode":"tab","collapsed":[1]}']) {
-    assert.deepEqual(S.parseState(raw), S.defaultState(), raw);
+const storeOf = raw => {
+  const memory = new Map(raw === undefined ? [] : [['loom.sidebar.v1', raw]]);
+  return { memory, getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value) };
+};
+
+test('only the open choice is saved and read; an older Loom\'s value keeps its open; anything broken is open', () => {
+  for (const open of [true, false]) {
+    const store = storeOf();
+    assert.equal(S.saveOpen(store, open), true);
+    assert.deepEqual([...store.memory], [['loom.sidebar.v1', JSON.stringify({ open })]]);
+    assert.equal(S.loadOpen(store), open);
+    const old = JSON.stringify({ open, mode: 'creator', collapsed: { kind: ['k:uart'], group: 'g:fw', creator: ['c0'] } });
+    assert.equal(S.loadOpen(storeOf(old)), open, 'the older grouping and folds are ignored');
   }
-  assert.deepEqual(S.parseState('{"open":false,"mode":"bogus"}'), { ...S.defaultState(), open: false });
-  assert.deepEqual(S.parseState('{"mode":"creator","collapsed":{"kind":["k:uart",3,null,"k:uart"],"group":"g:fw"}}').collapsed,
-    { kind: ['k:uart'], group: [], creator: [] }, 'non-strings and duplicates dropped, a non-array ignored');
-  // Only the user's choices are stored: never a peek or a focus.
-  const stored = JSON.parse(S.serializeState({ ...state, peek: true, focus: 'p:1:r-1', query: 'x' }));
-  assert.deepEqual(Object.keys(stored).sort(), ['collapsed', 'mode', 'open']);
+  assert.equal(S.loadOpen(storeOf('{"open":false,"mode":7,"collapsed":[1]}')), false, 'whatever their shape');
+  for (const raw of [undefined, '{', 'null', '[]', '"x"', '42', 'true', '{"open":"yes"}', '{"mode":"creator"}']) {
+    assert.equal(S.loadOpen(storeOf(raw)), true, raw);
+  }
 });
 
-test('a blocked store: reading gives the default, writing says no, nothing throws', () => {
+test('a blocked store: reading gives open, writing says no, nothing throws', () => {
   const blocked = { getItem() { throw new Error('SecurityError'); }, setItem() { throw new Error('QuotaExceededError'); } };
-  assert.deepEqual(S.loadState(blocked), S.defaultState());
-  assert.equal(S.saveState(blocked, S.defaultState()), false);
-  assert.deepEqual(S.loadState(undefined), S.defaultState());
-  const memory = new Map();
-  const store = { getItem: key => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value) };
-  assert.equal(S.saveState(store, { ...S.defaultState(), mode: 'creator' }), true);
-  assert.equal(memory.has('loom.sidebar.v1'), true);
-  assert.equal(S.loadState(store).mode, 'creator');
-});
-
-test('collapsing in one mode keeps the other modes\' keys; each mode keeps at most 200, the oldest go first', () => {
-  let state = S.defaultState();
-  state = S.setCollapsed(state, 'kind', 'k:uart', true);
-  state = S.setCollapsed(state, 'group', 'g:gone-group', true);
-  state = { ...state, mode: 'creator' };
-  state = S.setCollapsed(state, 'creator', 'c:alice', true);
-  assert.deepEqual(state.collapsed, { kind: ['k:uart'], group: ['g:gone-group'], creator: ['c:alice'] }, 'switching mode or a group not listed now keeps keys');
-  state = S.setCollapsed(state, 'kind', 'k:uart', false);
-  assert.deepEqual(state.collapsed.kind, []);
-  for (let i = 0; i < 205; i++) state = S.setCollapsed(state, 'group', 'g:' + i, true);
-  assert.equal(state.collapsed.group.length, S.MAX_COLLAPSED);
-  assert.equal(S.MAX_COLLAPSED, 200);
-  assert.deepEqual(state.collapsed.group.slice(0, 2), ['g:5', 'g:6'], 'the oldest went');
-  assert.equal(state.collapsed.group.at(-1), 'g:204');
-  state = S.setCollapsed(state, 'group', 'g:5', true);
-  assert.equal(state.collapsed.group.at(-1), 'g:5', 'collapsed again: the newest');
-  assert.equal(state.collapsed.group.length, 200);
-  const big = JSON.stringify({ collapsed: { creator: Array.from({ length: 300 }, (_, i) => 'c:' + i) } });
-  assert.deepEqual(S.parseState(big).collapsed.creator.slice(0, 1), ['c:100'], 'a stored list past the cap keeps its newest 200');
+  for (const store of [blocked, undefined, null]) {
+    assert.equal(S.loadOpen(store), true);
+    assert.equal(S.saveOpen(store, false), false);
+  }
 });
 
 test('wide, narrow, wide: the user\'s open choice is kept, a peek is never saved and goes at the boundary', () => {
@@ -281,7 +228,6 @@ test('wide, narrow, wide: the user\'s open choice is kept, a peek is never saved
   view = S.toggled(view, false);
   assert.deepEqual(view, { open: true, peek: true }, 'the toggle in a narrow window peeks; open is untouched');
   assert.equal(S.shown(view, false), true);
-  assert.equal(JSON.parse(S.serializeState({ ...S.defaultState(), ...view })).peek, undefined, 'peek not stored');
   view = S.widthChanged(view);
   assert.deepEqual(view, { open: true, peek: false });
   assert.equal(S.shown(view, true), true, 'wide again: the saved open');
@@ -302,7 +248,7 @@ test('fix 1.1: agents named "free" and "you" hold the input as agents; only the 
     human(33, { kind: 'shell', name: 'd' }),
     agent(34, { kind: 'shell', name: 'e', owner: 'agent', ownerAgent: 'side-check' }),
   ], [tab(null, 1, [30, 31, 32, 33, 34])]);
-  const text = Object.fromEntries(held.map(row => [row.id, S.rowText(row, 'kind')]));
+  const text = Object.fromEntries(held.map(row => [row.id, S.rowText(row)]));
   assert.equal(text[30].detail, 'running · agent free · Main');
   assert.match(text[30].label, /input held by agent free/);
   assert.doesNotMatch(text[30].label, /input free/);
@@ -323,11 +269,8 @@ test('fix 1.1: agents named "free" and "you" hold the input as agents; only the 
 test('fix 1.2: unknown kinds, even ones named like object members, are grouped last under their own name', () => {
   const odd = ['constructor', 'gpib', 'toString', '__proto__', 'hasOwnProperty', 'valueOf'];
   const mixed = F.rowsFor([human(40, { kind: 'shell' }), ...odd.map((kind, at) => human(41 + at, { kind })), human(50, { kind: 'doc' })], []);
-  for (const mode of S.MODES) {
-    const groups = S.groupsFor(mixed, mode);
-    assert.equal(groups.reduce((sum, group) => sum + group.count, 0), mixed.length, mode);
-  }
-  const groups = S.groupsFor(mixed, 'kind');
+  const groups = S.groupsFor(mixed);
+  assert.equal(groups.reduce((sum, group) => sum + group.count, 0), mixed.length);
   assert.deepEqual(groups.slice(0, 2).map(group => [group.key, group.label]), [['k:shell', 'Shell'], ['k:doc', 'DOC']]);
   const unknown = groups.slice(2);
   assert.deepEqual(unknown.map(group => group.label).sort(), [...odd].sort(), 'each under its own name');
@@ -337,17 +280,17 @@ test('fix 1.2: unknown kinds, even ones named like object members, are grouped l
   }
   for (let at = 1; at < unknown.length; at++) assert.ok(unknown[at - 1].label.localeCompare(unknown[at].label) < 0, 'by name');
   for (const row of mixed) {
-    const text = S.rowText(row, 'group');
-    assert.equal(text.detail.split(' · ')[0], row.kind === 'shell' ? 'Shell' : row.kind === 'doc' ? 'DOC' : row.kind, `#${row.id}`);
+    const kind = row.kind === 'shell' ? 'Shell' : row.kind === 'doc' ? 'DOC' : row.kind;
+    assert.equal(S.rowText(row).title.split('\n')[1].split(' · ')[0], kind, `#${row.id}`);
   }
 });
 
 test('fix 1.3: a redraw keeps a focused item that is still listed without revealing it; a replacement is revealed', () => {
-  const before = S.visibleItems(S.groupsFor(rows, 'kind'), new Set());
+  const before = S.visibleItems(S.groupsFor(rows), new Set());
   const rowKey = id => S.paneKey(rows.find(row => row.id === id));
   assert.deepEqual(S.refocus(before, before, rowKey(2)), { key: rowKey(2), reveal: false }, 'still there: focus kept, scroll left alone');
   assert.deepEqual(S.refocus(before, before, 'k:can'), { key: 'k:can', reveal: false });
-  const after = S.visibleItems(S.groupsFor(rows.filter(row => row.id !== 2), 'kind'), new Set());
+  const after = S.visibleItems(S.groupsFor(rows.filter(row => row.id !== 2)), new Set());
   assert.deepEqual(S.refocus(before, after, rowKey(2)), { key: S.fallbackKey(before, after, rowKey(2)), reveal: true }, 'gone: the replacement is shown');
   assert.equal(S.refocus(before, [], rowKey(2)).key, null);
   assert.equal(S.refocus(before, before, null), null, 'focus was not in the tree');
@@ -382,8 +325,8 @@ test('structure: the Panes toggle comes first; the list and the layout sit side 
   assert.match(html, /<button id="find"[^>]*>Find<\/button>/, 'the finder button reads Find');
   const work = html.slice(html.indexOf('<div class="work">'), html.indexOf('</main>'));
   assert.ok(work.indexOf('<aside id="sidebar"') >= 0 && work.indexOf('<aside id="sidebar"') < work.indexOf('<main id="layout"'));
-  assert.match(work, /<ul id="side-tree" class="side-tree" role="tree"/);
-  assert.match(work, /<select id="side-mode"[^>]*aria-label="Group panes by"/);
+  assert.match(work, /<ul id="side-tree" class="side-tree" role="tree" aria-label="Panes by kind"/);
+  assert.doesNotMatch(work, /<select/, 'one view only');
   assert.match(work, /<button id="side-find"[^>]*>Find panes<\/button>/);
   assert.match(work, /<button id="side-hide"[^>]*aria-controls="sidebar"[^>]*aria-label="Hide the pane list"[^>]*>«<\/button>/, 'the list head has its own hide button');
   assert.match(read('../app.js'), /els\.hide\.addEventListener\('click', \(\) => \{ if \(this\.sideShown\(\)\) this\.toggleSidebar\(\); \}\)/);
@@ -394,6 +337,35 @@ test('structure: the Panes toggle comes first; the list and the layout sit side 
   assert.match(css, /\.side-tree \{[^}]*scrollbar-width: thin/);
   assert.match(css, /\.layout \{[^}]*min-width: 0/);
   assert.doesNotMatch(css.match(/\.sidebar \{[^}]*\}/)?.[0] ?? '', /transition/);
-  const app = read('../app.js');
-  assert.match(app, /overlayOpen\(\) \{\n\s+if \(this\.finder \|\| this\.menu \|\| this\.side\.peek\) return true;/, 'a peek is busy; the docked list is not');
+});
+
+// ---- in the window ----
+
+test('folds are this page\'s only: they stay through listings, docking and a peek, and are never saved', async t => {
+  const h = await windowHarness(t, [record(), record({ id: 4, run: 'run-4', kind: 'uart' })]);
+  const saved = () => h.win.localStorage.getItem('loom.sidebar.v1');
+  assert.equal(h.ws.side.open, true, 'a first visit');
+  h.ws.toggleGroup('k:uart');
+  await h.relist({ id: 4, name: 'boot log' });
+  assert.deepEqual([[...h.ws.side.collapsed], saved()], [['k:uart'], null]);
+  h.ws.toggleSidebar();
+  assert.equal(saved(), '{"open":false}');
+  h.ws.sideWidth(false);
+  h.ws.goToSidebar();
+  assert.equal(h.ws.side.peek, true);
+  assert.deepEqual(h.ws.side.items.map(item => item.key), ['k:shell', 'p:3:run-3', 'k:uart']);
+  h.ws.sideWidth(true);
+  h.ws.toggleSidebar();
+  assert.deepEqual([[...h.ws.side.collapsed], saved()], [['k:uart'], '{"open":true}']);
+});
+
+test('a list with no rows left puts the focus on Find panes; an empty tree never takes it from elsewhere', async t => {
+  const h = await windowHarness(t, [record()]);
+  h.ws.goToSidebar();
+  assert.equal(h.doc.activeElement.dataset.key, 'p:3:run-3');
+  await h.relist(() => []);
+  assert.equal(h.doc.activeElement.id, 'side-find');
+  h.doc.querySelector('#find').focus();
+  h.ws.renderSidebar({ force: true });
+  assert.equal(h.doc.activeElement.id, 'find');
 });

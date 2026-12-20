@@ -1,45 +1,10 @@
 // What this window does when an agent asks the user to look at a pane (`loom show ID`, the
 // pane's `reveal: {seq, by, at}`). Pure helpers, so every rule is tested without a DOM.
 //
-// A request this window sees for the first time either switches to the pane's tab and
-// highlights the pane, or leaves a notice that stays until dismissed and a badge on the tab.
-// It switches only when the user is not busy (decideReveal); everything else notifies. The
-// first successful listing after a page load is a baseline: requests made before it are never
-// replayed.
-
-export const IDLE_MS = 3000;
-export const SWITCH_GAP_MS = 5000;
-
-/**
- * 'ignore', 'notify' or 'switch' for one request. All of these must hold to switch:
- *  1. it is new to this window (`baseline` false, `isNew` true) and the newest of this poll
- *     (`latest`; older ones of the same poll notify), for a pane still listed (`paneLive`);
- *  2. the user holds no pane's input (`humanHolds` false);
- *  3. no form field has focus (`typing` false, see isTypingTarget);
- *  4. no palette, dialog, menu or name editor is open (`overlay`) and no IME composition runs;
- *  5. the active tab is not an unused draft tab, which leaving would remove (`draftTab`);
- *  6. the last key or pointer input was IDLE_MS ago or longer (`lastInputAt`);
- *  7. this window last switched on its own SWITCH_GAP_MS ago or longer (`lastSwitchAt`).
- */
-export function decideReveal(state) {
-  if (state.baseline || !state.isNew || !state.paneLive) return 'ignore';
-  if (!state.latest) return 'notify';
-  if (state.humanHolds || state.typing || state.overlay || state.composing || state.draftTab) return 'notify';
-  if (state.now - state.lastInputAt < IDLE_MS) return 'notify';
-  if (state.now - state.lastSwitchAt < SWITCH_GAP_MS) return 'notify';
-  return 'switch';
-}
-
-/**
- * Whether keys typed now go to a form field: input, textarea, select or contenteditable. The
- * xterm helper textarea is not one: without an input lease its keys never reach the pane.
- */
-export function isTypingTarget(element) {
-  if (!element) return false;
-  if (element.classList?.contains?.('xterm-helper-textarea')) return false;
-  if (element.isContentEditable) return true;
-  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(String(element.tagName ?? '').toUpperCase());
-}
+// A request this window sees for the first time leaves a notice that stays until dismissed or
+// used and a badge on the pane's tab and row. The window never switches tabs or moves the focus
+// by itself; the notice's Show button does. The first successful listing after a page load is a
+// baseline: requests made before it are never replayed.
 
 const requestOf = pane => {
   const reveal = pane?.reveal;
@@ -49,25 +14,20 @@ const requestOf = pane => {
 
 /**
  * One poll's requests. `panes` are the panes this window lists; `seen` (id → "run:seq") is what
- * it saw before, and a new map is returned with panes that went away forgotten. `context` has
- * `baseline` and the busy signals of decideReveal. Returns { actions, seen }: the requests new to
- * this window, newest first, each with its action.
+ * it saw before, and a new map is returned with panes that went away forgotten. Returns
+ * { requests, seen }: the requests new to this window, oldest first; none on the `baseline`.
  */
-export function planReveals(panes, { seen, baseline, ...context }) {
+export function planReveals(panes, { seen, baseline }) {
   const next = new Map();
-  const fresh = [];
+  const requests = [];
   for (const pane of panes) {
     const request = requestOf(pane);
     if (!request) continue;
     const key = `${request.run}:${request.seq}`;
-    if (seen.get(request.id) !== key) fresh.push(request);
+    if (!baseline && seen.get(request.id) !== key) requests.push(request);
     next.set(request.id, key);
   }
-  fresh.sort((a, b) => b.seq - a.seq);
-  const actions = fresh
-    .map((request, at) => ({ ...request, action: decideReveal({ ...context, baseline, isNew: true, paneLive: true, latest: at === 0 }) }))
-    .filter(request => request.action !== 'ignore');
-  return { actions, seen: next };
+  return { requests: requests.sort((a, b) => a.seq - b.seq), seen: next };
 }
 
 /** One show notice per request: pane, run and seq. */
@@ -78,21 +38,19 @@ export const badgeKey = request => `${request.id}:${request.run}`;
 
 /**
  * One poll's show notices and badges. `state` is { list, badges }: the open notices, oldest
- * first, and a Map badgeKey → { id, run }. Every request that only notifies badges its pane
- * run, whichever tab it is in, the active one included; a switch badges none. Notices are
- * added oldest seq first, so past `max` the oldest fold, also within one poll; a folded
- * request keeps its badge. Then badges whose pane closed or now runs another run go, and a
- * new run's badge stays. Returns { list, badges, added, dropped, closed }: `added` are the new
+ * first, and a Map badgeKey → { id, run }. Every request badges its pane run, whichever tab it
+ * is in, the active one included. Past `max` notices the oldest fold, also within one poll; a
+ * folded request keeps its badge. Then badges whose pane closed or now runs another run go, and
+ * a new run's badge stays. Returns { list, badges, added, dropped, closed }: `added` are the new
  * notices to show, `dropped` the shown ones to fold, `closed` the open notices that can no
  * longer move anywhere.
  */
-export function pollShows(state, actions, current, max) {
+export function pollShows(state, requests, current, max) {
   const badges = new Map(state.badges);
   let list = state.list;
   const fresh = [];
   const folded = [];
-  const asked = actions.filter(entry => entry.action === 'notify').sort((a, b) => a.seq - b.seq);
-  for (const request of asked) {
+  for (const request of requests) {
     badges.set(badgeKey(request), { id: request.id, run: request.run });
     const next = addShowNotice(list, request, max);
     if (next.list === list) continue;

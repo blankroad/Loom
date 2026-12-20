@@ -48,14 +48,14 @@ export function splitPath(path, fileName = null) {
 /** Who opened the document: the agent, or the user. */
 export function openedBy(info) {
   const agent = creatorName(info);
-  return agent ? `에이전트 ${agent}` : '사용자가 연 문서';
+  return agent ? `Agent ${agent}` : 'Opened by you';
 }
 
-const KEEP = { missing: '파일 없음', unreadable: '읽기 실패', too_large: '1 MiB 초과' };
+const KEEP = { missing: 'File missing', unreadable: 'File unreadable', too_large: 'File over 1 MiB' };
 const CLEAR = {
-  not_file: '일반 파일이 아님 (폴더 등) — 본문을 비웠습니다',
-  type: '문서 형식이 아님 (확장자나 형식이 바뀜) — 본문을 비웠습니다',
-  denied: '허용된 폴더(LOOM_DOC_ROOT) 밖 — 본문을 비웠습니다',
+  not_file: 'Not a regular file (a folder, for example) — content cleared',
+  type: 'Not a document (its extension or format changed) — content cleared',
+  denied: 'Outside the allowed folder (LOOM_DOC_ROOT) — content cleared',
 };
 
 /**
@@ -63,14 +63,14 @@ const CLEAR = {
  * level: 'ok', 'busy' (reading), 'warn' (the last content, kept), 'bad' (cleared).
  */
 export function stateText(snapshot) {
-  if (!snapshot || snapshot.state === 'loading') return { text: '읽는 중', level: 'busy' };
+  if (!snapshot || snapshot.state === 'loading') return { text: 'Reading', level: 'busy' };
   const { state, stale, readAt } = snapshot;
-  if (state === 'ok') return { text: `${clock(readAt)} 갱신`, level: 'ok' };
+  if (state === 'ok') return { text: `Updated ${clock(readAt)}`, level: 'ok' };
   if (Object.hasOwn(KEEP, state)) {
-    return stale && readAt != null ? { text: `${KEEP[state]} — ${clock(readAt)}에 읽은 내용`, level: 'warn' } : { text: KEEP[state], level: 'bad' };
+    return stale && readAt != null ? { text: `${KEEP[state]} — showing content read at ${clock(readAt)}`, level: 'warn' } : { text: KEEP[state], level: 'bad' };
   }
   if (Object.hasOwn(CLEAR, state)) return { text: CLEAR[state], level: 'bad' };
-  return { text: `상태 ${visible(state)}`, level: 'bad' };
+  return { text: `State ${visible(state)}`, level: 'bad' };
 }
 
 /**
@@ -164,7 +164,7 @@ export class DocView {
 
   buildDom() {
     const parts = {
-      label: this.make('span', 'doc-label', '문서'),
+      label: this.make('span', 'doc-label', 'Document'),
       by: this.make('span', 'doc-by'),
       path: this.make('span', 'doc-path'),
       dir: this.make('span', 'doc-dir'),

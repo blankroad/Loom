@@ -131,7 +131,7 @@ test('Shift and a secondary click, and fields being edited, keep the browser\'s 
   question.querySelector('button').focus();
   assert.equal(h.key('ContextMenu').defaultPrevented, false);
   h.pane(3).cancelRelease();
-  for (const id of ['find-query', 'kind', 'side-mode']) assert.equal(h.doc.querySelector('#' + id).rightClick().defaultPrevented, false, id);
+  for (const id of ['find-query', 'kind']) assert.equal(h.doc.querySelector('#' + id).rightClick().defaultPrevented, false, id);
   assert.equal(body(h, 6).rightClick(5, 5, { shiftKey: true }).defaultPrevented, false, 'a capture too');
   assert.equal(h.menus().length, 0);
 });
@@ -191,11 +191,10 @@ test('one menu at a time; a closed pane, another tab, a hidden or signed-out win
   assert.equal(count(), before);
 });
 
-test('a menu counts as busy for show requests, and no workspace shortcut runs behind it', async t => {
+test('an open menu has the keyboard: no workspace shortcut runs behind it', async t => {
   const h = await windowHarness(t, [pane(), agentPane(5, { group: 'lab' })]);
-  assert.equal(h.ws.overlayOpen(), false);
   tabButton(h, 'Main').rightClick();
-  assert.equal(h.ws.overlayOpen(), true);
+  assert.ok(h.menu().contains(h.doc.activeElement));
   for (const [key, code] of [['Enter', 'Enter'], ['X', 'KeyX'], ['L', 'KeyL'], ['F', 'KeyF'], ['B', 'KeyB'], ['}', 'BracketRight']]) {
     const event = h.key(key, { code, ctrlKey: true, shiftKey: true });
     assert.equal(event.defaultPrevented, true, key + ': nor the browser\'s');
@@ -753,17 +752,19 @@ test('list: a stale row opens no menu and says so; a group folds to the state sh
   h.key('ContextMenu');
   h.ws.toggleGroup('k:shell', true); // folded meanwhile
   choose(h, 'collapse');
-  assert.ok(h.ws.side.collapsedSet.has('k:shell'));
+  assert.ok(h.ws.side.collapsed.has('k:shell'));
   assert.equal(h.doc.activeElement.dataset.key, 'k:shell');
   h.key('F10', { shiftKey: true });
   assert.deepEqual(h.labels(), ['Expand group']);
   choose(h, 'expand');
-  assert.ok(!h.ws.side.collapsedSet.has('k:shell'));
+  assert.ok(!h.ws.side.collapsed.has('k:shell'));
+  // The group's last pane closed behind its menu: nothing is folded.
+  await h.relist(records => [...records, pane({ id: 8, run: 'run-8', kind: 'uart' })]);
+  groupNode(h, 'k:uart').focus();
   h.key('ContextMenu');
-  h.ws.side.mode = 'creator';
-  h.ws.renderSidebar();
-  choose(h, 'collapse');
-  assert.deepEqual(h.ws.side.collapsed.creator, [], 'another grouping meanwhile: nothing');
+  await h.relist(records => records.filter(record => record.id !== 8));
+  if (h.menus().length) choose(h, 'collapse');
+  assert.equal(h.ws.side.collapsed.size, 0);
 });
 
 test('peek: its menu keeps it open for focus and clicks; a redraw keeps the way back; clicks elsewhere close both', async t => {

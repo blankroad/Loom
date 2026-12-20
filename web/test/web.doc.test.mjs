@@ -425,19 +425,19 @@ test('the strip: document, who opened it, the whole path and the state; the body
   const readAt = Date.UTC(2026, 11, 18, 5, 4, 3);
   const at = clock(readAt);
   const cases = [
-    ['ok', false, `${at} 갱신`, 'ok', true],
-    ['missing', true, `파일 없음 — ${at}에 읽은 내용`, 'warn', true],
-    ['too_large', true, `1 MiB 초과 — ${at}에 읽은 내용`, 'warn', true],
-    ['unreadable', true, `읽기 실패 — ${at}에 읽은 내용`, 'warn', true],
-    ['not_file', false, /일반 파일이 아님/, 'bad', false],
-    ['type', false, /문서 형식이 아님/, 'bad', false],
-    ['denied', false, /LOOM_DOC_ROOT/, 'bad', false],
+    ['ok', false, `Updated ${at}`, 'ok', true],
+    ['missing', true, `File missing — showing content read at ${at}`, 'warn', true],
+    ['too_large', true, `File over 1 MiB — showing content read at ${at}`, 'warn', true],
+    ['unreadable', true, `File unreadable — showing content read at ${at}`, 'warn', true],
+    ['not_file', false, /^Not a regular file .* — content cleared$/, 'bad', false],
+    ['type', false, /^Not a document .* — content cleared$/, 'bad', false],
+    ['denied', false, /^Outside the allowed folder \(LOOM_DOC_ROOT\) — content cleared$/, 'bad', false],
   ];
   for (const [state, stale, expected, level, keeps] of cases) {
     const { view, replies } = harness();
-    assert.equal(view.parts.state.textContent, '읽는 중', 'before the first reply');
-    assert.equal(view.parts.label.textContent, '문서');
-    assert.equal(view.parts.by.textContent, '에이전트 builder');
+    assert.equal(view.parts.state.textContent, 'Reading', 'before the first reply');
+    assert.equal(view.parts.label.textContent, 'Document');
+    assert.equal(view.parts.by.textContent, 'Agent builder');
     assert.equal(view.parts.path.title, fullPath);
     assert.equal(view.parts.file.textContent, 'report.md');
     assert.equal(view.parts.dir.textContent, '/private/var/folders/xy/T/loom-doc/reports/');
@@ -457,13 +457,16 @@ test('the strip: document, who opened it, the whole path and the state; the body
   const { view, replies } = harness({ info: docInfo({}, { version: 0, state: 'loading' }) });
   replies[0].resolve(snap(0, { state: 'loading', readAt: null, text: '' }));
   await settle();
-  assert.equal(view.parts.state.textContent, '읽는 중');
+  assert.equal(view.parts.state.textContent, 'Reading');
   assert.equal(view.parts.state.dataset.level, 'busy');
+  // A state this window does not know is shown as it is, control characters visible.
+  assert.deepEqual(D.stateText({ state: 'lost\u202E', stale: false, readAt: null }), { text: 'State lost⟨U+202E⟩', level: 'bad' });
+  assert.deepEqual(D.stateText({ state: 'missing', stale: false, readAt: null }), { text: 'File missing', level: 'bad' });
 });
 
 test('a document the user opened says so; control characters in the path are visible', () => {
   const { view } = harness({ info: docInfo({ createdBy: 'human', createdByAgent: null }, { path: '/tmp/a\u202Eb/r\u0007.md', fileName: 'r\u0007.md' }) });
-  assert.equal(view.parts.by.textContent, '사용자가 연 문서');
+  assert.equal(view.parts.by.textContent, 'Opened by you');
   assert.equal(view.parts.dir.textContent, '/tmp/a⟨U+202E⟩b/');
   assert.equal(view.parts.file.textContent, 'r⟨U+0007⟩.md');
   assert.equal(view.parts.path.title, '/tmp/a⟨U+202E⟩b/r⟨U+0007⟩.md');
@@ -657,20 +660,18 @@ test('documents take no input and close without a question; other panes keep the
   assert.match(read('../lib/pane.js'), /doc: 'DOC'/);
 });
 
-test('the finder offers doc as a kind; a show request on a document switches like any pane', () => {
-  const infos = [
-    { id: 1, run: 'a', kind: 'shell', title: 'shell', createdBy: 'human', status: 'running' },
-    docInfo({ reveal: { seq: 3, by: 'builder' } }),
-  ];
+test('a show request on a document is told like any pane\'s', () => {
+  const { requests } = R.planReveals([docInfo({ reveal: { seq: 3, by: 'builder' } })], { seen: new Map(), baseline: false });
+  assert.deepEqual(requests.map(request => [request.id, request.seq, request.by]), [[4, 3, 'builder']]);
+});
+
+test('the finder offers doc as a kind', () => {
+  const infos = [{ id: 1, run: 'a', kind: 'shell', title: 'shell', createdBy: 'human', status: 'running' }, docInfo()];
   const tabs = [{ key: 'main', group: null, index: 1, tree: { pane: 1 } }, { key: 'g:1:fw', group: 'fw', index: 1, tree: { pane: 4 } }];
   const rows = F.rowsFor(infos, tabs);
   assert.deepEqual(F.filterValues(rows).kind, ['shell', 'doc']);
   assert.deepEqual(F.matchRows(rows, { kind: 'doc' }).map(row => row.id), [4]);
   assert.deepEqual(F.matchRows(rows, { query: 'test-report' }).map(row => row.id), [4]);
-  const context = { humanHolds: false, typing: false, overlay: false, composing: false, draftTab: false, now: 100_000, lastInputAt: 0, lastSwitchAt: 0 };
-  const { actions } = R.planReveals(infos, { ...context, seen: new Map(), baseline: false });
-  assert.deepEqual(actions.map(action => [action.id, action.action]), [[4, 'switch']]);
-  assert.deepEqual(R.planReveals(infos, { ...context, humanHolds: true, seen: new Map(), baseline: false }).actions.map(a => a.action), ['notify']);
 });
 
 test('api.doc asks for one run of one pane with the token and the abort signal', async () => {
