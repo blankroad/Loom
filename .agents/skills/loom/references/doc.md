@@ -108,7 +108,7 @@ Fixing the file brings the pane back to `ok` with the new content, in the same p
 - **Markdown** is drawn by Loom from a fixed set of tags, never from the document's markup: see [Markdown that renders](#markdown-that-renders). A link to an `http`/`https` address on another host is clickable and shows its real address beside it; clicking opens a new browser tab, or the default browser in the desktop app. Relative links, other schemes (`javascript:`, `data:`, `file:` …), loopback hosts (`localhost`, `127.x`, `[::1]`, `0.0.0.0`) and Loom's own address stay plain text with their address.
 - **HTML** shows as it is in a frame sandboxed with no permission and a fixed Content-Security-Policy put before the document: its own `<style>` and inline styles, `data:` images and `data:` fonts work. Scripts never run, nothing is fetched (external stylesheets, images, fonts, frames, prefetch and refresh are refused), forms do not submit and links do not navigate. Write a self-contained report (inline `<style>`, `data:` images) and put the addresses the user should open in a Markdown report instead.
 - **Contents**: a Markdown page with two headings or more has a *Contents* button beside the strip. It lists the headings and goes to the one chosen; Escape closes the list.
-- Not shown: Mermaid diagrams (a ` ```mermaid ` block shows as code), images loaded from files or URLs in HTML, remote images anywhere.
+- Not shown: images loaded from files or URLs in HTML, remote images anywhere.
 
 ## Markdown that renders
 
@@ -123,6 +123,13 @@ ATX (`#` … `######`) and underlined (`===`, `---`) headings, paragraphs, `**st
 - While the document itself is stale, the images stay as they were; a cleared document drops them.
 
 **Code colours** by the fence's language: C and C++ (`c`, `h`, `cpp`, `c++`, `cc`, `cxx`, `hpp`), Python (`python`, `py`), shell (`sh`, `bash`, `zsh`, `shell`), JSON (`json`, `jsonc`), JavaScript and TypeScript (`js`, `javascript`, `ts`, `typescript`, `jsx`, `tsx`), Rust (`rust`, `rs`), YAML (`yaml`, `yml`), TOML and INI (`toml`, `ini`, `cfg`, `conf`), `diff`/`patch`, Makefile (`make`, `makefile`, `mk`) and devicetree (`dts`, `dtsi`, `devicetree`). Any other name, or none, shows without colours; so does a block over 200,000 characters or past 50,000 coloured pieces in the document. *Copy code block* gives the text as written.
+
+**Mermaid diagrams**: a fenced code block with the language `mermaid` is drawn as a picture, offline, by the Mermaid build that comes with Loom (`@mermaid-js/tiny`): flowchart, sequence, state, class, gantt and most other types, but no mindmap, architecture diagram or formulas.
+
+- One theme and fixed settings: a `%%{init: …}%%` directive or a front matter block (`---`) is refused. Links and click actions in a diagram do nothing.
+- At most 20,000 characters each and 20 diagrams per document; 2 MiB of picture each, 8 MiB together; 5 s each.
+- A diagram that cannot be drawn stays code under a line that says why, such as `Not drawn: Mermaid could not read it`. The agent does not see this: check the syntax before handing over the report.
+- *Copy code block* on the picture gives its source.
 
 **Links to a heading** `[what renders](#markdown-that-renders)`: the heading's text in lower case, letters, digits, `_` and `-` kept (Hangul too), other characters dropped, each run of spaces one `-`. A second heading with the same text is `#markdown-that-renders-1`. A link that matches no heading stays text.
 

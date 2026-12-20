@@ -86,6 +86,11 @@ export class FakeElement extends FakeTarget {
   get firstElementChild() { return this.children[0] ?? null; }
   get isConnected() { for (let at = this; at; at = at.parentNode) if (at === this.ownerDocument.body) return true; return false; }
   append(...nodes) { for (const node of nodes) { node.remove?.(); if (typeof node === 'object') node.parentNode = this; this.childNodes.push(node); } }
+  insertBefore(node, next) {
+    node.remove();
+    node.parentNode = this;
+    this.childNodes.splice(this.childNodes.indexOf(next), 0, node);
+  }
   replaceChildren(...nodes) {
     for (const node of this.children) if (!nodes.includes(node)) node.remove();
     this.childNodes = [];

@@ -737,6 +737,7 @@ function shownAddress(nodes) {
  *   images    [{ el, src, alt }]: the element in the picture's place and the address as written
  *   headings  [{ el, level, text, key, slug }] in order (outline)
  *   jumps     [{ el, heading }]: a button for each link to a heading of this document
+ *   diagrams  [{ el, pre, code, source }]: the mermaid code blocks, shown as code (lib/diagram.js draws them)
  * Without it such a link stays text, as it does when no heading has that slug.
  */
 export function renderMarkdown(tree, { document: doc = globalThis.document, origin = null, collect = null } = {}) {
@@ -744,7 +745,7 @@ export function renderMarkdown(tree, { document: doc = globalThis.document, orig
   const slugs = new Map();
   if (collect) {
     for (const { node, ...heading } of outline(tree)) { headings.set(node, heading); slugs.set(heading.slug, heading); }
-    Object.assign(collect, { images: [], headings: [...headings.values()], jumps: [] });
+    Object.assign(collect, { images: [], headings: [...headings.values()], jumps: [], diagrams: [] });
   }
   let spans = SPANS_MAX;
   const make = (tag, className, ...children) => {
@@ -804,7 +805,13 @@ export function renderMarkdown(tree, { document: doc = globalThis.document, orig
       }
       case 'paragraph': return make('p', null, ...inline(node.children));
       case 'code': {
-        const pre = make('pre', null, make('code', null, ...codeText(node)));
+        const code = make('code', null, ...codeText(node));
+        const pre = make('pre', null, code);
+        if (collect && /^mermaid$/i.test(node.lang ?? '')) {
+          const el = make('div', 'md-code', make('span', 'md-lang', text(node.lang)), pre);
+          collect.diagrams.push({ el, pre, code, source: node.text });
+          return el;
+        }
         return node.lang ? make('div', 'md-code', make('span', 'md-lang', text(node.lang)), pre) : make('div', 'md-code', pre);
       }
       case 'blockquote': return make('blockquote', null, ...node.children.map(build));

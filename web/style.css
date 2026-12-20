@@ -395,6 +395,10 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .md-task { font-family: var(--mono); }
 .md-img { color: var(--muted); font-style: italic; }
 .md-image { max-width: 100%; height: auto; vertical-align: middle; }
+.md pre > .md-image { display: block; }
+.md-diagram-note { display: inline-block; padding: 0 4px; margin-bottom: 2px; font-size: 11px; color: var(--warn); }
+/* Where diagrams are drawn (lib/diagram.js): laid out, since the text in them is measured, but never seen. */
+.doc-diagram-frame { position: absolute; top: 0; left: -10000px; width: 960px; height: 800px; border: 0; visibility: hidden; pointer-events: none; }
 .md .md-jump { display: inline; min-height: 0; padding: 0; border: 0; border-radius: 2px; background: none; font: inherit; color: var(--agent); text-decoration: underline; text-align: inherit; }
 /* code colours (lib/highlight.js), each at least 4.5:1 on the code background #111821 */
 .md-tok-com { color: #8c9aa8; }

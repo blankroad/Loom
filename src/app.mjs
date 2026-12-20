@@ -1,4 +1,4 @@
-// HTTP surface: static web client, vendored xterm assets and the pane API.
+// HTTP surface: static web client, vendored xterm and Mermaid assets and the pane API.
 //
 // Two listeners share one handler:
 //   - The loopback TCP port serves the user only. Only loopback Host names are served, foreign
@@ -55,6 +55,7 @@ const VENDOR = {
   '/vendor/xterm.js': () => vendorFile('@xterm/xterm/lib/xterm.js'),
   '/vendor/xterm.css': () => vendorFile('@xterm/xterm/css/xterm.css'),
   '/vendor/addon-fit.js': () => vendorFile('@xterm/addon-fit/lib/addon-fit.js'),
+  '/vendor/mermaid.js': () => vendorFile('@mermaid-js/tiny/dist/mermaid.tiny.js'),
 };
 
 const SECURITY_HEADERS = {
@@ -67,6 +68,19 @@ const SECURITY_HEADERS = {
 const PAGE_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
   + "connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 const IMAGE_POLICY = "default-src 'none'; sandbox";
+
+// The page that draws Mermaid diagrams for a document pane (web/lib/diagram.js): the window may frame
+// it, and it is sandboxed with scripts only, also when opened by its address. Its origin is opaque,
+// so its two scripts are cross-origin to it; they, and nothing else, may be loaded from other
+// origins. They are public files of this program and hold no data.
+const DIAGRAM_PAGE = resolve(WEB_ROOT, 'diagram-frame.html');
+const DIAGRAM_SCRIPT = resolve(WEB_ROOT, 'diagram-frame.js');
+const DIAGRAM_HEADERS = {
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; "
+    + "frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts",
+};
+const FOR_DIAGRAMS = { 'Cross-Origin-Resource-Policy': 'cross-origin' };
 
 function send(res, status, body, headers = {}) {
   const text = JSON.stringify(body);
@@ -262,13 +276,13 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     res.end(image.data);
   }
 
-  function serveFile(req, res, file, type) {
+  function serveFile(req, res, file, type, extra = {}) {
     let info;
     try { info = statSync(file); } catch { info = null; }
     if (!info?.isFile()) return send(res, 404, { error: 'Not found' });
     const headers = { ...SECURITY_HEADERS, 'Content-Type': type, 'Content-Length': info.size, 'Cache-Control': 'no-cache' };
     if (type.startsWith('text/html')) headers['Content-Security-Policy'] = PAGE_POLICY;
-    res.writeHead(200, headers);
+    res.writeHead(200, { ...headers, ...extra });
     if (req.method === 'HEAD') return res.end();
     createReadStream(file).pipe(res);
   }
@@ -279,7 +293,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     if (vendor) {
       const file = vendor();
       if (!file) return send(res, 404, { error: 'Run npm ci to install the terminal assets' });
-      return serveFile(req, res, file, TYPES[extname(file)] || 'application/octet-stream');
+      return serveFile(req, res, file, TYPES[extname(file)] || 'application/octet-stream', url.pathname === '/vendor/mermaid.js' ? FOR_DIAGRAMS : {});
     }
     let path;
     try { path = decodeURIComponent(url.pathname); } catch { return send(res, 400, { error: 'Bad path' }); }
@@ -288,7 +302,8 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     const file = resolve(WEB_ROOT, '.' + normalize('/' + path));
     if (file !== WEB_ROOT && !file.startsWith(WEB_ROOT + sep)) return send(res, 404, { error: 'Not found' });
     if (file.slice(WEB_ROOT.length + 1).split(sep).some(part => part.startsWith('.'))) return send(res, 404, { error: 'Not found' });
-    return serveFile(req, res, file, TYPES[extname(file)] || 'application/octet-stream');
+    return serveFile(req, res, file, TYPES[extname(file)] || 'application/octet-stream',
+      file === DIAGRAM_PAGE ? DIAGRAM_HEADERS : file === DIAGRAM_SCRIPT ? FOR_DIAGRAMS : {});
   }
 
   async function handle(req, res, agentSocket) {

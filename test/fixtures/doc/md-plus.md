@@ -114,6 +114,76 @@ all: $(OBJS) board.ld # link
 no colour: if (x) return "y"; // 1
 ```
 
+## Diagrams
+
+```mermaid
+flowchart LR
+  A[UART 수신] -->|frame| B{CRC ok?}
+  B -- yes --> C[(ring buffer)]
+  B -- no --> D[drop]
+```
+
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant B as Board
+  H->>B: flash fw.bin
+  Note right of B: erase and write
+  B-->>H: OK
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Busy: rx
+  Busy --> [*]
+```
+
+```mermaid
+classDiagram
+  class Uart {
+    +int baud
+    +read() bytes
+  }
+  Uart <|-- UartDma
+```
+
+```mermaid
+gantt
+  title Bring-up
+  dateFormat YYYY-MM-DD
+  section fw
+  build :a1, 2026-01-05, 3d
+  test :after a1, 2d
+```
+
+## Diagrams that stay code
+
+```mermaid
+flowchart LR
+  A --> --> B
+```
+
+```mermaid
+mindmap
+  root((not in this build))
+```
+
+```mermaid
+%%{init: {"theme": "forest"}}%%
+flowchart LR
+  A --> B
+```
+
+```mermaid
+---
+config:
+  theme: forest
+---
+flowchart LR
+  A --> B
+```
+
 ## Run
 
 ### Result

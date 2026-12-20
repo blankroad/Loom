@@ -14,11 +14,12 @@
 // replies are asked again on the next list tick (web/app.js polls the list every second); 401
 // goes to the sign-in flow.
 //
-// A Markdown page gets its pictures from lib/docimages.js. With two headings or more, a Contents
+// A Markdown page gets its pictures from lib/docimages.js and its diagrams from lib/diagram.js. With two headings or more, a Contents
 // button beside the strip opens a list of them over the body; it and a link to a heading scroll
 // the body only. The reading place (the nearest heading above and the distance from it) is kept
 // when the file changes and when a picture arrives.
 
+import { Diagrams } from './diagram.js';
 import { DocImages } from './docimages.js';
 import { parseMarkdown, renderMarkdown, visible } from './markdown.js';
 import { hasMenu, selectionIn } from './menu.js';
@@ -122,10 +123,10 @@ export class DocView {
    * @param {object} info the pane's list record (kind 'doc', with `doc`)
    * @param {object} options api (with doc(id, run, signal) and docImage), isVisible(),
    *   authFailed(), gone() (the pane is not there: list again), notify(text), document, origin,
-   *   images (tests: now, toDataUrl and decode of lib/docimages.js)
+   *   images and diagrams (tests: the replaceable parts of lib/docimages.js and lib/diagram.js)
    */
   constructor(info, { api, isVisible = () => true, authFailed = () => {}, gone = () => {}, notify = () => {},
-    document: doc = globalThis.document, origin = globalThis.location?.origin ?? null, images = {} } = {}) {
+    document: doc = globalThis.document, origin = globalThis.location?.origin ?? null, images = {}, diagrams = {} } = {}) {
     this.api = api;
     this.isVisible = isVisible;
     this.authFailed = authFailed;
@@ -151,6 +152,7 @@ export class DocView {
       authFailed: () => { this.stop(); this.authFailed(); }, gone: () => this.gone(), ...images,
     });
     this.buildDom();
+    this.diagrams = new Diagrams({ document: doc, parent: this.main, isVisible: () => this.isVisible(), place: change => this.keepPlace(change), ...diagrams });
     this.renderStrip();
     this.tick();
   }
@@ -226,12 +228,16 @@ export class DocView {
     if (this.disposed || this.stopped) return;
     if (!this.isVisible()) {
       if (this.inflight) this.hide();
-      else this.images.hide();
+      else this.hideParts();
       return;
     }
     if (this.inflight) return;
     const want = this.info?.doc?.version;
-    if (this.shown && !this.retry && !this.again && !(Number.isSafeInteger(want) && want > this.shown.version)) { this.images.tick(); return; }
+    if (this.shown && !this.retry && !this.again && !(Number.isSafeInteger(want) && want > this.shown.version)) {
+      this.images.tick();
+      this.diagrams.tick();
+      return;
+    }
     this.fetch();
   }
 
@@ -246,7 +252,12 @@ export class DocView {
   hide() {
     if (this.inflight) { this.inflight.abort(); this.inflight = null; }
     this.again = true;
+    this.hideParts();
+  }
+
+  hideParts() {
     this.images.hide();
+    this.diagrams.hide();
   }
 
   async fetch() {
@@ -295,6 +306,7 @@ export class DocView {
     this.renderStrip();
     // Stale content keeps the pictures it has; only the file's present content is asked about.
     this.images.follow({ version: snapshot.version, ok: snapshot.state === 'ok' });
+    this.diagrams.follow({ ok: snapshot.state === 'ok' });
   }
 
   showMarkdown(text) {
@@ -309,6 +321,7 @@ export class DocView {
       for (const { el, heading } of collect.jumps) el.addEventListener('click', () => this.goTo(heading));
       // Pictures still held go in before the page does, so nothing moves.
       this.images.set(collect.images);
+      this.diagrams.set(collect.diagrams);
       this.mdRoot = root;
       this.headings = collect.headings;
       this.body.append(root);
@@ -316,6 +329,7 @@ export class DocView {
       this.body.scrollTop = anchorTop(place, this.tops()) ?? scrollTop;
     } else {
       this.images.set([]);
+      this.diagrams.set([]);
     }
     this.renderToc();
   }
@@ -417,6 +431,7 @@ export class DocView {
   showHtml(text) {
     this.clearPage();
     this.images.set([]);
+    this.diagrams.set([]);
     this.renderToc();
     if (!this.frame) {
       const frame = this.d.createElement('iframe');
@@ -500,12 +515,14 @@ export class DocView {
     this.inflight?.abort();
     this.inflight = null;
     this.images.cancel();
+    this.diagrams.close();
   }
 
   dispose() {
     this.disposed = true;
     this.stop();
     this.images.dispose();
+    this.diagrams.dispose();
     this.root.remove();
   }
 }

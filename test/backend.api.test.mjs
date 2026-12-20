@@ -78,6 +78,41 @@ test('loopback Host, same origin and bearer tokens guard every API call', async 
   assert.equal(statics.status, 403, 'static files need a loopback Host too');
 });
 
+test('only the diagram page may be framed, sandboxed, and only its two scripts may be loaded from elsewhere', async context => {
+  const loom = await startLoom(context);
+  const FRAME = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; "
+    + "frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts";
+  const NAMES = ['x-frame-options', 'cross-origin-resource-policy', 'content-security-policy', 'access-control-allow-origin', 'x-content-type-options'];
+  for (const method of ['GET', 'HEAD']) {
+    const headers = async (path, init = {}) => {
+      const reply = await fetch(loom.url + path, { method, ...init });
+      const size = (await reply.arrayBuffer()).byteLength;
+      assert.equal(size > 0, method === 'GET', path);
+      return [reply.status, ...NAMES.map(name => reply.headers.get(name))];
+    };
+    // The same file by another spelling of its address has the same headers.
+    for (const path of ['/diagram-frame.html', '/%64iagram-frame.html', '/lib/%2e%2e%2fdiagram-frame.html']) {
+      assert.deepEqual(await headers(path), [200, 'SAMEORIGIN', 'same-origin', FRAME, null, 'nosniff'], path);
+    }
+    for (const path of ['/vendor/mermaid.js', '/diagram-frame.js', '/diagram%2Dframe.js']) {
+      assert.deepEqual(await headers(path), [200, 'DENY', 'cross-origin', null, null, 'nosniff'], path);
+    }
+    for (const path of ['/app.js', '/vendor/xterm.js', '/lib/diagram.js', '/style.css']) {
+      assert.deepEqual(await headers(path), [200, 'DENY', 'same-origin', null, null, 'nosniff'], path);
+    }
+    const page = await headers('/');
+    assert.deepEqual([page[1], page[2], page[4]], ['DENY', 'same-origin', null]);
+    assert.match(page[3], /^default-src 'self'; script-src 'self'; .*connect-src 'self'; .*frame-ancestors 'none'/);
+    assert.doesNotMatch(page[3], /unsafe-eval|sandbox/);
+  }
+  // What a page with an opaque origin sends with a request to the API is refused.
+  const api = await fetch(loom.url + '/api/panes', { headers: { Authorization: 'Bearer ' + loom.human, Origin: 'null' } });
+  assert.equal(api.status, 403);
+  const script = await (await fetch(loom.url + '/vendor/mermaid.js')).text();
+  assert.match(script, /globalThis\["mermaid"\] = /);
+  assert.doesNotMatch(script, /\beval\(|new Function\b|\bimport\(/, 'nothing the policy would refuse');
+});
+
 test('vendored xterm assets expose Terminal and FitAddon.FitAddon', async context => {
   const loom = await startLoom(context);
   for (const [path, type] of [['/vendor/xterm.js', 'text/javascript'], ['/vendor/addon-fit.js', 'text/javascript'], ['/vendor/xterm.css', 'text/css']]) {

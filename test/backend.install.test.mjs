@@ -12,7 +12,7 @@ import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { appSources, packedManifest } from '../desktop/pack.mjs';
+import { appSources, packageFileFilter, packedManifest } from '../desktop/pack.mjs';
 import {
   autoInstall, cmdShim, defaultBin, install, installCommand, packedInfo, SHIM_MARKER, shShim, stateFile, uninstall,
 } from '../src/install.mjs';
@@ -549,6 +549,20 @@ console.log(result ? 'ran ' + result.code : 'left');
 });
 
 // ---- what pack.mjs ships --------------------------------------------------------------------
+
+test('the app ships the diagram renderer, its page and its licences', () => {
+  const web = appSources().find(([source]) => source === 'web')[1];
+  for (const file of ['diagram-frame.html', 'diagram-frame.js', join('lib', 'diagram.js')]) assert.ok(web(join(ROOT, 'web', file)), file);
+  assert.ok(!web(join(ROOT, 'web', 'test')));
+  const tiny = join(ROOT, 'node_modules', '@mermaid-js', 'tiny');
+  const keep = packageFileFilter(tiny);
+  for (const file of ['package.json', 'LICENSE', 'THIRD_PARTY_NOTICES', 'dist', join('dist', 'mermaid.tiny.js')]) {
+    assert.ok(existsSync(join(tiny, file)) && keep(join(tiny, file)), file);
+  }
+  // One exact version, not a range: the settings of diagram-frame.js were checked with it.
+  const { dependencies } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(dependencies['@mermaid-js/tiny'], JSON.parse(readFileSync(join(tiny, 'package.json'), 'utf8')).version);
+});
 
 test('every relative link in the docs the app ships resolves inside the app', () => {
   const sources = appSources();

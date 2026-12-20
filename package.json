@@ -18,6 +18,7 @@
     "test": "node --test --test-concurrency=1 \"test/backend*.test.mjs\" \"test/eth.*.test.mjs\" \"test/search.test.mjs\" \"web/test/*.test.mjs\""
   },
   "dependencies": {
+    "@mermaid-js/tiny": "12.4.1",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "node-pty": "1.1.0",

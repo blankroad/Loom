@@ -38,7 +38,7 @@ export function imagePath(address) {
 }
 
 /** Bytes as a data: address of an approved type. */
-function readAsDataUrl(data, type) {
+export function readAsDataUrl(data, type) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
@@ -48,7 +48,7 @@ function readAsDataUrl(data, type) {
 }
 
 /** Decode a picture once, out of the page: its size, or a rejection when it is none. */
-function decodeWith(doc) {
+export function decodeWith(doc) {
   return src => new Promise((resolve, reject) => {
     const probe = doc.createElement('img');
     probe.addEventListener('load', () => resolve({ width: probe.naturalWidth, height: probe.naturalHeight }));
