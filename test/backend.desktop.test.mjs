@@ -2,7 +2,7 @@
 // server/window process pair with a headless window stand-in (no GUI needed).
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +15,7 @@ import { decodePng } from '../desktop/png.mjs';
 import { buildIco } from '../desktop/icon/build.mjs';
 import { appOrigin, externalOpenCommand, navigationDecision, redactToken } from '../desktop/policy.mjs';
 import { createWithRetry, fallbackDataDir, webviewDataDir } from '../desktop/webview2.mjs';
-import { ROOT, child, freePort, until, windows } from './backend-support.mjs';
+import { ROOT, child, freePort, packagedApp, until, windows } from './backend-support.mjs';
 
 function scratch(context) {
   const dir = mkdtempSync(join(tmpdir(), 'loom-desktop-'));
@@ -207,7 +207,31 @@ test('the app serves its window, shares the session and cleans up when the windo
   assert.doesNotMatch(app.output(), /Loom install/, 'a checkout never installs the command');
 });
 
-test('the window process ends when the app process dies', { skip: windows && 'POSIX signals' }, async context => {
+test('the packaged app sets up on its first start, not on the next, and starts when setup cannot work', async context => {
+  const root = packagedApp(context);
+  symlinkSync(realpathSync(join(ROOT, 'node_modules')), join(root, 'node_modules'), windows ? 'junction' : 'dir');
+  const run = async home => {
+    const dir = scratch(context);
+    const env = desktopEnv(dir, await freePort(), { HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, 'AppData', 'Local') });
+    const app = child(context, [join(root, 'desktop', 'main.mjs')], env);
+    const window = await until(() => readJson(env.FAKE_WINDOW_OUT)?.status && readJson(env.FAKE_WINDOW_OUT), 'window open: ' + app.output());
+    assert.equal(window.status, 200);
+    writeFileSync(env.FAKE_WINDOW_STOP, '');
+    assert.equal((await app.ended).code, 0, app.output());
+    return app.output();
+  };
+  const home = scratch(context);
+  assert.match(await run(home), /Loom install: installed: /);
+  assert.equal(readJson(join(home, '.loom', 'install-state.json')).state, 'installed');
+  assert.doesNotMatch(await run(home), /Loom install/);
+
+  const blocked = scratch(context);
+  writeFileSync(join(blocked, '.loom'), 'not a folder\n');
+  assert.match(await run(blocked), /Loom install: cannot read .*nothing was changed/);
+  assert.deepEqual(readdirSync(blocked), ['.loom']);
+});
+
+test('the window process ends when the app process dies',{ skip: windows && 'POSIX signals' }, async context => {
   const dir = scratch(context);
   const env = desktopEnv(dir, await freePort());
   const app = child(context, ['desktop/main.mjs'], env);

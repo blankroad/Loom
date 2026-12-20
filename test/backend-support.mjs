@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+import { appSources, packedManifest } from '../desktop/pack.mjs';
 import { API_VERSION } from '../src/config.mjs';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -59,6 +60,17 @@ export function scratchDir(context, prefix = 'loom-') {
   const directory = mkdtempSync(join(tmpdir(), prefix));
   context.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
+}
+
+/** The root of a stand-in packaged app: the files pack.mjs ships, in a folder named `name`. */
+export function packagedApp(context, name = 'Packed Loom') {
+  const root = join(realpathSync(scratchDir(context, 'loom-app-')), name, 'app'); // as import.meta.url names it
+  for (const [rel, filter] of appSources()) {
+    if (existsSync(join(ROOT, rel))) cpSync(join(ROOT, rel), join(root, rel), { recursive: true, filter: path => !filter || filter(path) });
+  }
+  cpSync(join(ROOT, 'package.json'), join(root, 'package.json'));
+  writeFileSync(join(root, 'packed.json'), JSON.stringify(packedManifest()));
+  return root;
 }
 
 // One HTTP request over the agent socket (a Unix socket, or a named pipe on Windows).

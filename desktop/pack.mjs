@@ -170,8 +170,8 @@ export function appSources(from = root) {
 }
 
 /**
- * packed.json at the app root marks a packaged app: desktop/main.mjs then runs `loom install`,
- * and `loom up` starts `launcher` (relative to the app root) first.
+ * packed.json at the app root marks a packaged app: desktop/main.mjs then runs `loom install` on
+ * the first start, and `loom up` starts `launcher` (relative to the app root) first.
  */
 export function packedManifest(os = platform) {
   const launcher = os === 'darwin' ? join('..', '..', '..') // Loom.app from Loom.app/Contents/Resources/app

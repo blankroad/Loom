@@ -24,13 +24,12 @@ Commands
   up [--timeout S]                    Reuse the running Loom app or server for this session file,
                                       or start the Loom desktop app and wait until it answers
                                       (default 30 s; exit 4 on timeout). Never starts a second one.
-  install [--bin DIR] [--no-skills] [--no-path]
-                                      Put a loom command in DIR (default ~/.local/bin; Windows
-                                      %LOCALAPPDATA%\\Loom\\bin as loom.cmd, added to the user Path
-                                      unless --no-path) and link the loom skill into
-                                      ~/.claude/skills and ~/.codex/skills. Replaces only its own
+  install [--bin DIR] [--no-skills]   Put a loom command in DIR (default ~/.local/bin; Windows
+                                      %LOCALAPPDATA%\\Loom\\bin as loom.cmd) and link the loom
+                                      skill into ~/.claude/skills and ~/.codex/skills. Never
+                                      changes PATH; prints what to add. Replaces only its own
                                       files; anything else is skipped (exit 1).
-  uninstall [--bin DIR] [--no-path]   Remove only what install created
+  uninstall [--bin DIR]               Remove only what install created
   whoami                              Print the agent name this connection acts as
   list [--kind K] [--group LABEL] [--by ID|human | --mine] [--status S] [--input WHO]
        [--name TEXT] [--details | --json]
@@ -771,7 +770,7 @@ export async function main(argv, {
   if (command === 'install' || command === 'uninstall') {
     if (rest.length) throw new CliError(command + ' takes no arguments; run loom --help', 2);
     if (flags.bin === '') throw new CliError('--bin needs a directory', 2);
-    const options = { root: ROOT, env, bin: flags.bin, path: !flags['no-path'] };
+    const options = { root: ROOT, env, bin: flags.bin }; // an old --no-path is accepted: PATH is never changed
     const { code, lines } = command === 'install' ? install({ ...options, skills: !flags['no-skills'] }) : uninstall(options);
     for (const line of lines) (line.startsWith('skipped') ? stderr : stdout).write(line + '\n');
     return code;

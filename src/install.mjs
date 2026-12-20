@@ -1,5 +1,5 @@
-// `loom install` / `loom uninstall`: put a `loom` command on the PATH and link the loom skill
-// into the agents' global skill folders, from a checkout or from the packaged app.
+// `loom install` / `loom uninstall`: write a `loom` command and link the loom skill into the
+// agents' global skill folders, from a checkout or from the packaged app.
 //
 //   Command shim   POSIX: <bin, default ~/.local/bin>/loom, a sh script.
 //                  Windows: <bin, default %LOCALAPPDATA%\Loom\bin>\loom.cmd, plus an
@@ -9,22 +9,22 @@
 //   Skill links    ~/.claude/skills/loom and ~/.codex/skills/loom -> <root>/.agents/skills/loom
 //                  (a symbolic link; a directory junction on Windows, which needs no privilege).
 //                  An agent home folder that does not exist is skipped, not created.
-//   PATH           Windows only: the bin folder is added to the user Path (HKCU\Environment)
-//                  unless --no-path, and uninstall removes the entry only if install added it.
-//                  The Path is read as written (%VAR% unexpanded) and written back with its
-//                  registry kind, so other entries keep their text and expansion.
-//                  POSIX PATH is never changed; install prints a hint instead.
+//   PATH           Never changed, nor is the Windows registry. Install prints what to add when the
+//                  bin folder is not on this process's PATH. Earlier versions added it to the user
+//                  Path on Windows and left .loom-path-added; uninstall says so and removes the
+//                  marker, not the entry.
+//   State          <home>/.loom/install-state.json: what happened last in the default bin folder
+//                  (STATES below). An install into another --bin does not touch it.
 //
 // Only our own shims (marker) and our own links (to .../.agents/skills/loom) are replaced or
 // removed. Anything else is left alone and reported as skipped, and then the exit status is 1.
 
-import { execFileSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, posix, resolve, win32 } from 'node:path';
+import { dirname, join, posix, resolve, win32 } from 'node:path';
 
 export const SHIM_MARKER = 'loom-cli-shim v1';
 const PATH_MARKER = '.loom-path-added';
@@ -34,6 +34,7 @@ const quoteSh = text => "'" + text.replaceAll("'", "'\\''") + "'";
 // Inside double quotes cmd.exe takes & ^ | < > literally; only % still expands (doubled in a
 // batch file). Windows paths cannot contain a double quote.
 const quoteCmd = text => '"' + text.replaceAll('%', '%%') + '"';
+const quotePs = text => "'" + text.replaceAll("'", "''") + "'";
 
 /** POSIX sh shim. On Windows (Git Bash) the paths use forward slashes. */
 export function shShim(node, root, platform = process.platform) {
@@ -47,128 +48,21 @@ export function cmdShim(node, root) {
   return '@rem ' + SHIM_MARKER + '\r\n@' + quoteCmd(node) + ' ' + quoteCmd(win32.join(root, 'src', 'cli.mjs')) + ' %*\r\n';
 }
 
+/** The full command that installs from this copy, to paste into sh or (Windows) PowerShell: nothing else is in it. */
+export function installCommand(root, node = process.execPath, platform = process.platform) {
+  if (platform === 'win32') return '& ' + quotePs(node) + ' ' + quotePs(win32.join(root, 'src', 'cli.mjs')) + ' install';
+  return quoteSh(node) + ' ' + quoteSh(posix.join(root, 'src', 'cli.mjs')) + ' install';
+}
+
 function lstat(path) {
   try { return lstatSync(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
-const ours = text => text.split(/\r?\n/, 2).some(line => line.includes(SHIM_MARKER));
-
-// ---- user Path on Windows -------------------------------------------------------------------
-
-// Windows takes / and \ alike and ignores case.
-const normalEntry = entry => entry.trim().replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase();
-
-/** %NAME% references expanded from env (names without case, as Windows does); unknown ones stay. */
-function expandEntry(entry, env) {
-  return entry.replace(/%([^%;]+)%/g, (whole, name) => {
-    const key = Object.keys(env).find(candidate => candidate.toLowerCase() === name.toLowerCase());
-    return key === undefined ? whole : env[key];
-  });
-}
-
-/**
- * The user Path with `bin` added or removed, or null when it would not change. Other entries are
- * kept exactly as written (%VAR% included), in order; entries compare without case or trailing
- * slash. Adding also counts an entry that expands to `bin` (with env) as present. Removing takes
- * only the literal entry install wrote.
- */
-export function userPathUpdate(current, bin, action, env = {}) {
-  const entries = (current ?? '').split(';').filter(entry => entry !== '');
-  const target = normalEntry(bin);
-  if (action === 'add') {
-    return entries.some(entry => normalEntry(expandEntry(entry, env)) === target) ? null : [...entries, bin].join(';');
-  }
-  if (action === 'remove') {
-    return entries.some(entry => normalEntry(entry) === target) ? entries.filter(entry => normalEntry(entry) !== target).join(';') : null;
-  }
-  throw new Error('action must be add or remove');
-}
-
-const quotePs = text => "'" + text.replaceAll("'", "''") + "'";
-// -EncodedCommand (UTF-16LE base64) carries the script past command-line quoting unchanged.
-const powershell = text => ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')];
-
-/**
- * powershell arguments that print the user Path as written, with %VAR% unexpanded, and its
- * registry kind: {"kind":"ExpandString"|"String"|null,"value":"…"|null}.
- */
-export function getUserPathCommand() {
-  return powershell([
-    "$ErrorActionPreference = 'Stop'",
-    'try {',
-    '  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    "  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')",
-    '  $kind = $null; $value = $null',
-    "  if ($key -ne $null -and $key.GetValue('Path') -ne $null) {",
-    "    $kind = [string]$key.GetValueKind('Path')",
-    "    $value = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
-    '  }',
-    '  [pscustomobject]@{ kind = $kind; value = $value } | ConvertTo-Json -Compress',
-    "} catch { [Console]::Error.WriteLine('Cannot read the user Path: ' + $_.Exception.Message); exit 1 }",
-  ].join('\n'));
-}
-
-/**
- * powershell arguments that set the user Path. An expandable (REG_EXPAND_SZ) Path is written back
- * as one through the registry, then new processes are told the environment changed (the
- * broadcast SetEnvironmentVariable would send, which itself would store REG_SZ). Otherwise
- * SetEnvironmentVariable writes it and broadcasts. A failed write exits 1 with the reason on
- * stderr before any notice; a failed notice after a good write is only a warning.
- */
-export function setUserPathCommand(value, kind = null) {
-  const failed = "} catch { [Console]::Error.WriteLine('Cannot write the user Path: ' + $_.Exception.Message); exit 1 }";
-  if (kind !== 'ExpandString') {
-    return powershell([
-      "$ErrorActionPreference = 'Stop'",
-      "try { [Environment]::SetEnvironmentVariable('Path', " + quotePs(value) + ", 'User')",
-      failed,
-    ].join('\n'));
-  }
-  return powershell([
-    "$ErrorActionPreference = 'Stop'",
-    'try {',
-    "  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
-    "  $key.SetValue('Path', " + quotePs(value) + ', [Microsoft.Win32.RegistryValueKind]::ExpandString)',
-    '  $key.Close()',
-    failed,
-    'try {',
-    "  Add-Type -Namespace LoomInstall -Name Native -MemberDefinition '[DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] "
-      + "public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);'",
-    '  $result = [UIntPtr]::Zero',
-    "  [void][LoomInstall.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)",
-    "} catch { [Console]::Error.WriteLine('The user Path is written; new terminals may not see it until you sign in again: ' + $_.Exception.Message) }",
-  ].join('\n'));
-}
-
-/** The reader's output: { value, kind }, kind 'String', 'ExpandString' or null when unset. */
-export function parseUserPath(text) {
-  const parsed = text.trim() ? JSON.parse(text) : {};
-  return { value: typeof parsed.value === 'string' ? parsed.value : '', kind: typeof parsed.kind === 'string' ? parsed.kind : null };
-}
-
-/**
- * Run powershell (exe for tests) and return its stdout. A non-zero exit throws
- * "powershell: <first stderr line>", so a failed write never counts as done.
- */
-export function runPowershell(args, exe = 'powershell.exe') {
-  try {
-    return execFileSync(exe, args, { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  } catch (error) {
-    const reason = String(error.stderr ?? '').trim().split(/\r?\n/)[0] || error.code || 'exit ' + error.status;
-    throw new Error('powershell: ' + reason);
-  }
-}
-
-/** The real user Path (HKCU\Environment). Tests pass a fake with the same get/set shape. */
-export const windowsUserPath = {
-  get: () => parseUserPath(runPowershell(getUserPathCommand())),
-  set: (value, kind) => { runPowershell(setUserPathCommand(value, kind)); },
-};
-
-// ---- install / uninstall --------------------------------------------------------------------
+// ---- what is ours ---------------------------------------------------------------------------
 
 export function defaultBin({ platform = process.platform, home = homedir(), env = process.env } = {}) {
-  if (platform === 'win32') return win32.join(env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local'), 'Loom', 'bin');
+  // join, not win32.join: elsewhere that turns a path into one name full of backslashes.
+  if (platform === 'win32') return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Loom', 'bin');
   return join(home, '.local', 'bin');
 }
 
@@ -178,49 +72,114 @@ function shims({ platform, bin, node, root }) {
   return list;
 }
 
+/** The text of our shim at path, or null when nothing or something else is there. */
+function ownShim(path) {
+  if (!lstat(path)?.isFile()) return null;
+  const text = readFileSync(path, 'utf8');
+  return text.split(/\r?\n/, 2).some(line => line.includes(SHIM_MARKER)) ? text : null;
+}
+
+const skillLink = (home, name) => join(home, name, 'skills', 'loom');
+
 function linkTarget(link) {
   let target = readlinkSync(link);
   if (target.startsWith('\\\\?\\')) target = target.slice(4); // junction targets on Windows
   return resolve(link, '..', target);
 }
 
-function skillLinkIsOurs(link, platform) {
+function ownLink(link, platform) {
+  if (!lstat(link)?.isSymbolicLink()) return false;
   const target = linkTarget(link).replaceAll('\\', '/');
   const tail = '/.agents/skills/loom';
   return platform === 'win32' ? target.toLowerCase().endsWith(tail) : target.endsWith(tail);
 }
 
-const samePath = (a, b, platform) => (platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+// Windows takes / and \ alike and ignores case.
+const normalPath = (path, platform) => (platform === 'win32' ? path.trim().replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase()
+  : path.replace(/\/+$/, ''));
+const samePath = (a, b, platform) => normalPath(a, platform) === normalPath(b, platform);
 
-function onPath(bin, env, platform) {
-  const delimiter = platform === 'win32' ? ';' : ':';
-  const want = platform === 'win32' ? normalEntry(bin) : bin.replace(/\/+$/, '');
-  return (env.PATH ?? env.Path ?? '').split(delimiter).some(entry => (platform === 'win32' ? normalEntry(entry)
-    : entry.replace(/\/+$/, '')) === want);
+const onPath = (bin, env, platform) => (env.PATH ?? env.Path ?? '').split(platform === 'win32' ? ';' : ':')
+  .some(entry => samePath(entry, bin, platform));
+
+/** The marker an earlier version wrote beside the Windows shims after adding bin to the user Path. */
+function ownPathMarker(bin, platform) {
+  const marker = join(bin, PATH_MARKER);
+  return platform === 'win32' && Boolean(lstat(marker)?.isFile()) && samePath(readFileSync(marker, 'utf8'), bin, platform);
 }
+
+/** What an install left in the default places: [{ path, current }], current when it starts this copy. Read only. */
+function traces({ root, node, platform, home, env }) {
+  const bin = resolve(defaultBin({ platform, home, env }));
+  const found = [];
+  for (const { path, text } of shims({ platform, bin, node, root })) {
+    const there = ownShim(path);
+    if (there !== null) found.push({ path, current: there === text });
+  }
+  for (const name of SKILL_HOMES) {
+    const link = skillLink(home, name);
+    if (ownLink(link, platform)) found.push({ path: link, current: samePath(linkTarget(link), join(root, '.agents', 'skills', 'loom'), platform) });
+  }
+  if (ownPathMarker(bin, platform)) found.push({ path: join(bin, PATH_MARKER), current: true });
+  return found;
+}
+
+// ---- the state file -------------------------------------------------------------------------
+
+// started: the app began its one automatic setup. installed / incomplete: the last install put
+// everything in place, or skipped or failed at something. existing: an install from before this
+// file was found and left as it is. removed: the user uninstalled.
+const STATES = ['started', 'installed', 'incomplete', 'existing', 'removed'];
+
+export const stateFile = home => join(home, '.loom', 'install-state.json');
+
+/** The recorded state, or null without a file. Anything unreadable throws: it is never guessed at. */
+function readState(file) {
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  let state;
+  try { state = JSON.parse(text)?.state; } catch { throw new Error('not JSON'); }
+  if (!STATES.includes(state)) throw new Error('not a state this Loom knows');
+  return state;
+}
+
+/** Write the state whole or not at all. With claim, only when there is no file yet (else EEXIST). */
+function record(file, state, root, { claim = false } = {}) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = file + '.' + process.pid + '.tmp';
+  try {
+    writeFileSync(temporary, JSON.stringify({ state, root, at: new Date().toISOString() }) + '\n', { mode: 0o600 });
+    (claim ? linkSync : renameSync)(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+// ---- install / uninstall --------------------------------------------------------------------
 
 /**
  * Install. Returns { code, lines }: code 0 when everything is installed or already current,
  * 1 when anything was skipped because it is not ours (or failed).
  */
 export function install({
-  root, node = process.execPath, platform = process.platform, home = homedir(), env = process.env, bin,
-  skills = true, path = true, userPath = windowsUserPath,
+  root, node = process.execPath, platform = process.platform, home = homedir(), env = process.env, bin, skills = true,
 } = {}) {
   const lines = [];
   let code = 0;
   const skip = (target, reason) => { lines.push('skipped: ' + target + ': ' + reason); code = 1; };
-  bin = resolve(bin ?? defaultBin({ platform, home, env }));
+  const standard = resolve(defaultBin({ platform, home, env }));
+  bin = resolve(bin ?? standard);
   root = resolve(root);
 
   mkdirSync(bin, { recursive: true });
   for (const shim of shims({ platform, bin, node, root })) {
     const info = lstat(shim.path);
-    if (info && (!info.isFile() || !ours(readFileSync(shim.path, 'utf8')))) {
+    const there = ownShim(shim.path);
+    if (info && there === null) {
       skip(shim.path, info.isFile() ? 'not a Loom shim (no "' + SHIM_MARKER + '" marker)' : 'not a regular file');
       continue;
     }
-    if (info && readFileSync(shim.path, 'utf8') === shim.text) {
+    if (there === shim.text) {
       if (platform !== 'win32') chmodSync(shim.path, 0o755);
       lines.push('already current: ' + shim.path);
       continue;
@@ -236,76 +195,63 @@ export function install({
     const target = join(root, '.agents', 'skills', 'loom');
     for (const name of SKILL_HOMES) {
       const agentHome = join(home, name);
-      const link = join(agentHome, 'skills', 'loom');
+      const link = skillLink(home, name);
       if (!existsSync(agentHome)) { lines.push('not linked: ' + link + ' (' + agentHome + ' does not exist)'); continue; }
       if (!existsSync(join(target, 'SKILL.md'))) { skip(link, target + ' has no SKILL.md'); continue; }
       const info = lstat(link);
       if (info && !info.isSymbolicLink()) { skip(link, 'a real ' + (info.isDirectory() ? 'directory' : 'file') + ' is there'); continue; }
-      if (info && !skillLinkIsOurs(link, platform)) { skip(link, 'links to ' + linkTarget(link)); continue; }
+      if (info && !ownLink(link, platform)) { skip(link, 'links to ' + linkTarget(link)); continue; }
       if (info && samePath(linkTarget(link), target, platform)) { lines.push('already current: ' + link); continue; }
-      mkdirSync(join(agentHome, 'skills'), { recursive: true });
+      mkdirSync(dirname(link), { recursive: true });
       if (info) unlinkSync(link);
       symlinkSync(target, link, platform === 'win32' ? 'junction' : 'dir');
       lines.push((info ? 'updated: ' : 'linked: ') + link + ' -> ' + target);
     }
   }
 
-  if (platform === 'win32' && path) {
-    try {
-      const { value, kind } = userPath.get();
-      // Windows expands %VAR% only in an expandable (REG_EXPAND_SZ) Path; in REG_SZ it is literal.
-      const next = userPathUpdate(value, bin, 'add', kind === 'ExpandString' ? env : {});
-      if (next === null) lines.push('already on the user Path: ' + bin);
-      else {
-        userPath.set(next, kind);
-        writeFileSync(join(bin, PATH_MARKER), bin + '\n');
-        lines.push('added to the user Path: ' + bin + ' (open a new terminal to use loom)');
-      }
-    } catch (error) {
-      skip('user Path', error.message.split('\n')[0]);
-    }
-  } else if (!onPath(bin, env, platform)) {
-    lines.push(platform === 'win32'
-      ? bin + ' is not on PATH; add it, or run install without --no-path'
-      : bin + ' is not on PATH; add it in your shell profile, e.g. export PATH="' + bin + ':$PATH"');
+  if (samePath(bin, standard, platform)) {
+    try { record(stateFile(home), code ? 'incomplete' : 'installed', root); } catch (error) { skip(stateFile(home), error.message); }
+  }
+  if (!onPath(bin, env, platform)) {
+    lines.push(bin + ' is not on PATH; ' + (platform === 'win32'
+      ? 'add it to your user Path in Windows settings and open a new terminal, or run it in full in PowerShell: & ' + quotePs(join(bin, 'loom.cmd')) + ' --help'
+      : 'add it in your shell profile, e.g. export PATH="' + bin + ':$PATH"'));
   }
   return { code, lines };
 }
 
-/** Uninstall: remove only our shims, our skill links and the Path entry install added. */
-export function uninstall({
-  root, platform = process.platform, home = homedir(), env = process.env, bin, path = true, userPath = windowsUserPath,
-} = {}) {
+/** Uninstall: remove only our shims and our skill links, and remember that the user did. */
+export function uninstall({ root, platform = process.platform, home = homedir(), env = process.env, bin } = {}) {
   const lines = [];
   let code = 0;
   const skip = (target, reason) => { lines.push('skipped: ' + target + ': ' + reason); code = 1; };
-  bin = resolve(bin ?? defaultBin({ platform, home, env }));
+  const standard = resolve(defaultBin({ platform, home, env }));
+  bin = resolve(bin ?? standard);
+  root = resolve(root ?? '.');
 
-  for (const shim of shims({ platform, bin, node: process.execPath, root: resolve(root ?? '.') })) {
-    const info = lstat(shim.path);
-    if (!info) continue;
-    if (!info.isFile() || !ours(readFileSync(shim.path, 'utf8'))) { skip(shim.path, 'not a Loom shim'); continue; }
-    rmSync(shim.path, { force: true });
-    lines.push('removed: ' + shim.path);
+  // First, so the app never sets up again even if a removal below fails.
+  if (samePath(bin, standard, platform)) {
+    try { record(stateFile(home), 'removed', root); } catch (error) { skip(stateFile(home), error.message); }
+  }
+  for (const { path } of shims({ platform, bin, node: process.execPath, root })) {
+    if (!lstat(path)) continue;
+    if (ownShim(path) === null) { skip(path, 'not a Loom shim'); continue; }
+    rmSync(path, { force: true });
+    lines.push('removed: ' + path);
   }
   for (const name of SKILL_HOMES) {
-    const link = join(home, name, 'skills', 'loom');
-    const info = lstat(link);
-    if (!info) continue;
-    if (!info.isSymbolicLink() || !skillLinkIsOurs(link, platform)) { skip(link, 'not a Loom skill link'); continue; }
+    const link = skillLink(home, name);
+    if (!lstat(link)) continue;
+    if (!ownLink(link, platform)) { skip(link, 'not a Loom skill link'); continue; }
     unlinkSync(link);
     lines.push('removed: ' + link);
   }
   const marker = join(bin, PATH_MARKER);
-  if (platform === 'win32' && path && existsSync(marker)) {
-    try {
-      const { value, kind } = userPath.get();
-      const next = userPathUpdate(value, bin, 'remove');
-      if (next !== null) { userPath.set(next, kind); lines.push('removed from the user Path: ' + bin); }
-      rmSync(marker, { force: true });
-    } catch (error) {
-      skip('user Path', error.message.split('\n')[0]);
-    }
+  if (ownPathMarker(bin, platform)) {
+    rmSync(marker, { force: true });
+    lines.push('an earlier Loom added ' + bin + ' to your user Path; remove that entry in Windows settings if nothing else needs it');
+  } else if (platform === 'win32' && lstat(marker)) {
+    skip(marker, 'not the marker Loom wrote');
   }
   return { code, lines };
 }
@@ -321,17 +267,47 @@ export function packedInfo(root) {
 }
 
 /**
- * The packaged app installs the command and skill links once per start. A checkout never does.
- * Failures and skips are logged only. Returns the install result, or null when not packaged.
+ * The packaged app's first setup: one automatic install per user, claimed in the state file before
+ * it starts. Later starts, moved or newer copies and earlier installs change nothing; the log
+ * names the command that does. A checkout never installs. Never throws into the app's start.
+ * Returns the install result, or null when nothing was attempted.
  */
-export function autoInstall({ root, log = () => {}, run = install } = {}) {
+export function autoInstall({
+  root, log = () => {}, run = install, node = process.execPath, platform = process.platform, home = homedir(), env = process.env,
+} = {}) {
   if (!packedInfo(root)) return null;
+  const options = { root, node, platform, home, env };
+  const file = stateFile(home);
+  const command = (platform === 'win32' ? 'run in PowerShell: ' : 'run: ') + installCommand(root, node, platform);
+  let state;
+  try { state = readState(file); } catch (error) {
+    log('Loom install: cannot read ' + file + ' (' + error.message + '); nothing was changed. To install, ' + command);
+    return null;
+  }
+  if (state === 'removed') return null;
+  let claimed = false;
   try {
-    const result = run({ root });
+    const found = traces(options);
+    if (state || found.length) {
+      if (!state) record(file, 'existing', root, { claim: true });
+      const other = found.find(trace => !trace.current);
+      // An agent home with nothing where the link goes: most likely an agent set up after the install.
+      const unlinked = SKILL_HOMES.filter(name => existsSync(join(home, name)) && !lstat(skillLink(home, name))).map(name => join(home, name));
+      if (state === 'started' || state === 'incomplete') log('Loom install: the last setup did not finish. To retry, ' + command);
+      else if (other) log('Loom install: ' + other.path + ' belongs to another copy of Loom, or the app was moved. To use this copy, ' + command);
+      else if (unlinked.length) log('Loom install: no loom skill in ' + unlinked.join(' and ') + '. To link it, ' + command);
+      return null;
+    }
+    record(file, 'started', root, { claim: true });
+    claimed = true;
+    const result = run(options);
     for (const line of result.lines) if (!line.startsWith('already')) log('Loom install: ' + line);
+    if (result.code) log('Loom install: not everything was set up. To retry, ' + command);
     return result;
   } catch (error) {
-    log('Loom install failed: ' + error.message);
+    if (!claimed && error.code === 'EEXIST') return null; // another start is doing it
+    log('Loom install failed: ' + error.message + '. To retry, ' + command);
+    if (claimed) { try { record(file, 'incomplete', root); } catch { /* 'started' says the same */ } }
     return { code: 1, lines: [] };
   }
 }

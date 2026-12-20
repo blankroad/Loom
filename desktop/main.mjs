@@ -15,8 +15,9 @@
 //   LOOM_DESKTOP_WINDOW      alternative window script (tests use a headless stand-in)
 //
 // The packaged app (packed.json at its root, written by desktop/pack.mjs) also runs `loom install`
-// quietly once per start, so the `loom` command and the skill links follow the app. A checkout
-// started with npm run app never does. Install problems are logged and never stop the app.
+// on its first start for this user, and never again: after a move, an uninstall or a failure the
+// log names the command to run. A checkout started with npm run app never does. Install problems
+// are logged and never stop the app.
 
 import { fork } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -86,7 +87,7 @@ async function main() {
     await showError(error.code === 'EADDRINUSE' ? portMessage(port, env) : 'Loom could not start: ' + error.message, { env });
     return 1;
   }
-  // After the server is up, so a slow install (Windows Path) never delays the workspace.
+  // After the server is up, so the first setup never delays the workspace.
   setImmediate(() => autoInstall({ root: join(here, '..'), log }));
 
   let finishing;
