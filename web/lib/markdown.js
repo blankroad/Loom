@@ -3,12 +3,19 @@
 // the document becomes markup or an attribute, except a link address that passed linkHref.
 //
 // Supported: ATX and setext headings, paragraphs, **strong**, *em*, `code`, fenced code (the
-// language is a text mark), bullet and ordered lists (nested), task boxes (a character mark),
-// block quotes, GFM tables (alignment, \| in cells), rules, links, autolinks and bare http(s)
-// addresses, images (their alt text only). Raw HTML is text. Anything else reads as written.
+// language is a text mark; some have colours, lib/highlight.js), bullet and ordered lists
+// (nested), task boxes (a character mark), block quotes, GFM tables (alignment, \| in cells),
+// rules, links, autolinks and bare http(s) addresses, images and links to a heading (#its-slug).
+// Raw HTML is text. Anything else reads as written.
+//
+// An image is built as a text in its place, and its address goes nowhere near the page: the
+// caller gets both (renderMarkdown `collect`) and decides (lib/docimages.js). Headings get no id:
+// the caller gets the elements, with a key and a slug made from the parsed text.
 //
 // Limits: no node deeper than MAX_DEPTH and at most MAX_NODES nodes in the tree. Past either,
 // the rest of the source shows as one plain text block with a notice.
+
+import { SPANS_MAX, highlight } from './highlight.js';
 
 export const MAX_DEPTH = 32;
 export const MAX_NODES = 10_000;
@@ -546,10 +553,12 @@ class Inline {
     if (end === undefined) return null;
     const target = /^[ \t\n]*(<[^<>\n]*>|[^\s<>]*)(?:[ \t\n]+("[^"]*"|'[^']*'|\([^)]*\)))?[ \t\n]*$/.exec(text.slice(close + 2, end));
     if (!target) return null;
-    const href = target[1].replace(/^<|>$/g, '').replace(/\\([!-/:-@[-`{-~])/g, '$1');
+    const written = target[1].replace(/^<|>$/g, '');
+    const href = written.replace(/\\([!-/:-@[-`{-~])/g, '$1');
     const label = text.slice(open + 1, close);
     if (image) {
-      this.push(this.p.node({ type: 'image', alt: label.replace(/\\([!-/:-@[-`{-~])/g, '$1') }));
+      // The address as written: a backslash in it is refused later, not removed here.
+      this.push(this.p.node({ type: 'image', src: written, alt: label.replace(/\\([!-/:-@[-`{-~])/g, '$1') }));
     } else {
       const cut = this.tooDeep(open, end + 1);
       if (cut !== null) return cut;
@@ -654,6 +663,67 @@ function plain(node) {
   return (node.children ?? []).map(plain).join('');
 }
 
+// What stands in a picture's place while there is none.
+const IMAGE_TEXT = {
+  loading: 'image', missing: 'image not found', type: 'not a supported image', too_large: 'image too large', path: 'image path not allowed',
+  changed: 'image changed while loading', failed: 'image could not be loaded', limit: 'image over the limit for one document',
+};
+
+/** The text in a picture's place, for one of IMAGE_TEXT's states: "[image not found: ALT]". */
+export function imageText(state, alt) {
+  const text = IMAGE_TEXT[state] ?? IMAGE_TEXT.failed;
+  return alt ? `[${text}: ${visible(alt)}]` : `[${text}]`;
+}
+
+/** An alt text on one line. */
+const altOf = node => node.alt.replace(/\s+/g, ' ').trim();
+
+/** The text of a heading as read, from the parsed nodes: it does not change when a picture loads. */
+function shownText(node) {
+  if (node.type === 'image') return altOf(node);
+  if (node.type === 'br') return ' ';
+  if (node.type === 'text') return node.value;
+  if (node.type === 'codespan' || node.type === 'truncated') return node.text;
+  return (node.children ?? []).map(shownText).join('');
+}
+
+/** Lower case letters, digits, marks, _ and -, with each run of blanks as one hyphen; "section" when nothing is left. */
+export function slugOf(text) {
+  return String(text).normalize('NFC').toLowerCase().trim().replace(/[^\p{L}\p{N}\p{M}_\-\s]/gu, '').trim().replace(/\s+/g, '-') || 'section';
+}
+
+/**
+ * The headings of a parsed document in order: [{ node, level, text, key, slug }]. `key` names the
+ * heading when the document changes; `slug` is what a #link uses, with the first free number
+ * after one that is taken.
+ */
+export function outline(tree) {
+  const out = [];
+  const taken = new Set();
+  const next = new Map();
+  const walk = node => {
+    for (const child of node.children ?? []) {
+      if (child.type !== 'heading') { walk(child); continue; }
+      const text = shownText(child).replace(/\s+/g, ' ').trim();
+      const base = slugOf(text);
+      let slug = base;
+      let n = next.get(base) ?? 1;
+      while (taken.has(slug)) slug = `${base}-${n++}`;
+      next.set(base, n);
+      taken.add(slug);
+      out.push({ node: child, level: child.level, text, key: `H${child.level}:${text}`, slug });
+    }
+  };
+  walk(tree);
+  return out;
+}
+
+/** The slug a link to a place in the document means ("#Setup%20steps" is not decoded twice), or null. */
+function fragmentOf(href) {
+  if (!/^#./.test(href)) return null;
+  try { return decodeURIComponent(href.slice(1)).normalize('NFC').toLowerCase(); } catch { return null; }
+}
+
 /** A label that is its link's address, as shown: the same nodes with control characters as marks. */
 function shownAddress(nodes) {
   return nodes.map(node => (node.type === 'text' ? { ...node, value: visible(node.value) }
@@ -663,9 +733,20 @@ function shownAddress(nodes) {
 
 /**
  * Build the DOM of a parsed document: a `div.md` of fixed tags with fixed class names and text
- * nodes only. `origin` is the page's own origin, which links never open.
+ * nodes only. `origin` is the page's own origin, which links never open. `collect`, when given, gets
+ *   images    [{ el, src, alt }]: the element in the picture's place and the address as written
+ *   headings  [{ el, level, text, key, slug }] in order (outline)
+ *   jumps     [{ el, heading }]: a button for each link to a heading of this document
+ * Without it such a link stays text, as it does when no heading has that slug.
  */
-export function renderMarkdown(tree, { document: doc = globalThis.document, origin = null } = {}) {
+export function renderMarkdown(tree, { document: doc = globalThis.document, origin = null, collect = null } = {}) {
+  const headings = new Map();
+  const slugs = new Map();
+  if (collect) {
+    for (const { node, ...heading } of outline(tree)) { headings.set(node, heading); slugs.set(heading.slug, heading); }
+    Object.assign(collect, { images: [], headings: [...headings.values()], jumps: [] });
+  }
+  let spans = SPANS_MAX;
   const make = (tag, className, ...children) => {
     const node = doc.createElement(tag);
     if (className) node.className = className;
@@ -679,6 +760,13 @@ export function renderMarkdown(tree, { document: doc = globalThis.document, orig
     : item.children.map(build));
 
   function link(node) {
+    const heading = slugs.get(fragmentOf(node.href));
+    if (heading) {
+      const button = make('button', 'md-jump', ...inline(node.children));
+      button.setAttribute('type', 'button');
+      collect.jumps.push({ el: button, heading });
+      return button;
+    }
     const href = linkHref(node.href, { origin });
     const label = plain(node);
     const shown = href ?? node.href;
@@ -695,13 +783,28 @@ export function renderMarkdown(tree, { document: doc = globalThis.document, orig
     return make('span', 'md-link', anchor, ...address);
   }
 
+  /** The content of a code block: its text, cut into coloured pieces where the language has them. */
+  function codeText(node) {
+    const pieces = highlight(node.lang, node.text, spans);
+    if (!pieces) return [text(node.text)];
+    return pieces.map(piece => {
+      if (!piece.type) return text(piece.text);
+      spans--;
+      return make('span', `md-tok-${piece.type}`, text(piece.text));
+    });
+  }
+
   function build(node) {
     switch (node.type) {
       case 'text': return text(node.value);
-      case 'heading': return make(HEADINGS[Math.min(6, Math.max(1, node.level)) - 1], null, ...inline(node.children));
+      case 'heading': {
+        const el = make(HEADINGS[Math.min(6, Math.max(1, node.level)) - 1], null, ...inline(node.children));
+        if (collect) headings.get(node).el = el;
+        return el;
+      }
       case 'paragraph': return make('p', null, ...inline(node.children));
       case 'code': {
-        const pre = make('pre', null, make('code', null, text(node.text)));
+        const pre = make('pre', null, make('code', null, ...codeText(node)));
         return node.lang ? make('div', 'md-code', make('span', 'md-lang', text(node.lang)), pre) : make('div', 'md-code', pre);
       }
       case 'blockquote': return make('blockquote', null, ...node.children.map(build));
@@ -722,7 +825,12 @@ export function renderMarkdown(tree, { document: doc = globalThis.document, orig
       case 'codespan': return make('code', null, text(node.text));
       case 'br': return make('br');
       case 'link': return link(node);
-      case 'image': return make('span', 'md-img', text(`[이미지: ${node.alt}]`));
+      case 'image': {
+        const alt = altOf(node);
+        const el = make('span', 'md-img', text(imageText('loading', alt)));
+        collect?.images.push({ el, src: node.src, alt });
+        return el;
+      }
       case 'truncated': return node.inline
         // In running text (a paragraph, a mark, a cell): phrasing elements only.
         ? make('span', 'md-limit', make('span', 'md-limit-note', text(LIMIT_NOTE.inline)), text(' '), make('code', null, text(node.text)))

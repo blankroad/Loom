@@ -27,6 +27,7 @@ import { checkSerialDevice, openUart, validateUart } from './transports/uart.mjs
 import { openCan, validateCan } from './transports/can.mjs';
 import { openEth, validateEth } from './transports/eth.mjs';
 import { checkDocFile, docPathProblem, docRealPath, openDoc } from './transports/doc.mjs';
+import { imageError, readDocImage } from './transports/doc-image.mjs';
 
 export const KINDS = ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'];
 // Capture panes display traffic and never take input.
@@ -153,7 +154,7 @@ export class Workspace {
       can: transports.can ?? openCan,
       eth: transports.eth ?? openEth,
       doc: transports.doc ?? openDoc,
-      // { fs, timers, now } for the document watcher (tests); the defaults are real.
+      // { fs, timers, now } for the document watcher, imageFs for its images (tests); the defaults are real.
       docOptions: transports.docOptions ?? {},
     };
   }
@@ -202,6 +203,27 @@ export class Workspace {
     if (pane.kind !== 'doc' || !pane.session) throw httpError(404, 'Pane ' + id + ' is not a document pane');
     this.#current(id, run);
     return { run: pane.run, ...pane.session.snapshot() };
+  }
+
+  /**
+   * An image beside the Markdown document of pane `id`, as the window shows version `version` of
+   * run `run` (src/transports/doc-image.mjs readDocImage). The document must be `ok` at that
+   * version before and after the read: 409 img_changed otherwise, 404 for any other pane.
+   */
+  async docImage(id, { run, version, path }, { ifNoneMatch = null, signal = null } = {}) {
+    const current = () => {
+      const pane = this.get(id);
+      const shown = pane.kind === 'doc' ? pane.session?.snapshot() : null;
+      if (shown?.format !== 'markdown') throw httpError(404, 'Pane ' + id + ' is not a Markdown document pane');
+      this.#current(id, run);
+      if (shown.state !== 'ok' || shown.version !== version) throw imageError('img_changed');
+      return pane;
+    };
+    const { path: doc } = current().session.view();
+    const { imageFs } = this.transports.docOptions;
+    const image = await readDocImage({ doc, path, root: this.docRoot, platform: this.platform, ifNoneMatch, signal, ...(imageFs ? { fs: imageFs } : {}) });
+    current();
+    return image;
   }
 
   get(id) {

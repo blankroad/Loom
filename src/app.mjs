@@ -13,7 +13,9 @@
 // destination or UART path. The naming rules for agent panes, reuse by purpose and group, rename,
 // show requests and tidy are the workspace's (src/workspace.mjs). GET /api/whoami tells a client
 // which API version this server speaks (API_VERSION). A document pane's text comes only from
-// GET /api/panes/ID/doc?run=RUN, never from the static web paths.
+// GET /api/panes/ID/doc?run=RUN, never from the static web paths. The pictures beside a Markdown
+// document come only from GET /api/panes/ID/image?run=RUN&version=N&path=REL, to the user only
+// (src/transports/doc-image.mjs); If-None-Match gives 304 while the file is the same.
 //
 // Input control is POST /api/panes/ID/control with { action }: take { run?, controlRevision? },
 // release { generation, ready?, inputRevision?, run? }, force { run, controlRevision? } (named
@@ -31,6 +33,7 @@ import { fileURLToPath } from 'node:url';
 
 import { AGENT_ID_RULE, validAgentId } from './agent-id.mjs';
 import { API_VERSION, MAX_WAIT_MS } from './config.mjs';
+import { imageError } from './transports/doc-image.mjs';
 import { httpError } from './workspace.mjs';
 
 const require = createRequire(import.meta.url);
@@ -63,6 +66,7 @@ const SECURITY_HEADERS = {
 };
 const PAGE_POLICY = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
   + "connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+const IMAGE_POLICY = "default-src 'none'; sandbox";
 
 function send(res, status, body, headers = {}) {
   const text = JSON.stringify(body);
@@ -207,6 +211,12 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       if (method !== 'GET') throw httpError(405, 'Use GET');
       return send(res, 200, workspace.docSnapshot(id, url.searchParams.get('run')));
     }
+    if (action === 'image') {
+      // A picture beside a Markdown document, for the window only: ?run=RUN&version=N&path=REL.
+      if (method !== 'GET') throw httpError(405, 'Use GET');
+      if (who !== 'human') throw httpError(403, 'Only the window reads the images of a document');
+      return sendImage(req, res, id, url.searchParams);
+    }
     if (method !== 'POST') throw httpError(405, 'Use POST');
     workspace.get(id); // 404 before reading the body
     const request = await body(req);
@@ -227,6 +237,29 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     }
     if (action === 'reveal') return send(res, 200, { pane: workspace.view(workspace.reveal(id, who, request)) });
     throw httpError(404, 'Not found');
+  }
+
+  // Nothing of the file is sent before every check has passed. The headers keep an SVG inert even if
+  // something other than an <img> were to open it.
+  async function sendImage(req, res, id, query) {
+    const fields = [...query.keys()];
+    const [run, version, path] = ['run', 'version', 'path'].map(name => query.get(name));
+    if (fields.length !== 3 || !run || !/^\d{1,15}$/.test(version ?? '') || !path) throw imageError('img_path');
+    const abort = new AbortController();
+    res.once('close', () => abort.abort());
+    let image;
+    try {
+      image = await workspace.docImage(id, { run, version: Number(version), path }, { ifNoneMatch: req.headers['if-none-match'] ?? null, signal: abort.signal });
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      throw error;
+    }
+    if (abort.signal.aborted) return;
+    const headers = { ...SECURITY_HEADERS, 'Content-Security-Policy': IMAGE_POLICY, 'Cache-Control': 'no-store', ETag: image.etag };
+    if (image.unchanged) { res.writeHead(304, headers); return res.end(); }
+    res.writeHead(200, { ...headers, 'Content-Type': image.type, 'Content-Length': image.data.length,
+      ...(image.width === null ? {} : { 'X-Loom-Image-Size': image.width + 'x' + image.height }) });
+    res.end(image.data);
   }
 
   function serveFile(req, res, file, type) {

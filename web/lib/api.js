@@ -5,6 +5,8 @@
 import { releaseBody } from './gesture.js';
 
 const TOKEN_KEY = 'loom.browserToken';
+/** The picture types the server sends (src/transports/doc-image.mjs). */
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml'];
 
 export class ApiError extends Error {
   constructor(status, message, reason = null) {
@@ -57,14 +59,43 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
     });
     let payload = null;
     try { payload = await reply.json(); } catch { /* non-JSON error page */ }
-    if (!reply.ok) {
-      const message = payload && typeof payload.error === 'string' ? payload.error : `HTTP ${reply.status}`;
-      throw new ApiError(reply.status, message, payload && typeof payload.reason === 'string' ? payload.reason : null);
-    }
+    if (!reply.ok) throw refusal(reply.status, payload);
     return payload ?? {};
   }
 
+  const refusal = (status, payload) => new ApiError(status, payload && typeof payload.error === 'string' ? payload.error : `HTTP ${status}`,
+    payload && typeof payload.reason === 'string' ? payload.reason : null);
+
   const pane = id => '/panes/' + encodeURIComponent(String(id));
+
+  /**
+   * A picture beside the document a doc pane shows at `version`: { unchanged: true } while the file
+   * is the one `etag` names, else { type, etag, bytes, pixels, read(), cancel() }. The sizes come
+   * before the content, so the caller can leave it. Refusals have an img_* reason.
+   */
+  async function docImage(id, run, version, path, { etag = null, signal } = {}) {
+    const headers = { Accept: IMAGE_TYPES.join(', ') };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    if (etag) headers['If-None-Match'] = etag;
+    const reply = await fetchImpl(base + pane(id) + '/image?' + new URLSearchParams({ run, version, path }), {
+      method: 'GET', headers, signal, cache: 'no-store', credentials: 'omit', redirect: 'error',
+    });
+    if (reply.status === 304) return { unchanged: true };
+    if (!reply.ok) throw refusal(reply.status, await reply.json().catch(() => null));
+    const cancel = () => { reply.body?.cancel().catch(() => {}); };
+    const type = (reply.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    const bytes = Number(reply.headers.get('content-length'));
+    const size = /^(\d{1,9})x(\d{1,9})$/.exec(reply.headers.get('x-loom-image-size') ?? '');
+    if (!IMAGE_TYPES.includes(type) || !(bytes > 0)) { cancel(); throw new ApiError(415, 'The reply is not a picture', 'img_type'); }
+    return {
+      unchanged: false, type, etag: reply.headers.get('etag'), bytes, pixels: size ? Number(size[1]) * Number(size[2]) : 0, cancel,
+      read: async () => {
+        const data = await reply.arrayBuffer();
+        if (data.byteLength !== bytes) throw new ApiError(502, 'The picture is incomplete');
+        return data;
+      },
+    };
+  }
   const control = (id, body) => request(pane(id) + '/control', { method: 'POST', body }).then(r => r.pane);
   const expected = ({ run, controlRevision }) => ({ ...(run === undefined ? {} : { run }), ...(controlRevision === undefined ? {} : { controlRevision }) });
   return {
@@ -101,6 +132,7 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
      * readAt, text}. 409 (reason run_changed) when the pane is now another run.
      */
     doc: (id, run, signal) => request(pane(id) + '/doc?run=' + encodeURIComponent(String(run)), { signal }),
+    docImage,
   };
 }
 

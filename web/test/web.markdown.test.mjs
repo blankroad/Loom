@@ -291,7 +291,7 @@ test('a link label never holds another link: an address as the label stays its t
   // An image in a label (a badge) still shows.
   const badge = inlineOf('[![CI](badge.svg)](https://ci.example/)');
   assert.equal(links(badge).length, 1);
-  assert.deepEqual(links(badge)[0].children, [{ type: 'image', alt: 'CI' }]);
+  assert.deepEqual(links(badge)[0].children, [{ type: 'image', src: 'badge.svg', alt: 'CI' }]);
   // Outside a label nothing changed.
   assert.equal(links(inlineOf('https://a.example/ and <https://b.example/> and [c](https://c.example/)')).length, 3);
 });

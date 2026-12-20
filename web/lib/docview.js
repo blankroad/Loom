@@ -13,7 +13,13 @@
 // reports, arriving while hidden, or after the view was disposed, is dropped. Errors and dropped
 // replies are asked again on the next list tick (web/app.js polls the list every second); 401
 // goes to the sign-in flow.
+//
+// A Markdown page gets its pictures from lib/docimages.js. With two headings or more, a Contents
+// button beside the strip opens a list of them over the body; it and a link to a heading scroll
+// the body only. The reading place (the nearest heading above and the distance from it) is kept
+// when the file changes and when a picture arrives.
 
+import { DocImages } from './docimages.js';
 import { parseMarkdown, renderMarkdown, visible } from './markdown.js';
 import { hasMenu, selectionIn } from './menu.js';
 import { creatorName } from './tabs.js';
@@ -101,7 +107,7 @@ export function anchorTop(anchor, headings) {
   return null;
 }
 
-const isHeading = node => /^H[1-6]$/.test(node.tagName ?? '');
+let views = 0;
 
 /** A link on the page has its own menu. */
 function markLinks(node) {
@@ -111,26 +117,15 @@ function markLinks(node) {
   }
 }
 
-function headingsOf(root) {
-  const out = [];
-  const walk = node => {
-    for (const child of node.children ?? []) {
-      if (isHeading(child)) out.push({ key: `${child.tagName}:${child.textContent}`, top: child.offsetTop });
-      else walk(child);
-    }
-  };
-  if (root) walk(root);
-  return out;
-}
-
 export class DocView {
   /**
    * @param {object} info the pane's list record (kind 'doc', with `doc`)
-   * @param {object} options api (with doc(id, run, signal)), isVisible(), authFailed(),
-   *   gone() (the pane is not there: list again), notify(text), document, origin
+   * @param {object} options api (with doc(id, run, signal) and docImage), isVisible(),
+   *   authFailed(), gone() (the pane is not there: list again), notify(text), document, origin,
+   *   images (tests: now, toDataUrl and decode of lib/docimages.js)
    */
   constructor(info, { api, isVisible = () => true, authFailed = () => {}, gone = () => {}, notify = () => {},
-    document: doc = globalThis.document, origin = globalThis.location?.origin ?? null } = {}) {
+    document: doc = globalThis.document, origin = globalThis.location?.origin ?? null, images = {} } = {}) {
     this.api = api;
     this.isVisible = isVisible;
     this.authFailed = authFailed;
@@ -149,7 +144,12 @@ export class DocView {
     this.stopped = false;
     this.disposed = false;
     this.mdRoot = null;
+    this.headings = [];
     this.frame = null;
+    this.images = new DocImages({
+      api, id: info.id, run: info.run, document: doc, isVisible: () => this.isVisible(), place: change => this.keepPlace(change),
+      authFailed: () => { this.stop(); this.authFailed(); }, gone: () => this.gone(), ...images,
+    });
     this.buildDom();
     this.renderStrip();
     this.tick();
@@ -176,12 +176,38 @@ export class DocView {
     this.strip = this.make('div', 'doc-strip');
     this.strip.append(parts.label, parts.by, parts.path, parts.state);
     this.strip.setAttribute('role', 'note');
+    // Beside the strip, not in it: a note holds no controls.
+    this.tocBtn = this.make('button', 'doc-toc-button', 'Contents');
+    this.tocBtn.setAttribute('type', 'button');
+    this.tocBtn.setAttribute('aria-expanded', 'false');
+    this.tocBtn.hidden = true;
+    this.head = this.make('div', 'doc-head');
+    this.head.append(this.strip, this.tocBtn);
+    this.toc = this.make('nav', 'doc-toc');
+    this.toc.id = `loom-doc-toc-${++views}`;
+    this.toc.setAttribute('aria-label', 'Contents');
+    this.toc.hidden = true;
+    this.tocBtn.setAttribute('aria-controls', this.toc.id);
     this.empty = this.make('p', 'doc-empty');
     this.body = hasMenu(this.make('div', 'doc-body'));
     this.body.tabIndex = 0;
     this.body.append(this.empty);
+    this.main = this.make('div', 'doc-main');
+    this.main.append(this.toc, this.body);
     this.root = this.make('div', 'docview');
-    this.root.append(this.strip, this.body);
+    this.root.append(this.head, this.main);
+
+    this.tocBtn.addEventListener('click', () => (this.toc.hidden ? this.openToc() : this.closeToc()));
+    this.body.addEventListener('pointerdown', () => this.closeToc());
+    for (const part of [this.tocBtn, this.toc]) {
+      part.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || this.toc.hidden) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeToc();
+        this.tocBtn.focus();
+      });
+    }
   }
 
   /** A newer list record of the same pane run. */
@@ -198,10 +224,14 @@ export class DocView {
    */
   tick() {
     if (this.disposed || this.stopped) return;
-    if (!this.isVisible()) { if (this.inflight) this.hide(); return; }
+    if (!this.isVisible()) {
+      if (this.inflight) this.hide();
+      else this.images.hide();
+      return;
+    }
     if (this.inflight) return;
     const want = this.info?.doc?.version;
-    if (this.shown && !this.retry && !this.again && !(Number.isSafeInteger(want) && want > this.shown.version)) return;
+    if (this.shown && !this.retry && !this.again && !(Number.isSafeInteger(want) && want > this.shown.version)) { this.images.tick(); return; }
     this.fetch();
   }
 
@@ -216,6 +246,7 @@ export class DocView {
   hide() {
     if (this.inflight) { this.inflight.abort(); this.inflight = null; }
     this.again = true;
+    this.images.hide();
   }
 
   async fetch() {
@@ -262,28 +293,131 @@ export class DocView {
       else this.showMarkdown(text);
     }
     this.renderStrip();
+    // Stale content keeps the pictures it has; only the file's present content is asked about.
+    this.images.follow({ version: snapshot.version, ok: snapshot.state === 'ok' });
   }
 
   showMarkdown(text) {
     if (this.frame) { this.frame.remove(); this.frame = null; }
-    const place = this.mdRoot ? pickAnchor(headingsOf(this.mdRoot), this.body.scrollTop) : null;
+    const place = this.mdRoot ? pickAnchor(this.tops(), this.body.scrollTop) : null;
     const scrollTop = this.body.scrollTop;
+    this.clearPage();
+    if (text) {
+      const collect = {};
+      const root = renderMarkdown(parseMarkdown(text), { document: this.d, origin: this.origin, collect });
+      markLinks(root);
+      for (const { el, heading } of collect.jumps) el.addEventListener('click', () => this.goTo(heading));
+      // Pictures still held go in before the page does, so nothing moves.
+      this.images.set(collect.images);
+      this.mdRoot = root;
+      this.headings = collect.headings;
+      this.body.append(root);
+      this.layout(root);
+      this.body.scrollTop = anchorTop(place, this.tops()) ?? scrollTop;
+    } else {
+      this.images.set([]);
+    }
+    this.renderToc();
+  }
+
+  /** Take the Markdown page away; its pictures stay with lib/docimages.js until the next set(). */
+  clearPage() {
     this.mdRoot?.remove();
     this.mdRoot = null;
-    if (text) {
-      this.mdRoot = renderMarkdown(parseMarkdown(text), { document: this.d, origin: this.origin });
-      markLinks(this.mdRoot);
-      this.body.append(this.mdRoot);
-      this.layout(this.mdRoot);
-      this.body.scrollTop = anchorTop(place, headingsOf(this.mdRoot)) ?? scrollTop;
+    this.headings = [];
+  }
+
+  /** Where each heading is now. */
+  tops() {
+    return this.headings.map(({ key, el }) => ({ key, top: el.offsetTop }));
+  }
+
+  /** Run a change of the page that may move its text, and stay at the same distance from the same heading. */
+  keepPlace(change) {
+    if (!this.mdRoot) { change(); return; }
+    const place = pickAnchor(this.tops(), this.body.scrollTop);
+    change();
+    if (!place) return;
+    this.layout(this.mdRoot);
+    const top = anchorTop(place, this.tops());
+    if (top !== null && top !== this.body.scrollTop) this.body.scrollTop = top;
+  }
+
+  // ---- contents ----
+
+  /** Bring a heading to the top of the body, as far as the body scrolls, and read on from there. */
+  goTo(heading) {
+    if (this.disposed || !this.headings.includes(heading)) return;
+    this.closeToc();
+    this.body.scrollTop = heading.el.offsetTop;
+    this.focus();
+  }
+
+  openToc() {
+    if (this.tocBtn.hidden) return;
+    this.toc.hidden = false;
+    this.tocBtn.setAttribute('aria-expanded', 'true');
+    this.fillToc().focus();
+  }
+
+  closeToc() {
+    if (this.toc.hidden) return;
+    this.toc.hidden = true;
+    this.toc.replaceChildren();
+    this.tocBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  /** Write the list; returns the button of the section being read, or of the first one. */
+  fillToc() {
+    const place = pickAnchor(this.tops(), this.body.scrollTop);
+    const same = this.headings.filter(each => each.key === place?.key);
+    const now = same[place?.n ?? 0] ?? this.headings[0];
+    const list = this.make('ul');
+    this.tocItems = this.headings.map(heading => {
+      const button = this.make('button', `doc-toc-item doc-toc-l${heading.level}`, visible(heading.text) || 'Section');
+      button.setAttribute('type', 'button');
+      if (heading === now) button.setAttribute('aria-current', 'true');
+      button.addEventListener('click', () => this.goTo(heading));
+      const item = this.make('li');
+      item.append(button);
+      list.append(item);
+      return { heading, button };
+    });
+    this.toc.replaceChildren(list);
+    return this.tocItems.find(each => each.heading === now).button;
+  }
+
+  /** After the page changed: the button where there is something to list, and an open list kept up to date. */
+  renderToc() {
+    const none = this.headings.length < 2;
+    const at = this.d.activeElement;
+    if (none) {
+      const inside = at === this.tocBtn || (!this.toc.hidden && this.toc.contains(at));
+      this.closeToc();
+      this.tocBtn.hidden = true;
+      if (inside) this.focus();
+      return;
     }
+    this.tocBtn.hidden = false;
+    if (this.toc.hidden) return;
+    const index = this.tocItems.findIndex(each => each.button === at);
+    // The heading in focus is found again as the reading place is, by its key and its turn among
+    // equal keys: its slug may be another heading's now.
+    const { key } = this.tocItems[index]?.heading ?? {};
+    const sameKey = items => items.filter(each => each.heading.key === key);
+    const n = sameKey(this.tocItems.slice(0, Math.max(0, index))).length;
+    this.fillToc();
+    if (index < 0) return;
+    (sameKey(this.tocItems)[n] ?? this.tocItems[Math.min(index, this.tocItems.length - 1)]).button.focus();
   }
 
   /** Reading offsetTop lays the page out in a browser; tests set positions here. */
   layout() {}
 
   showHtml(text) {
-    if (this.mdRoot) { this.mdRoot.remove(); this.mdRoot = null; }
+    this.clearPage();
+    this.images.set([]);
+    this.renderToc();
     if (!this.frame) {
       const frame = this.d.createElement('iframe');
       // No permission at all, set before the frame is in the page: no script, form, popup,
@@ -337,7 +471,7 @@ export class DocView {
   menuAbout(target, { byKey = false } = {}) {
     const source = { path: this.parts.path.title, file: this.parts.file.textContent };
     const root = this.mdRoot;
-    if (!root || this.strip.contains(target)) return { markdown: false, source };
+    if (!root || this.head.contains(target) || this.toc.contains(target)) return { markdown: false, source };
     const { range, text = '', crosses = false } = selectionIn(root);
     const from = range?.startContainer;
     const on = byKey && target === this.body && from ? (from.nodeType === 3 ? from.parentNode : from) : target;
@@ -365,11 +499,13 @@ export class DocView {
     this.stopped = true;
     this.inflight?.abort();
     this.inflight = null;
+    this.images.cancel();
   }
 
   dispose() {
     this.disposed = true;
     this.stop();
+    this.images.dispose();
     this.root.remove();
   }
 }

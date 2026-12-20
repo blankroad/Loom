@@ -334,7 +334,19 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
    the document's own CSS (inside its frame) nor a long title can cover it. The path loses its
    start first; the file name keeps its end. */
 .docview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.doc-strip { flex: none; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 1px; padding: 2px 6px; font-size: 11px; line-height: 15px; background: #10161d; border-bottom: 1px solid var(--line); }
+.doc-head { flex: none; display: flex; align-items: flex-start; background: #10161d; border-bottom: 1px solid var(--line); }
+.doc-strip { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; row-gap: 1px; padding: 2px 6px; font-size: 11px; line-height: 15px; }
+.doc-toc-button { flex: none; margin: 1px 3px 0 0; padding: 0 6px; min-height: 0; font-size: 11px; line-height: 15px; }
+.doc-toc-button[aria-expanded="true"] { background: #22303d; }
+.doc-main { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+/* the headings, over the body's top right corner; a long list scrolls in itself */
+.doc-toc { position: absolute; z-index: 2; top: 0; right: 0; max-width: min(100%, 420px); max-height: 100%; overflow: auto; background: var(--head); border: 1px solid #3a4a5a; border-top: 0; border-radius: 0 0 0 5px; box-shadow: 0 6px 20px rgb(0 0 0 / .5); }
+.doc-toc ul { list-style: none; margin: 0; padding: 4px; }
+.doc-toc-item { display: block; width: 100%; padding: 2px 8px; border: 0; border-radius: 3px; background: none; text-align: left; font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+.doc-toc-item[aria-current] { color: var(--human); font-weight: 650; }
+.doc-toc-l2 { padding-left: 20px; }
+.doc-toc-l3 { padding-left: 32px; }
+.doc-toc-l4, .doc-toc-l5, .doc-toc-l6 { padding-left: 44px; color: var(--muted); }
 .doc-strip > * { min-width: 0; white-space: nowrap; }
 .doc-label { flex: none; font-weight: 650; color: var(--text); }
 .doc-by { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; color: var(--agent); }
@@ -346,7 +358,8 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .doc-state[data-level="warn"] { color: #0b0f14; background: var(--warn); font-weight: 700; padding: 0 4px; border-radius: 3px; }
 .doc-state[data-level="warn"]::before { content: none; }
 .doc-state[data-level="bad"] { color: var(--bad); font-weight: 700; }
-.doc-body { flex: 1; min-height: 0; overflow: auto; position: relative; background: #0b0f14; scrollbar-width: thin; scrollbar-color: #2b3642 transparent; }
+/* the view keeps the reading place itself (lib/docview.js), the same way in every engine */
+.doc-body { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; position: relative; background: #0b0f14; scrollbar-width: thin; scrollbar-color: #2b3642 transparent; }
 .doc-body:focus-visible { outline: 2px solid var(--human); outline-offset: -2px; }
 .doc-empty { margin: 0; padding: 10px 12px; color: var(--muted); }
 .docview[data-level="bad"] .doc-empty { color: var(--bad); }
@@ -381,6 +394,19 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .md-url { font: 10.5px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .md-task { font-family: var(--mono); }
 .md-img { color: var(--muted); font-style: italic; }
+.md-image { max-width: 100%; height: auto; vertical-align: middle; }
+.md .md-jump { display: inline; min-height: 0; padding: 0; border: 0; border-radius: 2px; background: none; font: inherit; color: var(--agent); text-decoration: underline; text-align: inherit; }
+/* code colours (lib/highlight.js), each at least 4.5:1 on the code background #111821 */
+.md-tok-com { color: #8c9aa8; }
+.md-tok-str { color: #a5d6a7; }
+.md-tok-num, .md-tok-lit { color: #f2b27a; }
+.md-tok-kw { color: #cba6f7; }
+.md-tok-pre { color: #e3c46b; }
+.md-tok-key { color: #79b8ff; }
+.md-tok-var { color: #7fdbe0; }
+.md-tok-add { color: #7ee2a8; }
+.md-tok-del { color: #ff8b84; }
+.md-tok-meta { color: #79b8ff; }
 .md-limit { margin: .75em 0; }
 .md-limit-note { margin: 0 0 4px; padding: 3px 8px; color: #0b0f14; background: var(--warn); border-radius: 3px; font-weight: 650; }
 span.md-limit { margin: 0; }
