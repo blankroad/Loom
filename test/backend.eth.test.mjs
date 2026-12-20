@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { main } from '../src/cli.mjs';
 import { readCapture } from '../src/eth/analyze.mjs';
@@ -222,7 +223,7 @@ test('eth commands refuse a missing file, and export keeps timestamps a nanoseco
   assert.equal(existsSync(join(dir, 'x.pcapng')), false, 'no output from a missing source');
   // r1-sol.pcapng has microsecond ticks beyond what u64 nanoseconds hold: the export falls back to
   // microseconds and keeps every timestamp.
-  const fixture = new URL('./fixtures/eth/r1-sol.pcapng', import.meta.url).pathname;
+  const fixture = fileURLToPath(new URL('./fixtures/eth/r1-sol.pcapng', import.meta.url));
   const out = join(dir, 'sol.pcapng');
   assert.equal(await main(['eth', 'export', fixture, '--display', 'frame.len > 0', '--out', out], { env, stdout }), 0);
   assert.deepEqual(readCapture(out).packets.map(p => p.tsNs), readCapture(fixture).packets.map(p => p.tsNs));

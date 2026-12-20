@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 import { main, stripAnsi } from '../src/cli.mjs';
 import { API_VERSION } from '../src/config.mjs';
@@ -208,8 +209,8 @@ test('stripAnsi removes escapes, OSC clipboard writes and stray controls', () =>
 
 test('a reader that closes early ends the CLI quietly', async () => {
   // `loom … | head`: the pipe is closed before the CLI writes; no EPIPE stack, exit 0.
-  const child = spawn(process.execPath, [new URL('../src/cli.mjs', import.meta.url).pathname, 'eth', 'list',
-    new URL('./fixtures/eth/r1-sol.pcapng', import.meta.url).pathname], {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/cli.mjs', import.meta.url)), 'eth', 'list',
+    fileURLToPath(new URL('./fixtures/eth/r1-sol.pcapng', import.meta.url))], {
     env: { ...process.env, LOOM_SESSION_FILE: '/nonexistent/loom-session.json' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout.destroy();
