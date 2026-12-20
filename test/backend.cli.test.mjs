@@ -50,7 +50,8 @@ test('a missing or refused LOOM_AGENT is exit 2 with the fix and no request; hel
   const requests = [];
   const fake = await fakeAgentSocket(context, (req, res) => { requests.push(req.url); res.end('{}'); }, { greet: false });
   const commands = [['list'], ['whoami'], ['open', 'shell', '--name', 'build', '--group', 'fw'], ['read', '1'], ['search', '1', '--literal', 'x'],
-    ['send', '1', 'x'], ['take', '1', '--force'], ['tidy', '--group', 'fw'], ['eth', 'list', '3']];
+    ['send', '1', 'x'], ['take', '1', '--force'], ['tidy', '--group', 'fw'], ['eth', 'list', '3'],
+    ['tab', 'list'], ['tab', 'new', 'x'], ['tab', 'rm', 't1'], ['move', '1', '--tab', 't1']];
   for (const args of commands) {
     for (const extra of [{}, { LOOM_AGENT: '' }]) {
       const result = await cli(args, { LOOM_SESSION_FILE: fake.sessionFile, ...extra });
@@ -90,7 +91,8 @@ test('each command asks for the server version once; another one gets no further
     odd({}), odd({ principal: 'agent' }), odd({ agent: 'alice' }), odd({ principal: 'agent', agent: 7 }), odd({ principal: 'agent', agent: 'bob' }),
     odd({ principal: 'human', agent: null }), { status: 404, text: '{"error":"Not found"}' }, { status: 405, text: '{"error":"Use POST"}' }]) {
     for (const args of [['whoami'], ['list', '--mine'], ['open', 'shell', '--name', 'build', '--group', 'fw'], ['rename', '7', 'x'], ['show', '7'],
-      ['tidy', '--group', 'fw', '--apply', '7:r-7'], ['take', '7'], ['take', '7', '--force'], ['share', '7'], ['search', '7', '--literal', 'x']]) {
+      ['tidy', '--group', 'fw', '--apply', '7:r-7'], ['take', '7'], ['take', '7', '--force'], ['share', '7'], ['search', '7', '--literal', 'x'],
+      ['tab', 'list'], ['tab', 'new', 'x'], ['tab', 'rm', 't1'], ['move', '7', '--tab', 't1'], ['move', '7', '--new-tab', 'x']]) {
       requests.length = 0;
       const result = await cli(args, env);
       assert.deepEqual([result.code, result.out], [1, ''], reply.text + ' ' + args.join(' '));

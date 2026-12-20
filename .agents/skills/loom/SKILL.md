@@ -56,6 +56,7 @@ loom eth list ./bench.pcapng          # a file needs no running Loom and no name
 - Report success only after a fresh completion marker, printed after your submission. A search that finds nothing counts only when it says `complete`.
 - **Report.** Write a temporary file in the same folder and rename it over FILE; the same pane then shows the new version ([details](references/doc.md)).
 - `loom show ID` asks the user to look. The window shows a notice and a badge and stays where it is, so also give the ID in your message. It does not mean the user saw it.
+- `loom tab list`, `tab new NAME`, `tab rm TAB` and `move ID --tab TAB` (or `--new-tab NAME`) arrange the window's tabs for everyone; nothing is closed ([details](references/terminals.md#groups-and-tabs)).
 
 ## 3. Rules
 

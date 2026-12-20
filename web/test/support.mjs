@@ -337,14 +337,16 @@ export async function harness(t, info, makeWs = null) {
 export async function appHarness(t, info) {
   const controls = [];
   const lists = [];
+  const list = () => new Promise((resolve, reject) => lists.push({ resolve, reject }));
+  const layout = { instance: 'loom-1', revision: 1, tabs: [{ id: 'main', label: 'Main', group: null, index: 1, panes: [info.id] }], lastChange: null };
   const control = name => (id, ...args) => new Promise((resolve, reject) => controls.push({ name, id, args, resolve, reject }));
   const h = await harness(t, info, async ({ api, notify }) => {
     const Workspace = await loadWorkspace();
     const quiet = Object.fromEntries(['renderTabs', 'refreshPeers', 'reactToReveals', 'setOnline', 'refresh', 'goTo', 'focus', 'authFailed'].map(name => [name, () => {}]));
     return Object.assign(Object.create(Workspace.prototype), quiet, {
       api: { ...api, take: control('take'), share: control('share'), guard: control('guard'), release: control('release'),
-        list: () => new Promise((resolve, reject) => lists.push({ resolve, reject })) },
-      notify, canReopen: () => true, views: new Map(), closed: new Set(), tabs: [], inputSeen: new Map(), inputNotices: new Map(), listed: true, creating: 0, finder: null,
+        list, snapshot: () => list().then(panes => ({ panes, layout })) },
+      notify, canReopen: () => true, views: new Map(), closed: new Set(), tabs: [], layout, inputSeen: new Map(), inputNotices: new Map(), listed: true, finder: null,
     });
   });
   h.ws.views.set(info.id, h.view);
@@ -380,7 +382,7 @@ export function fakePage() {
   make('nav', 'tabs', bar);
   make('button', 'new-tab', bar);
   make('input', 'new-tab-name', bar, { hidden: true, value: '' });
-  make('span', 'grow', bar);
+  make('span', 'grow', bar, { className: 'grow' });
   make('span', 'conn', bar, { hidden: true });
   make('button', 'split-right', bar);
   make('button', 'split-down', bar);
@@ -412,27 +414,107 @@ export function fakePage() {
   return { doc, view };
 }
 
-const emptyStore = () => {
-  const values = new Map();
-  return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) };
-};
+/** A browser store; `values` are what it holds. */
+export const emptyStore = (values = new Map()) => (
+  { values, getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) });
+
+/** A refusal as lib/api.js throws it. */
+export const refusal = (status, reason, message = reason) => Object.assign(new Error(message), { status, reason });
+
+/**
+ * The server's side of the tabs, as plain as the window needs it (the real one: src/tabs.mjs and
+ * its own tests). Panes without a place go to main or to one tab per group; `set` puts them
+ * anywhere, as a change by `by`. Every change raises `layout.revision`.
+ */
+function fakeTabs(h, instance) {
+  const layout = { instance, revision: 1, tabs: [{ id: 'main', label: 'Main', group: null, index: 1, panes: [] }], lastChange: null };
+  let next = 1;
+  const add = (label, group = null) => {
+    const tab = { id: 't' + next, label: label ?? 'Tab ' + next, group, index: 1, panes: [] };
+    next += 1;
+    layout.tabs.push(tab);
+    return tab;
+  };
+  const tabOf = id => layout.tabs.find(tab => tab.panes.includes(id));
+  const ofGroup = group => (group == null ? layout.tabs[0] : layout.tabs.find(tab => tab.group === group) ?? add(group, group));
+  // Where the user's own go: the group's tab 1, made before its others if it is gone.
+  const firstOf = group => {
+    const at = layout.tabs.findIndex(tab => tab.group === group);
+    if (group == null || at < 0 || layout.tabs[at].index === 1) return ofGroup(group);
+    const tab = add(group, group);
+    layout.tabs.splice(at, 0, layout.tabs.pop());
+    return tab;
+  };
+  const take = id => {
+    const tab = tabOf(id);
+    if (!tab) return null;
+    tab.panes = tab.panes.filter(each => each !== id);
+    if (!tab.panes.length && tab.id !== 'main') layout.tabs = layout.tabs.filter(each => each !== tab);
+    return tab.id;
+  };
+  const commit = (kind, panes, from, to, by = 'human') => {
+    layout.revision += 1;
+    layout.lastChange = { revision: layout.revision, by, kind, panes, from, to };
+  };
+  return {
+    layout, tabOf,
+    copy: () => structuredClone(layout),
+    /** Put what the records say in place: panes gone leave, new ones join. */
+    sync() {
+      const ids = h.records.map(record => record.id);
+      for (const id of layout.tabs.flatMap(tab => tab.panes)) if (!ids.includes(id)) commit('close', [id], take(id), null);
+      for (const { id, group, createdByAgent } of h.records) {
+        if (tabOf(id)) continue;
+        const tab = ofGroup(group);
+        tab.panes.push(id);
+        commit('open', [id], null, tab.id, createdByAgent ?? 'human');
+      }
+    },
+    put(id, tab) { tab.panes.push(id); commit('open', [id], null, tab.id); },
+    add, ofGroup, firstOf,
+    get: id => layout.tabs.find(tab => tab.id === id),
+    move(id, to, by) {
+      const tab = to.tab ? this.get(to.tab) : to.draftGroup ? firstOf(to.draftGroup) : add(to.newTab.name);
+      if (tab.panes.includes(id)) return;
+      const from = take(id);
+      tab.panes.push(id);
+      commit('move', [id], from, tab.id, by);
+    },
+    remove(id, by) {
+      const at = layout.tabs.findIndex(tab => tab.id === id);
+      const [{ panes }] = layout.tabs.splice(at, 1);
+      const to = layout.tabs[at - 1];
+      to.panes.push(...panes);
+      commit('delete', panes, id, to.id, by);
+      return { to: to.id, moved: panes };
+    },
+  };
+}
 
 /**
  * The whole window: a real Workspace, started on `infos`, on a fake page. Control requests wait in
- * `controls`, input in `inputs`; `closes`, `opens` and `renames` record the others. `relist`
- * answers a listing; `confirm` is the answer to questions, all of them kept in `asked`.
- * `clipboard` holds the text and what was written; its reads can be held back.
+ * `controls`, input in `inputs`; `closes` (and what each expected, `expected`), `opens`, `moves`,
+ * `removed` (tabs) and `renames` record the others. `relist` answers a listing; `confirm` is the
+ * answer to questions, all of them kept in `asked`. `clipboard` holds the text and what was
+ * written; its reads can be held back. `h.tabs` are the server's tabs (fakeTabs): `setup` changes
+ * them before the window starts, and `h.old` set there makes it a server without tabs. `restart` is
+ * another run of the server. `session` and `local` are the browser's stores.
  */
-export async function windowHarness(t, infos, { wide = true } = {}) {
+export async function windowHarness(t, infos, { wide = true, instance = 'loom-1', setup = null, session = emptyStore(), local = emptyStore() } = {}) {
   const { doc, view: win } = fakePage();
-  const h = { doc, win, controls: [], inputs: [], closes: [], opens: [], renames: [], asked: [], confirm: true, records: infos.map(info => ({ ...info })) };
+  const h = { doc, win, controls: [], inputs: [], closes: [], expected: [], opens: [], moves: [], removed: [], renames: [], asked: [], confirm: true, records: infos.map(info => ({ ...info })) };
+  h.session = session;
+  h.local = local;
+  h.tabs = fakeTabs(h, instance);
+  h.tabs.sync();
+  setup?.(h);
   h.clipboard = { text: 'echo hi', reads: 0, written: [], read: null };
   const media = new FakeTarget();
   media.matches = wide;
   h.selection = fakeSelection(doc);
   Object.assign(win, {
     getSelection: () => h.selection,
-    innerWidth: 1200, innerHeight: 700, matchMedia: () => media, localStorage: emptyStore(),
+    innerWidth: 1200, innerHeight: 700, matchMedia: () => media, localStorage: local, sessionStorage: session,
     confirm: question => { h.asked.push(question); return typeof h.confirm === 'function' ? h.confirm(question) : h.confirm; },
   });
   const observers = class { observe() {} disconnect() {} };
@@ -448,13 +530,56 @@ export async function windowHarness(t, infos, { wide = true } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const Workspace = await loadWorkspace();
   const control = name => (id, ...args) => new Promise((resolve, reject) => h.controls.push({ name, id, args, resolve, reject }));
+  const viewOf = record => ({ ...record, tab: h.tabs.tabOf(record.id)?.id });
+  /** What GET /api/panes answers now. */
+  h.snapshot = () => (h.old ? { panes: h.records } : { panes: h.records.map(viewOf), layout: h.tabs.copy() });
+  /** Another run of the server, with these panes. */
+  h.restart = (next, records) => {
+    h.records = records.map(record => ({ ...record }));
+    h.tabs = fakeTabs(h, next);
+    h.tabs.sync();
+  };
+  const replyOf = id => ({ pane: viewOf(h.records.find(record => record.id === id)), layout: h.tabs.copy() });
+  const sameInstance = given => { if (given !== h.tabs.layout.instance) throw refusal(409, 'instance_changed'); };
   h.ws = new Workspace({
-    list: async () => h.records.map(record => ({ ...record })),
+    list: async () => h.snapshot().panes,
+    snapshot: async () => h.snapshot(),
+    move: async (id, { instance: given, run }, to) => {
+      h.moves.push([id, to]);
+      sameInstance(given);
+      if (h.records.find(record => record.id === id)?.run !== run) throw refusal(409, 'run_changed');
+      if (to.tab && !h.tabs.get(to.tab)) throw refusal(404, 'tab_gone');
+      h.tabs.move(id, to);
+      return replyOf(id);
+    },
+    removeTab: async (id, shown) => {
+      h.removed.push([id, shown]);
+      sameInstance(shown.instance);
+      const { panes } = h.tabs.get(id) ?? (() => { throw refusal(404, 'tab_gone'); })();
+      if (String([...panes].sort()) !== String([...shown.panes].sort())) throw refusal(409, 'stale_layout');
+      return { removed: id, ...h.tabs.remove(id), layout: h.tabs.copy() };
+    },
     output: () => new Promise(() => {}), doc: () => new Promise(() => {}), resize: async () => {},
     input: (id, data, generation, run) => new Promise((resolve, reject) => h.inputs.push({ id, data, generation, run, resolve, reject })),
     take: control('take'), share: control('share'), guard: control('guard'), release: control('release'),
-    close: async id => { h.closes.push(id); h.records = h.records.filter(record => record.id !== id); },
-    open: async spec => { h.opens.push(spec); const info = pane({ id: 90 + h.opens.length, run: 'new-' + h.opens.length, kind: spec.kind }); h.records.push(info); return info; },
+    close: async (id, expect) => {
+      h.closes.push(id);
+      h.expected.push(expect);
+      if (expect && h.tabs.tabOf(id) && h.tabs.tabOf(id).id !== expect.tab) throw refusal(409, 'stale_layout', `Pane ${id} moved to another tab`);
+      h.records = h.records.filter(record => record.id !== id);
+      h.tabs.sync();
+    },
+    open: async spec => {
+      h.opens.push(spec);
+      const { placement, group = null } = spec;
+      if (placement) sameInstance(placement.instance);
+      const tab = placement ? h.tabs.get(placement.tab) : h.tabs.firstOf(group);
+      if (!tab) throw refusal(404, 'tab_gone');
+      const info = pane({ id: 90 + h.opens.length, run: 'new-' + h.opens.length, kind: spec.kind, group });
+      h.records.push(info);
+      h.tabs.put(info.id, tab);
+      return replyOf(info.id);
+    },
     rename: async (id, run, name) => { h.renames.push([id, run, name]); return { ...h.records.find(record => record.id === id), name }; },
   });
   t.after(() => { for (const view of h.ws.views.values()) view.dispose(); clearTimeout(h.ws.listTimer); restore(); });
@@ -463,6 +588,7 @@ export async function windowHarness(t, infos, { wide = true } = {}) {
   h.relist = async (change = {}) => {
     if (typeof change === 'function') h.records = change(h.records);
     else h.records = h.records.map(record => (record.id === (change.id ?? h.records[0].id) ? { ...record, ...change } : record));
+    h.tabs.sync();
     h.ws.refresh();
     await settle();
   };

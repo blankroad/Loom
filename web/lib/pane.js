@@ -172,7 +172,7 @@ export class PaneView {
 
   buildDom() {
     this.grip = el('span', { className: 'grip', draggable: true, tabIndex: -1 });
-    this.grip.title = 'Drag onto another pane: centre swaps, an edge docks beside it';
+    this.grip.title = 'Drag onto another pane: centre swaps, an edge docks beside it. Drag onto a tab to move it there, or onto + or the space beside it for a new tab';
     this.number = el('b', { className: 'num' });
     this.kind = el('span', { className: 'kind' });
     this.grip.append(this.number, this.kind);
@@ -205,7 +205,7 @@ export class PaneView {
     this.logBtn.setAttribute('aria-pressed', 'false');
     this.logBtn.title = 'Full log view (Ctrl+Shift+L)';
     this.moveSel = el('select', { className: 'move' });
-    this.moveSel.title = 'Swap with another pane (Ctrl+Shift+Alt+Arrow) or move to another tab';
+    this.moveSel.title = 'Swap with another pane (Ctrl+Shift+Alt+Arrow) or move to another or a new tab';
     this.closeBtn = el('button', { type: 'button', className: 'icon close', textContent: '×' });
     // One row in a wide pane. A narrow pane (style.css @container pane) wraps at the break:
     // number, name, rename, move and close stay on the first row; status, creator, marks,

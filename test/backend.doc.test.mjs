@@ -639,7 +639,7 @@ test('6 a document takes no input: take exit 1, send and run exit 3, API 403; th
 
   const details = await cli(['list', '--kind', 'doc', '--details'], alice);
   assert.equal(details.out, [id, 'doc', 'running', 'input:free', 'by:alice', '-', 'group:fw', 'report.md', 'name:build-summary', 'purpose:test-report',
-    'doc:ok v1'].join('\t') + '\n');
+    'tab:t1', 'doc:ok v1'].join('\t') + '\n');
   assert.equal((await cli(['list', '--kind', 'shell'], alice)).out, '');
   assert.equal((await cli(['list', '--kind', 'doc', '--json'], alice)).out, JSON.stringify([after], null, 2) + '\n');
 });

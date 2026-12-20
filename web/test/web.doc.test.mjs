@@ -1166,7 +1166,7 @@ test('a show request on a document is told like any pane\'s', () => {
 
 test('the finder offers doc as a kind', () => {
   const infos = [{ id: 1, run: 'a', kind: 'shell', title: 'shell', createdBy: 'human', status: 'running' }, docInfo()];
-  const tabs = [{ key: 'main', group: null, index: 1, tree: { pane: 1 } }, { key: 'g:1:fw', group: 'fw', index: 1, tree: { pane: 4 } }];
+  const tabs = [{ key: 'main', label: 'Main', group: null, index: 1, tree: { pane: 1 } }, { key: 't1', label: 'fw', group: 'fw', index: 1, tree: { pane: 4 } }];
   const rows = F.rowsFor(infos, tabs);
   assert.deepEqual(F.filterValues(rows).kind, ['shell', 'doc']);
   assert.deepEqual(F.matchRows(rows, { kind: 'doc' }).map(row => row.id), [4]);

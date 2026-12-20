@@ -23,6 +23,12 @@
 // controlRevision? } (the user). The reply is { pane, event? }. POST /api/panes/ID/input takes
 // { data, generation, run? }; the user of a shared pane sends its shareEpoch as generation, and
 // the run.
+//
+// Tabs, for the user and every agent alike: GET /api/panes adds `layout` ({ instance, revision,
+// tabs, lastChange }) and each pane's `tab`. POST /api/tabs { instance, name } makes a tab, POST
+// /api/panes/ID/move { instance, run, and tab, newTab or draftGroup } moves a pane, and DELETE
+// /api/tabs/ID?instance=I&to=TAB&panes=1,2 deletes a tab. Their replies, and an open's, carry the
+// new layout. DELETE /api/panes/ID?instance=I&run=R&tab=TAB closes the pane only as it was shown.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
@@ -163,13 +169,26 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       return send(res, 200, { principal: who === 'human' ? 'human' : 'agent', agent: who === 'human' ? null : who, version: API_VERSION });
     }
     if (parts.length === 1 && parts[0] === 'panes') {
-      if (method === 'GET') return send(res, 200, { panes: workspace.list() });
+      if (method === 'GET') return send(res, 200, { panes: workspace.list(), layout: workspace.layout() });
       if (method === 'POST') {
         // 201 for a new pane; 200 with reused: true when the agent's purpose and group name one.
         const { pane, reused } = workspace.acquire(await body(req), who);
-        return reused ? send(res, 200, { pane: workspace.view(pane), reused: true }) : send(res, 201, { pane: workspace.view(pane) });
+        const reply = { pane: workspace.view(pane), layout: workspace.layout() };
+        return reused ? send(res, 200, { ...reply, reused: true }) : send(res, 201, reply);
       }
       throw httpError(405, 'Use GET or POST');
+    }
+    if (parts[0] === 'tabs' && parts.length <= 2) {
+      if (parts.length === 1) {
+        if (method !== 'POST') throw httpError(405, 'Use POST');
+        return send(res, 201, { tab: workspace.createTab(who, await body(req)), layout: workspace.layout() });
+      }
+      if (method !== 'DELETE') throw httpError(405, 'Use DELETE');
+      const given = name => url.searchParams.get(name) ?? undefined;
+      // "1,2", or empty for an empty tab; a bad ID becomes NaN, which removeTab refuses.
+      const panes = given('panes')?.split(',').filter((id, at, all) => id || all.length > 1).map(id => (/^[1-9][0-9]{0,15}$/.test(id) ? Number(id) : NaN));
+      const result = workspace.removeTab(parts[1], who, { instance: given('instance'), to: given('to'), panes });
+      return send(res, 200, { ...result, layout: workspace.layout() });
     }
     if (parts.length === 1 && parts[0] === 'tidy') {
       if (method !== 'POST') throw httpError(405, 'Use POST');
@@ -196,7 +215,8 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
         return send(res, 200, { pane: workspace.view(workspace.rename(id, who, await body(req))) });
       }
       if (method !== 'DELETE') throw httpError(405, 'Use DELETE or PATCH');
-      await workspace.close(id, who); // listed no more at once; the reply waits for the transport to finish
+      const given = name => url.searchParams.get(name) ?? undefined;
+      await workspace.close(id, who, { instance: given('instance'), run: given('run'), tab: given('tab') }); // listed no more at once; the reply waits for the transport to finish
       return send(res, 200, { ok: true });
     }
     if (action === 'output') {
@@ -234,6 +254,10 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     if (method !== 'POST') throw httpError(405, 'Use POST');
     workspace.get(id); // 404 before reading the body
     const request = await body(req);
+    if (action === 'move') {
+      const pane = workspace.move(id, who, request);
+      return send(res, 200, { pane: workspace.view(pane), layout: workspace.layout() });
+    }
     if (action === 'control') {
       // take, release, force, share or guard. `event` is the input event this request made, if any.
       const { pane, event } = workspace.control(id, who, request);

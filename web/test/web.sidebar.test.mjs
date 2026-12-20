@@ -14,7 +14,7 @@ import { pane as record, windowHarness } from './support.mjs';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const tree = ids => ids.reduce((built, id) => L.split(built, L.ids(built).at(-1), id, 'right'), null);
-const tab = (group, index, ids) => ({ key: T.tabKey(group, index), group, index, tree: tree(ids) });
+const tab = (key, label, group, index, ids) => ({ key, label, group, index, tree: tree(ids) });
 const agent = (id, extra) => ({ id, run: 'r-' + id, createdBy: 'agent', status: 'running', owner: null, ...extra });
 const human = (id, extra) => ({ id, run: 'r-' + id, createdBy: 'human', status: 'running', owner: null, group: null, ...extra });
 
@@ -35,7 +35,8 @@ const infos = [
   human(11, { kind: 'gpib', title: 'GPIB bus' }),
   human(12, { kind: 'shell', title: 'shell', status: 'starting', name: '<b>"빌드"</b>' }),
 ];
-const tabs = [tab(null, 1, [1, 7, 11]), tab('fw', 1, [2, 3]), tab('fw', 2, [4, 9]), tab('diag', 1, [5, 6]), tab('Ungrouped', 1, [10]), tab('bench rig', 1, [8])];
+const tabs = [tab('main', 'Main', null, 1, [1, 7, 11]), tab('t1', 'fw', 'fw', 1, [2, 3]), tab('t2', 'fw · 2', 'fw', 2, [4, 9]),
+  tab('t3', 'diag', 'diag', 1, [5, 6]), tab('t4', 'Ungrouped', 'Ungrouped', 1, [10]), tab('t5', 'bench rig', 'bench rig', 1, [8])];
 const rows = F.rowsFor(infos, tabs);
 const shape = groups => groups.map(group => [group.key, group.label, group.count, group.rows.map(row => row.id)]);
 
@@ -247,7 +248,7 @@ test('fix 1.1: agents named "free" and "you" hold the input as agents; only the 
     human(32, { kind: 'shell', name: 'c', owner: 'human' }),
     human(33, { kind: 'shell', name: 'd' }),
     agent(34, { kind: 'shell', name: 'e', owner: 'agent', ownerAgent: 'side-check' }),
-  ], [tab(null, 1, [30, 31, 32, 33, 34])]);
+  ], [tab('main', 'Main', null, 1, [30, 31, 32, 33, 34])]);
   const text = Object.fromEntries(held.map(row => [row.id, S.rowText(row)]));
   assert.equal(text[30].detail, 'running · agent free · Main');
   assert.match(text[30].label, /input held by agent free/);

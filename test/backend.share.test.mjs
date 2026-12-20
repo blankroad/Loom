@@ -874,7 +874,7 @@ test('C8 CLI take --force and share: output, warnings and exit codes; list shows
   await app.control(pane.id, H, guardBody(pane, true));
   const base = [n, 'shell', 'running', 'input:agent:alice', 'by:human', '-', 'group:fw', 'shell'];
   assert.equal((await cli(['list'], alice)).out, base.join('\t') + '\n', 'still 8 columns');
-  assert.equal((await cli(['list', '--details'], alice)).out, [...base, 'name:-', 'purpose:-', 'shared:alice', 'guarded'].join('\t') + '\n');
+  assert.equal((await cli(['list', '--details'], alice)).out, [...base, 'name:-', 'purpose:-', 'tab:t1', 'shared:alice', 'guarded'].join('\t') + '\n');
   assert.deepEqual(JSON.parse((await cli(['list', '--json'], alice)).out), [JSON.parse(JSON.stringify(app.view(pane.id)))]);
   assert.equal((await cli(['release', n], alice)).out, 'pane ' + n + ' input: free\n');
   assert.equal((await cli(['take', n], alice)).code, 0, 'a shared pane needs no force');

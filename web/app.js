@@ -1,10 +1,11 @@
 // Loom workspace: discovers backend panes and keeps them in user-arranged split trees keyed by
 // stable pane IDs, one tree per workspace tab, wiring each pane's terminal to the backend.
 //
-// Tabs: the main tab holds the user's panes and anything without a group label; each backend
-// `group` label gets its own tab, overflowing into further tabs when it has more live
-// agent-created panes than fit (lib/tabs.js). Every tab keeps its own page in the DOM; inactive
-// pages are only hidden, so terminals keep their sessions, output polling and scrollback.
+// Tabs: the server has their order and which panes are in which (src/tabs.mjs), the same for every
+// window and for agents; this window has the active tab, each tab's splits and the focused pane
+// (arrange). Every tab keeps its own page in the DOM; inactive pages are only hidden, so terminals
+// keep their sessions, output polling and scrollback. When someone else moves the pane the user
+// types in, the keyboard goes to the page itself, where keys reach no pane.
 //
 // Names: every view of a pane (header, menus, notices, pane list, finder, tab tooltip) shows
 // T.displayName: the user's or agent's name, else the purpose, the title, the kind. The pane
@@ -39,8 +40,10 @@ import * as S from './lib/sidebar.js';
 import * as T from './lib/tabs.js';
 import { loadTerminalFont } from './lib/termview.js';
 
-const LAYOUT_KEY = 'loom.layout.v1';
-const TABS_KEY = 'loom.layout.v2';
+// This window's view of the tabs (lib/tabs.js viewOf): each window has its own in sessionStorage, and
+// the last one saved is also in localStorage, where a new window starts from. The layouts saved by
+// earlier versions (loom.layout.v1 and v2) name panes without their server and are not read.
+const VIEW_KEY = 'loom.view.v3';
 const LIST_INTERVAL_MS = 1000;
 const DIVIDER_PX = 4;
 const MIN_PANE_W = 140;
@@ -85,8 +88,10 @@ export class Workspace {
     this.tabs = [];
     this.activeKey = T.MAIN;
     this.tabSeq = 0;
-    this.dragging = null;
-    this.creating = 0;
+    this.layout = null; // the newest layout the server sent: { instance, revision, tabs, lastChange }
+    this.placing = []; // pane IDs whose place this window is changing now, one entry per request
+    this.dragging = null; // { id, run } of the pane being dragged by its grip
+    this.outdated = false; // the server is older than this page: nothing is shown or sent
     this.listed = false;
     this.autoOpened = false;
     this.listTimer = 0;
@@ -118,7 +123,6 @@ export class Workspace {
     this.sideEls = null;
     this.root = $('#layout');
     this.tabBar = $('#tabs');
-    this.restoreLayout();
     this.bindToolbar();
     this.bindTabs();
     this.bindKeys();
@@ -136,18 +140,20 @@ export class Workspace {
   tabByKey(key) { return this.tabs.find(tab => tab.key === key) ?? null; }
   tabOf(id) { return this.tabs.find(tab => L.contains(tab.tree, id)) ?? null; }
 
-  addTab({ key, group, index = 1, tree = null, focused = null, draft = false }, at = this.tabs.length) {
+  addTab({ key, label, group = null, index = 1, tree = null, focused = null, draft = false }, at = this.tabs.length) {
     const dom = 'loom-tab-' + ++this.tabSeq;
-    const page = el('div', { className: 'page', id: dom + '-page', hidden: key !== this.activeKey });
+    // The page itself takes the focus when the pane that had it is gone from it (focusPage).
+    const page = el('div', { className: 'page', id: dom + '-page', hidden: key !== this.activeKey, tabIndex: -1 });
     page.setAttribute('role', 'tabpanel');
     page.setAttribute('aria-labelledby', dom);
-    const tab = { key, group, index, tree, focused, draft, dom, page, button: null };
+    const tab = { key, label: label ?? group ?? 'Main', group, index, tree, focused, draft, dom, page, button: null };
     this.tabs.splice(at, 0, tab);
     this.root.append(page);
     return tab;
   }
 
-  removeTab(tab) {
+  /** Take a tab off this window: a draft left unused, or one whose last pane the user closed here. */
+  removeTab(tab, { content = true } = {}) {
     const at = this.tabs.indexOf(tab);
     if (tab.key === T.MAIN || at < 0) return;
     this.tabs.splice(at, 1);
@@ -156,7 +162,7 @@ export class Workspace {
     if (this.menuOwner?.tab === tab) this.closeMenu('gone');
     if (this.activeKey === tab.key) {
       this.activeKey = null;
-      this.activate(this.tabs[Math.max(0, at - 1)].key, { content: true });
+      this.activate(this.tabs[Math.max(0, at - 1)].key, { content });
     }
     this.refreshPeers();
     this.renderTabs();
@@ -185,8 +191,17 @@ export class Workspace {
       this.clampAll();
       this.persist();
     }
-    if (content && tab.focused != null) this.views.get(tab.focused)?.focusContent();
+    if (content) {
+      // No pane is chosen where the chosen one was moved away.
+      if (tab.focused == null && tab.tree) this.focus(L.ids(tab.tree)[0]);
+      this.views.get(tab.focused)?.focusContent();
+    }
     this.renderTabs();
+  }
+
+  /** Give the keyboard to the page of the active tab: no key reaches a pane until the user goes to one. */
+  focusPage() {
+    this.tab?.page.focus({ preventScroll: true });
   }
 
   members(tab) {
@@ -208,57 +223,236 @@ export class Workspace {
     tab.viewports = null;
   }
 
-  /** Put a discovered pane in its tab: existing placement wins, otherwise by group label. */
-  assign(info) {
-    const box = this.root.getBoundingClientRect();
-    const choice = T.chooseTab(this.tabs, info, {
-      capacity: T.capacityFor(box.width, box.height),
-      infoOf: id => this.views.get(id)?.info,
-    });
-    const tab = this.tabByKey(choice.key)
-      ?? this.addTab({ key: choice.key, group: choice.group, index: choice.index }, T.insertAt(this.tabs, choice.group));
-    tab.draft = false;
-    tab.tree = this.placeAside(tab, info.id);
-    if (tab.focused == null) tab.focused = info.id;
-    return tab;
-  }
+  // ---- placement (the server's, src/tabs.mjs) ----
 
-  moveToTab(id, key) {
-    const from = this.tabOf(id);
-    const to = this.tabByKey(key);
+  /**
+   * Move a pane to a tab (a key, or T.NEW for a new one), as the user asked here. The window goes
+   * along once the server did it, unless the user went elsewhere meanwhile or the panes have been
+   * moved again since. Returns whether the server moved it.
+   */
+  async moveToTab(id, key) {
     const view = this.views.get(id);
-    if (!from || !to || from === to || !view) return;
-    const viewport = view.term?.saveViewport();
-    from.tree = L.remove(from.tree, id);
-    if (from.focused === id) from.focused = L.ids(from.tree)[0] ?? null;
-    to.tree = this.placeAside(to, id);
-    to.draft = false;
-    this.render(to);
-    if (!from.tree && from.key !== T.MAIN) this.removeTab(from);
-    else this.render(from);
-    this.focus(id, { content: true });
-    view.term?.restoreViewport(viewport);
+    const from = this.tabOf(id);
+    const target = key === T.NEW ? null : this.tabByKey(key);
+    if (!view || !from || !this.layout || target === from || (!target && key !== T.NEW)) return false;
+    const { run } = view.info;
+    const { instance } = this.layout;
+    const { activeKey, finder } = this;
+    const active = document.activeElement;
+    const stayed = () => (this.activeKey === activeKey || !this.tabByKey(activeKey)) && this.finder === finder
+      && [active, document.body, this.tab?.page].includes(document.activeElement);
+    this.placing.push(id);
+    try {
+      const reply = await this.api.move(id, { instance, run }, !target ? { newTab: {} } : target.draft ? { draftGroup: target.group } : { tab: key });
+      const follow = stayed();
+      this.takeLayout(reply.layout);
+      if (follow && this.sameRun(id, view, run) && this.layout.revision === reply.layout.revision && this.tabOf(id)?.key === reply.pane.tab) {
+        this.closePeek();
+        this.closeFinder(false);
+        this.focus(id, { content: true });
+      }
+      return true;
+    } catch (error) {
+      this.placeFailed(`Pane #${id} was not moved`, error);
+      // The menu it was asked from is closed: the keyboard goes to no pane rather than to another one.
+      if (document.activeElement === document.body) this.focusPage();
+      return false;
+    } finally {
+      this.placing.splice(this.placing.indexOf(id), 1);
+    }
   }
 
-  // ---- persistence ----
+  /** Delete a tab as its menu showed it: `shown` is { instance, to, panes }. Its panes go to tab `to` and nothing is closed. */
+  async deleteTab(tab, shown) {
+    if (!this.tabs.includes(tab)) return;
+    if (tab.draft) { // only this window knows it
+      this.removeTab(tab, { content: false });
+      this.tab?.button?.focus();
+      return;
+    }
+    const label = T.tabLabel(tab);
+    this.placing.push(...shown.panes);
+    try {
+      const { to, moved, layout } = await this.api.removeTab(tab.key, shown);
+      const name = layout.tabs.find(each => each.id === to)?.label;
+      // Still on the button the menu came from, or on the page if a listing took that away first.
+      const onButton = [tab.button, this.tab?.page].includes(document.activeElement);
+      this.takeLayout(layout);
+      if (onButton) this.tab?.button?.focus();
+      this.notify(`Deleted tab ${label}` + (moved.length ? `; ${moved.length} pane${moved.length === 1 ? '' : 's'} moved to ${name}.` : '.'), 'info');
+    } catch (error) {
+      this.placeFailed(`Tab ${label} was not deleted`, error);
+    } finally {
+      for (const id of shown.panes) this.placing.splice(this.placing.indexOf(id), 1);
+    }
+  }
 
-  restoreLayout() {
-    const read = key => {
-      try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; }
-    };
-    // v2 holds every tab; v1 (one tree) is the layout saved before tabs and seeds the main tab.
-    const { tabs, active } = T.parseTabs(read(TABS_KEY), read(LAYOUT_KEY));
-    this.savedTabs = tabs;
-    this.savedActive = active;
+  placeFailed(what, error) {
+    if (error?.status === 401) { this.authFailed(); return; }
+    const why = {
+      tab_gone: 'that tab is gone', stale_layout: 'its panes or its neighbour changed meanwhile; open its menu again',
+      run_changed: 'it was restarted', instance_changed: 'Loom was restarted',
+    }[error?.reason] ?? error?.message;
+    this.notify(`${what}: ${why}.`, 'warn');
+    this.refresh();
+  }
+
+  /**
+   * A layout that came with the reply to a change. Nothing to do when a listing brought it or a
+   * newer one first. Panes it names that this window does not know yet, or no longer names, and
+   * another server's layout, are for the next listing, asked for at once.
+   */
+  takeLayout(layout) {
+    if (layout?.instance !== this.layout?.instance) { this.refresh(); return; }
+    if (layout.revision > this.layout.revision) this.arrange(layout);
+    const named = this.layout.tabs.flatMap(tab => tab.panes);
+    if (named.some(id => !this.views.has(id) && !this.closed.has(id)) || [...this.views.keys()].some(id => !named.includes(id))) this.refresh();
+  }
+
+  /**
+   * Make the tabs those of `layout`: their order, names and panes. Panes that stay keep their place
+   * in this window's splits, new ones are placed aside, and a pane that moves keeps its terminal
+   * and connection. The tab on screen and the keyboard stay where they are as long as they can:
+   *   - the user's pane was moved away: its tab stays and the keyboard goes to the page;
+   *   - the tab is gone: to where its panes went if it was deleted, else to the nearest tab on its
+   *     left, or to main when changes in between were missed. The keyboard goes along only if what
+   *     the user was typing in is on screen there.
+   * `changed`: tabs to draw again in any case.
+   */
+  arrange(layout, changed = []) {
+    const before = this.layout;
+    this.layout = layout;
+    const change = layout.lastChange?.revision === layout.revision && layout.revision === before.revision + 1 ? layout.lastChange : null;
+    const missed = layout.revision > before.revision + 1;
+    const viewed = this.tab;
+    const chosen = viewed?.focused;
+    const seen = L.ids(viewed?.tree);
+    const order = this.tabs.map(tab => tab.key);
+    const active = document.activeElement;
+    const typed = [...this.views.values()].find(view => view.node.contains(active)) ?? null;
+    const home = new Map(layout.tabs.flatMap(tab => tab.panes.filter(id => this.views.has(id)).map(id => [id, tab.id])));
+    const deleted = change?.kind === 'delete' ? this.tabByKey(change.from) : null;
+    // The deleted tab's splits go along as they are, if its panes are just the ones that moved.
+    const whole = deleted && L.ids(deleted.tree).length === change.panes.length && change.panes.every(id => L.contains(deleted.tree, id) && home.get(id) === change.to)
+      ? deleted.tree : null;
+
+    // Out of the trees: what moved or went. A pane's scroll place goes along with it.
+    const moved = new Map();
+    const touched = new Set(changed);
+    for (const tab of this.tabs) {
+      for (const id of L.ids(tab.tree)) {
+        if (home.get(id) === tab.key) continue;
+        const view = this.views.get(id);
+        if (view) moved.set(id, tab.viewports?.get(id) ?? view.term?.saveViewport());
+        tab.tree = L.remove(tab.tree, id);
+        if (tab.focused === id) { tab.focused = null; view?.setFocused(false); }
+        touched.add(tab);
+      }
+    }
+
+    // The tabs. A group the user typed and not used yet becomes the server's tab of that group once there is one.
+    const tabs = layout.tabs.map(({ id, label, group, index }) => {
+      const draft = index === 1 && group !== null && !this.tabByKey(id) ? this.tabs.find(tab => tab.draft && tab.group === group) : null;
+      if (draft && this.activeKey === draft.key) this.activeKey = id;
+      const tab = this.tabByKey(id) ?? draft ?? this.addTab({ key: id });
+      if (!tab.button || draft) touched.add(tab);
+      return Object.assign(tab, { key: id, label, group, index, draft: false });
+    });
+    const drafts = this.tabs.filter(tab => tab.draft);
+    const gone = this.tabs.filter(tab => !tabs.includes(tab) && !tab.draft);
+    this.tabs = tabs;
+    for (const draft of drafts) this.tabs.splice(T.insertAt(this.tabs, draft.group), 0, draft);
+
+    // Into the trees: what came.
+    for (const { id: key, panes } of layout.tabs) {
+      const tab = this.tabByKey(key);
+      const { tree } = tab;
+      if (whole && key === change.to) {
+        const box = this.root.getBoundingClientRect();
+        tab.tree = tab.tree ? { dir: box.height > box.width ? 'down' : 'right', ratio: 0.5, a: tab.tree, b: whole } : whole;
+      }
+      tab.tree = L.reconcile(tab.tree, panes.filter(id => this.views.has(id)), (built, id) => this.placeAside(tab, id, built));
+      if (tab.tree !== tree) touched.add(tab);
+      // The tab on screen shows no choice the user did not make, unless it was empty.
+      if (tab.focused == null && (tab !== viewed || !tree && !seen.length)) tab.focused = L.ids(tab.tree)[0] ?? null;
+    }
+
+    // The tab on screen.
+    if (viewed && gone.includes(viewed)) {
+      const left = order.slice(0, order.indexOf(viewed.key)).reverse().find(key => tabs.some(tab => tab.key === key));
+      this.activeKey = (change?.kind === 'delete' ? change.to : missed ? null : left) ?? T.MAIN;
+      touched.add(this.tab);
+    }
+    const here = this.tab;
+    if (here !== viewed) for (const tab of this.tabs) tab.page.hidden = tab !== here;
+    for (const tab of touched) if (this.tabs.includes(tab)) this.render(tab);
+    if (here !== viewed) this.restoreViewports(here);
+    for (const [id, viewport] of moved) {
+      const tab = this.tabOf(id);
+      if (tab === here) this.views.get(id).term?.restoreViewport(viewport);
+      else if (tab && viewport !== undefined) (tab.viewports ??= new Map()).set(id, viewport);
+    }
+    const shown = new Set(L.ids(here.tree));
+    for (const id of seen) if (!shown.has(id)) this.views.get(id)?.sleep();
+    for (const id of shown) if (!seen.includes(id)) { this.views.get(id).scheduleFit(); this.views.get(id).wake(); }
+
+    // The keyboard.
+    const lost = node => gone.some(tab => tab.page === node || tab.button?.contains(node));
+    const menuGone = gone.includes(this.menuOwner?.tab);
+    if (menuGone) this.closeMenu();
+    if (typed && shown.has(typed.id)) {
+      if (here.focused !== typed.id) {
+        this.views.get(here.focused)?.setFocused(false);
+        here.focused = typed.id;
+        typed.setFocused(true);
+      }
+      if (document.activeElement !== active) active.focus({ preventScroll: true });
+    } else if (menuGone || lost(active) || (typed && home.has(typed.id)) || (here !== viewed && active === document.body)) this.focusPage();
+    for (const tab of gone) {
+      tab.page.remove();
+      tab.button?.remove();
+    }
+    if (this.dragging && !this.dragged()) this.endDrag();
+    this.refreshPeers();
+    this.renderTabs();
+    this.persist();
+    this.tellMoved(viewed, seen.filter(id => home.has(id) && home.get(id) !== viewed.key && !this.placing.includes(id)), { change, chosen });
+  }
+
+  /** One notice for the panes someone else moved out of the tab on screen, with a button to the one the user was in. */
+  tellMoved(viewed, ids, { change, chosen }) {
+    if (!ids.length) return;
+    const who = !change ? null : change.by === 'human' ? 'Another window' : `Agent ${change.by}`;
+    const views = ids.map(id => this.views.get(id));
+    const names = T.paneNamesText(views.map(view => ({ name: `#${view.id} ${T.displayName(view.info)}` })), 3);
+    const places = [...new Set(ids.map(id => T.tabLabel(this.tabOf(id))))].join(', ');
+    const target = views.find(view => view.id === chosen) ?? views[0];
+    const { run } = target.info;
+    const text = change?.kind === 'delete' ? `${who} deleted tab ${T.tabLabel(viewed)}; ${names} moved to ${places}.`
+      : who ? `${who} moved ${names} to tab ${places}.` : `${names} moved to tab ${places}.`;
+    this.notify(text, 'info', {
+      action: 'Show', run: () => {
+        if (this.views.get(target.id)?.info.run === run) this.goTo(target.id);
+        else this.notify(`Pane #${target.id} was closed or restarted.`, 'warn');
+      },
+    });
+  }
+
+  // ---- this window's own view of the tabs ----
+
+  /** What this window, or for a new window the last one, saved for this server; null for another server's. */
+  savedView() {
+    const read = store => { try { return T.parseView(window[store].getItem(VIEW_KEY)); } catch { return null; } };
+    const saved = read('sessionStorage') ?? read('localStorage');
+    return saved?.instance === this.layout.instance ? saved : null;
   }
 
   persist() {
-    if (!this.listed) return;
-    try {
-      localStorage.setItem(TABS_KEY, JSON.stringify(T.serializeTabs(this.tabs, this.activeKey)));
-      const main = this.tabByKey(T.MAIN);
-      localStorage.setItem(LAYOUT_KEY, JSON.stringify({ tree: main?.tree ?? null, focused: main?.focused ?? null }));
-    } catch { /* full */ }
+    if (!this.listed || !this.layout) return;
+    const text = JSON.stringify(T.viewOf(this.layout.instance, this.tabs, this.activeKey));
+    for (const store of ['sessionStorage', 'localStorage']) {
+      try { window[store].setItem(VIEW_KEY, text); } catch { /* blocked or full: this page only */ }
+    }
   }
 
   // ---- discovery ----
@@ -269,6 +463,7 @@ export class Workspace {
 
   refresh() {
     clearTimeout(this.listTimer);
+    if (this.outdated) return Promise.resolve();
     if (this.listing) { this.listAgain = true; return this.listing; }
     this.listing = this.list().finally(() => {
       this.listing = null;
@@ -280,23 +475,26 @@ export class Workspace {
 
   async list() {
     let panes;
+    let layout;
     try {
-      panes = await this.api.list();
+      ({ panes, layout } = await this.api.snapshot());
       this.setOnline(true);
     } catch (error) {
       if (error?.status === 401) return this.authFailed();
       this.setOnline(false, error);
       return;
     }
+    if (!layout) return this.tooOld();
+    const restarted = !!this.layout && layout.instance !== this.layout.instance;
+    if (restarted) this.startOver();
+    // Read before a change this window knows of by now: nothing in it is used, or it would close
+    // and move back what that change opened and moved.
+    if (this.layout && layout.revision < this.layout.revision) { this.listAgain = true; return; }
     const firstList = !this.listed;
     this.listed = true;
     const live = panes.filter(p => Number.isSafeInteger(p?.id) && !this.closed.has(p.id));
     const liveIds = new Set(live.map(p => p.id));
-    const touched = new Set();
-
-    for (const id of [...this.views.keys()]) {
-      if (!liveIds.has(id)) touched.add(this.drop(id));
-    }
+    const went = [...this.views.keys()].filter(id => !liveIds.has(id)).map(id => this.drop(id, { keepTab: true }));
 
     const fresh = [];
     let renamed = false;
@@ -308,37 +506,31 @@ export class Workspace {
         renamed ||= T.displayName(view.info) !== before;
         continue;
       }
-      // A pane this browser is creating is placed by openPane once its POST returns.
-      if (this.creating && info.createdBy === 'human') continue;
+      // One this window is opening too: openPane puts it beside its base once its reply is here.
+      this.views.set(info.id, new PaneView(info, this));
       fresh.push(info);
     }
 
     if (firstList) {
-      this.restoreTabs(fresh);
+      this.restoreTabs(layout, { restarted });
       if (!live.length && !this.autoOpened) {
         this.autoOpened = true;
         this.openPane({ kind: 'shell' }, { dir: 'right' });
       }
-    } else {
+    } else if (layout.revision > this.layout.revision || fresh.length || went.length) {
       // New panes go to their tab without moving the active pane or switching tabs.
+      this.arrange(layout, went.filter(Boolean));
       for (const info of fresh) {
-        const view = new PaneView(info, this);
-        this.views.set(info.id, view);
-        const tab = this.assign(info);
-        touched.add(tab);
-        view.wake(); // placed now: a document in the active tab asks at once
         // A new pane that also carries a new show request gets one notice, the show notice.
-        if (info.createdBy === 'agent' && !this.newReveal(info)) {
-          const where = tab === this.tab ? '' : ` in tab ${T.tabLabel(tab)}`;
-          const by = T.creatorName(info);
-          this.notify(`${by === 'agent' ? 'Agent' : 'Agent ' + by} opened pane #${info.id} ${T.displayName(info)} (${info.kind})${where}.`, 'info', {
-            action: 'Show', run: () => this.goTo(info.id),
-          });
-        }
+        if (info.createdBy !== 'agent' || this.newReveal(info)) continue;
+        const tab = this.tabOf(info.id);
+        const where = tab === this.tab ? '' : ` in tab ${T.tabLabel(tab)}`;
+        const by = T.creatorName(info);
+        this.notify(`${by === 'agent' ? 'Agent' : 'Agent ' + by} opened pane #${info.id} ${T.displayName(info)} (${info.kind})${where}.`, 'info', {
+          action: 'Show', run: () => this.goTo(info.id),
+        });
       }
-    }
-    for (const tab of touched) if (tab && this.tabs.includes(tab)) this.render(tab);
-    if (renamed && !touched.size) this.refreshPeers();
+    } else if (renamed) this.refreshPeers();
     this.reactToReveals(live, firstList, new Set(fresh.map(info => info.id)));
     this.inputChanged({ baseline: firstList });
   }
@@ -499,37 +691,64 @@ export class Workspace {
     return new Map([...this.views.values()].map(view => [view.id, view.info]));
   }
 
-  /** First listing: rebuild saved tabs with live panes, then place the rest by group label. */
-  restoreTabs(fresh) {
-    for (const info of fresh) this.views.set(info.id, new PaneView(info, this));
-    const live = new Set(fresh.map(info => info.id));
-    this.activeKey = this.savedActive;
-    for (const saved of this.savedTabs) {
-      let tree = saved.tree;
-      for (const id of L.ids(tree)) if (!live.has(id)) tree = L.remove(tree, id);
-      if (!tree && saved.key !== T.MAIN) continue;
-      this.addTab({ ...saved, tree, focused: L.contains(tree, saved.focused) ? saved.focused : null });
+  /**
+   * First listing of a server: its tabs, with the splits, active tab and focused panes this window
+   * saved for it. `restarted`: the page was open before this server, so what the user is typing
+   * was meant for another pane and reaches none here.
+   */
+  restoreTabs(layout, { restarted = false } = {}) {
+    this.layout = layout;
+    const saved = this.savedView();
+    for (const { id: key, label, group, index, panes } of layout.tabs) {
+      const tab = this.addTab({ key, label, group, index });
+      const own = saved?.tabs.get(key);
+      tab.tree = L.reconcile(own?.tree ?? null, panes.filter(id => this.views.has(id)), (built, id) => this.placeAside(tab, id, built));
+      tab.focused = L.contains(tab.tree, own?.focused) ? own.focused : L.ids(tab.tree)[0] ?? null;
     }
-    if (!this.tabByKey(T.MAIN)) this.addTab({ key: T.MAIN, group: null }, 0);
-    for (const info of fresh) if (!this.tabOf(info.id)) this.assign(info);
-    if (!this.tabByKey(this.activeKey)) this.activeKey = T.MAIN;
+    this.activeKey = this.tabByKey(saved?.active) ? saved.active : T.MAIN;
     for (const tab of this.tabs) {
       tab.page.hidden = tab.key !== this.activeKey;
-      if (tab.focused == null) tab.focused = L.ids(tab.tree)[0] ?? null;
       this.render(tab);
     }
     for (const view of this.members(this.tab)) view.wake();
-    const focus = this.tab.focused;
-    if (focus != null) this.views.get(focus)?.focusContent();
+    if (!restarted) this.views.get(this.tab.focused)?.focusContent();
+    else if (document.activeElement === document.body) this.focusPage();
+  }
+
+  /** Another run of the server answers now: nothing of the earlier one is left here, its pane numbers included. */
+  startOver() {
+    this.closeMenu();
+    this.endDrag();
+    for (const view of this.views.values()) view.dispose();
+    for (const tab of this.tabs) {
+      tab.page.remove();
+      tab.button?.remove();
+    }
+    for (const key of [...this.showNotices.keys()]) this.removeNoticeItem(key);
+    for (const key of [...this.inputNotices.keys()]) this.removeInputNotice(key);
+    for (const kept of [this.views, this.closed, this.specs, this.revealSeen, this.showBadges, this.inputSeen, this.menuRuns]) kept.clear();
+    this.showList = [];
+    this.tabs = [];
+    this.layout = null;
+    this.listed = false;
+    this.autoOpened = true; // a pane opens by itself only when the page does
+  }
+
+  /** The server has no tabs: an older Loom. Only that is said; no pane is drawn and nothing is sent. */
+  tooOld() {
+    this.outdated = true;
+    this.closeMenu();
+    for (const view of this.views.values()) { view.poller.stop(); view.docView?.stop(); }
+    showAuth('This Loom server is older than this page; restart Loom.');
   }
 
   /** Place a pane the user didn't ask for: split the roomiest pane other than the active one. */
-  placeAside(tab, id) {
-    if (!tab.tree) return L.leaf(id);
+  placeAside(tab, id, tree = tab.tree) {
+    if (!tree) return L.leaf(id);
     const box = this.root.getBoundingClientRect();
     const aspect = box.height > 0 ? box.width / box.height : 1.6;
-    const roomy = L.roomiest(tab.tree, aspect, tab.focused);
-    return L.split(tab.tree, roomy.id, id, roomy.dir);
+    const roomy = L.roomiest(tree, aspect, tab.focused);
+    return L.split(tree, roomy.id, id, roomy.dir);
   }
 
   setOnline(on, error) {
@@ -568,10 +787,11 @@ export class Workspace {
   }
 
   /**
-   * Open a pane in the active tab (or, for a reopen, in the replaced pane's tab). In a group
-   * tab the request carries that tab's group label. `takeInput` is set only when the user
-   * expressly asked for a terminal (toolbar, shortcut, reopen): that click is the human's
-   * explicit take. Auto-opened panes stay free.
+   * Open a pane in the active tab (or, for a reopen, in the replaced pane's tab), beside `base`;
+   * if that tab is gone by then, the server opens nothing. In a group tab the request carries that
+   * tab's group label, which is all a draft has. `takeInput` is set only when the user expressly
+   * asked for a terminal (toolbar, shortcut, reopen): that click is the human's explicit take.
+   * Auto-opened panes stay free.
    */
   async openPane(spec, { base, dir = 'right', replace = null, takeInput = false } = {}) {
     const problem = validateSpec(spec);
@@ -580,58 +800,64 @@ export class Workspace {
       $('#target').focus();
       return null;
     }
-    let tab = (replace != null ? this.tabOf(replace) : null) ?? this.tab;
-    if (!tab) {
+    const old = replace == null ? null : this.views.get(replace);
+    const tab = (old ? this.tabOf(replace) : null) ?? this.tab;
+    if (!tab || !this.layout || this.outdated) {
       this.notify('Still connecting to the Loom server; try again in a moment.', 'warn');
       return null;
     }
     if (base === undefined) base = tab.focused;
-    const group = replace != null ? T.normalizeGroup(this.views.get(replace)?.info.group) ?? tab.group : tab.group;
+    const group = T.normalizeGroup(old?.info.group) ?? tab.group;
+    const { instance } = this.layout;
+    const expect = old && { instance, run: old.info.run, tab: tab.key };
+    const placement = tab.draft ? {} : { placement: { instance, tab: tab.key } };
     const size = this.estimateSize(base, replace ? null : dir);
-    this.creating++;
     let info;
+    let layout;
     try {
-      info = await this.api.open({ ...spec, ...(group ? { group } : {}), ...size });
+      ({ pane: info, layout } = await this.api.open({ ...spec, ...(group ? { group } : {}), ...placement, ...size }));
     } catch (error) {
       if (error?.status === 401) return this.authFailed();
-      this.notify(`Could not open ${spec.kind}${spec.target ? ' ' + spec.target : ''}: ${error.message}`, 'error');
+      const why = { tab_gone: `tab ${T.tabLabel(tab)} is gone`, instance_changed: 'Loom was restarted' }[error?.reason] ?? error.message;
+      this.notify(`Could not open ${spec.kind}${spec.target ? ' ' + spec.target : ''}: ${why}`, 'error');
+      if (error?.reason) this.refresh();
       return null;
-    } finally {
-      this.creating--;
     }
     // The name was for this pane: the next one starts unnamed.
     if (spec.name && $('#pane-name').value.trim() === spec.name) $('#pane-name').value = '';
-    if (!info || !Number.isSafeInteger(info.id) || this.views.has(info.id)) return info;
-    if (!this.tabs.includes(tab)) {
-      // The tab went away while the request was out (an unused named tab the user left).
-      tab = this.tabByKey(tab.key) ?? this.addTab({ key: tab.key, group: tab.group, index: tab.index }, T.insertAt(this.tabs, tab.group));
-    }
-    this.adoptServerGroup(tab, info);
-    tab.draft = false;
+    if (!this.takeOpened(info, layout)) return info;
     this.specs.set(info.id, spec);
-    this.views.set(info.id, new PaneView(info, this));
-    if (replace != null && L.contains(tab.tree, replace)) {
-      tab.tree = L.split(tab.tree, replace, info.id, 'right');
-      tab.tree = L.swap(tab.tree, replace, info.id);
-      await this.close(replace, { confirmRunning: false });
-    } else {
-      tab.tree = tab.tree && L.contains(tab.tree, base) ? L.split(tab.tree, base, info.id, dir) : this.placeAside(tab, info.id);
+    // Beside its base, unless either has been moved since.
+    const at = this.tabOf(info.id);
+    const here = at.key === info.tab;
+    const beside = replace ?? base;
+    if (here && beside !== info.id && L.contains(at.tree, beside)) {
+      at.tree = L.split(L.remove(at.tree, info.id), beside, info.id, replace == null ? dir : 'right');
+      if (replace != null) at.tree = L.swap(at.tree, replace, info.id);
+      this.render(at);
     }
-    this.render(tab);
-    this.focus(info.id, { content: true });
+    if (expect && !await this.close(replace, { confirmRunning: false, expect })) {
+      this.notify(`Opened pane #${info.id}; pane #${replace} was kept.`, 'warn');
+    }
+    if (here) this.focus(info.id, { content: true });
     if (takeInput && takesInput(info.kind)) this.takeWhenRunning(info.id);
     return info;
   }
 
-  /** A tab the user just named takes the server's normalized spelling of its label. */
-  adoptServerGroup(tab, info) {
-    const served = T.normalizeGroup(info.group);
-    if (!tab.draft || !served || served === tab.group) return;
-    const key = T.tabKey(served, tab.index);
-    if (this.tabByKey(key)) return;
-    if (this.activeKey === tab.key) this.activeKey = key;
-    tab.group = served;
-    tab.key = key;
+  /**
+   * A pane this window opened, with the layout its reply came with. A listing may have brought it
+   * first, or already dropped it again. Returns whether it is shown here now.
+   */
+  takeOpened(info, layout) {
+    const same = layout.instance === this.layout?.instance;
+    const newest = same && layout.revision < this.layout.revision ? this.layout : layout;
+    const known = this.views.get(info.id);
+    if (same && !known && newest.tabs.some(tab => tab.panes.includes(info.id))) {
+      this.views.set(info.id, new PaneView(info, this));
+      this.arrange(newest);
+    }
+    this.takeLayout(layout);
+    return same && this.views.get(info.id)?.info.run === info.run && !!this.tabOf(info.id);
   }
 
   /** Take input for a pane the user just opened, once the backend reports it running. */
@@ -689,28 +915,32 @@ export class Workspace {
     await this.openPane(spec, { replace: id, takeInput: true });
   }
 
-  async close(id, { confirmRunning = true, fromList = false } = {}) {
+  /** Returns whether the pane is closed. `expect` ({ instance, run, tab }): only if it is still that run, in that tab. */
+  async close(id, { confirmRunning = true, fromList = false, expect } = {}) {
     const view = this.views.get(id);
-    if (!view) return;
+    if (!view) return true;
     // A document pane closes without a question, except from the pane list: it only stops watching its file.
     const question = closeQuestion(view.info, { fromList });
-    if (confirmRunning && question && !window.confirm(question)) return;
+    if (confirmRunning && question && !window.confirm(question)) return false;
     try {
-      await this.api.close(id);
+      await this.api.close(id, expect);
     } catch (error) {
-      if (error?.status === 401) return this.authFailed();
+      if (error?.status === 401) { this.authFailed(); return false; }
       if (error?.status !== 404) {
         this.notify(`Could not close #${id}: ${error.message}`, 'error');
-        return;
+        if (error?.status === 409) this.refresh();
+        return false;
       }
     }
+    if (this.views.get(id) !== view) return true; // a listing dropped it meanwhile
     this.closed.add(id);
     const tab = this.drop(id);
     if (tab) this.render(tab);
+    return true;
   }
 
-  /** Forget a pane. Returns its tab, or null when the tab went away with it. */
-  drop(id) {
+  /** Forget a pane. Returns its tab, or null when the tab went away with it; `keepTab`: arrange decides about the tab. */
+  drop(id, { keepTab = false } = {}) {
     const view = this.views.get(id);
     const tab = this.tabOf(id);
     if (tab) {
@@ -722,14 +952,17 @@ export class Workspace {
         tab.focused = next ?? L.ids(tab.tree)[0] ?? null;
         const target = tab.focused;
         // An open finder keeps the keyboard: a pane can be closed from its results.
-        if (target != null && tab.key === this.activeKey) queueMicrotask(() => this.focus(target, { content: !this.finder }));
+        // Nor does it go after a pane that moved away in the same listing.
+        if (target != null && tab.key === this.activeKey) {
+          queueMicrotask(() => { if (this.tab === tab && L.contains(tab.tree, target)) this.focus(target, { content: !this.finder }); });
+        }
       }
     }
     this.views.delete(id);
     this.specs.delete(id);
     view?.dispose();
     if (this.menu && this.menuOwner?.id === id) this.closeMenu('gone');
-    if (tab && !tab.tree && tab.key !== T.MAIN && !tab.draft) {
+    if (!keepTab && tab && !tab.tree && tab.key !== T.MAIN && !tab.draft) {
       this.removeTab(tab);
       return null;
     }
@@ -955,8 +1188,8 @@ export class Workspace {
       if (!node) {
         return el('div', {
           className: 'empty',
-          textContent: tab.group == null ? 'No panes. Open one from the toolbar.'
-            : `No panes in ${T.tabLabel(tab)}. A pane opened from the toolbar here joins group “${tab.group}”.`,
+          textContent: tab.key === T.MAIN ? 'No panes. Open one from the toolbar.' : `No panes in ${T.tabLabel(tab)}. `
+            + (tab.group === null ? 'Open one from the toolbar, or move one here.' : `A pane opened from the toolbar here joins group “${tab.group}”.`),
         });
       }
       if (Object.hasOwn(node, 'pane')) return this.views.get(node.pane)?.node ?? el('div');
@@ -982,9 +1215,10 @@ export class Workspace {
     this.renderTabs();
   }
 
-  /** The tabs a pane of `tab` can move to. */
+  /** The tabs a pane of `tab` can move to: the others, then a new one. */
   otherTabs(tab) {
-    return this.tabs.filter(other => other !== tab).map(other => ({ key: other.key, label: T.tabLabel(other), tab: other }));
+    return [...this.tabs.filter(other => other !== tab).map(other => ({ key: other.key, label: T.tabName(other, this.tabs), tab: other })),
+      { key: T.NEW, label: 'a new tab' }];
   }
 
   /** Each pane's swap/move menu: peers in its tab, then the other tabs. */
@@ -1103,21 +1337,7 @@ export class Workspace {
       };
       button.append(tab.parts.label, tab.parts.count, tab.parts.owner, tab.parts.watch, tab.parts.show);
       button.addEventListener('click', () => this.activate(tab.key, { content: true }));
-      button.addEventListener('dragover', event => {
-        if (this.dragging == null || this.tabOf(this.dragging) === tab) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = 'move';
-        button.dataset.drop = '';
-      });
-      button.addEventListener('dragleave', () => delete button.dataset.drop);
-      button.addEventListener('drop', event => {
-        delete button.dataset.drop;
-        if (this.dragging == null) return;
-        event.preventDefault();
-        const id = this.dragging;
-        this.dragging = null;
-        this.moveToTab(id, tab.key);
-      });
+      this.dropPlace(button, () => tab.key);
       tab.button = button;
     }
     const active = tab.key === this.activeKey;
@@ -1141,7 +1361,7 @@ export class Workspace {
     const members = this.members(tab).map(view => view.info);
     const details = [`${label}: ${summary.count} pane${summary.count === 1 ? '' : 's'}`];
     if (members.length) details.push(T.paneNamesText(members));
-    if (tab.group != null) details.push(`group “${tab.group}”`);
+    if (tab.group !== null) details.push(`group “${tab.group}”`);
     if (summary.owners.length) details.push(`input held by ${summary.owners.join(', ')}`);
     details.push(...SH.tabNotes(members));
     if (summary.watchers.length) details.push(`watched by ${summary.watchers.join(', ')}`);
@@ -1199,7 +1419,7 @@ export class Workspace {
    * stays. `open` returns whether a menu opened; if not, the browser's stays there too.
    */
   menuPlace(target) {
-    if (this.unauthorized || !target?.closest) return null;
+    if (this.unauthorized || this.outdated || !target?.closest) return null;
     const tab = this.tabs.find(each => each.button?.contains(target));
     if (tab) return { open: at => this.openTabMenu(tab, at) };
     const item = this.sideItem(target);
@@ -1243,11 +1463,24 @@ export class Workspace {
     this.closePeek();
     const back = () => (this.tabs.includes(tab) ? tab : this.tab)?.button?.focus();
     const { views, closing } = this.finishedIn(tab);
+    const shown = this.deletion(tab);
     return this.showMenu({ tab }, {
       label: `Tab ${T.tabLabel(tab)} actions`, at, anchor: tab.button, opener: () => tab.button, restoreFocus: back,
-      items: M.tabMenu(views.length, closing),
-      onSelect: () => { back(); this.closeFinished(tab); },
+      items: M.tabMenu(views.length, closing, shown.to ? { panes: shown.panes.length, to: shown.label } : { main: tab.key === T.MAIN, panes: 0 }),
+      onSelect: ({ id }) => {
+        back();
+        if (id === 'deleteTab') this.deleteTab(tab, shown);
+        else this.closeFinished(tab);
+      },
     });
+  }
+
+  /** What deleting a tab does now: { instance, panes, to, label }, its panes and the tab they go to. No `to` for main and a draft. */
+  deletion(tab) {
+    if (tab.key === T.MAIN || tab.draft) return {};
+    const left = this.tabs.slice(0, this.tabs.indexOf(tab)).findLast(each => !each.draft);
+    const panes = this.layout.tabs.find(each => each.id === tab.key)?.panes.filter(id => !this.closed.has(id)) ?? [];
+    return { instance: this.layout.instance, panes, to: left.key, label: T.tabName(left, this.tabs) };
   }
 
   /** The menu of one area of a pane (PaneView.menuArea). `at`: the pointer, or null for the keyboard; `from`: where it was asked for. */
@@ -1443,10 +1676,10 @@ export class Workspace {
     if (action === 'swap' && this.tabOf(peer.id) === tab && this.sameRun(peer.id, peer.view, peer.run)) {
       this.swapWith(id, peer.id);
       back();
-    } else if (action === 'tab' && this.tabs.includes(target)) {
+    } else if (action === 'tab' && (!target || this.tabs.includes(target))) {
       this.closePeek();
       this.closeFinder(false);
-      this.moveToTab(id, target.key);
+      this.moveToTab(id, target ? target.key : T.NEW);
     } else {
       back();
       this.notify(`Pane #${id}: its new place changed; nothing was moved.`, 'warn');
@@ -1472,7 +1705,8 @@ export class Workspace {
 
   /**
    * Close the exited or failed panes agents opened in one tab, after the user confirms the list.
-   * Each is checked again (same tab and run, still finished) and closed the way the × button does.
+   * Each is checked again (same tab and run, still finished), by the server too, then closed the
+   * way the × button does.
    * All of them are taken until the end, so no other menu command closes one a second time.
    */
   async closeFinished(tab) {
@@ -1496,11 +1730,13 @@ export class Workspace {
       const now = this.views.get(info.id)?.info;
       if (!now || now.run !== info.run || this.tabOf(info.id) !== tab || !T.finishedAgentPanes([now]).length) { failed.push(`#${info.id} changed, kept`); continue; }
       try {
-        await this.api.close(info.id);
+        await this.api.close(info.id, { instance: this.layout.instance, run: info.run, tab: tab.key });
       } catch (error) {
         if (error?.status === 401) return this.authFailed();
+        if (error?.status === 409) { failed.push(`#${info.id} changed, kept`); this.refresh(); continue; }
         if (error?.status !== 404) { failed.push(`#${info.id}: ${error.message}`); continue; }
       }
+      if (this.views.get(info.id)?.info.run !== info.run) { closed += 1; continue; } // a listing dropped it meanwhile
       this.closed.add(info.id);
       const left = this.drop(info.id);
       if (left) this.render(left);
@@ -1585,9 +1821,10 @@ export class Workspace {
       name.hidden = true;
       add.hidden = false;
       if (!group) { if (commit) add.focus(); return; }
-      let tab = this.tabByKey(T.tabKey(group, 1));
+      let tab = this.tabs.find(each => each.group === group && each.index === 1);
+      if (!tab && !this.layout) return; // still connecting
       if (!tab) {
-        tab = this.addTab({ key: T.tabKey(group, 1), group, index: 1, draft: true }, T.insertAt(this.tabs, group));
+        tab = this.addTab({ key: 'draft:' + group, group, draft: true }, T.insertAt(this.tabs, group));
         this.render(tab);
       }
       this.activate(tab.key, { content: true });
@@ -1682,8 +1919,47 @@ export class Workspace {
   }
 
   /**
-   * Drag a pane by its header grip: drop in the centre swaps, near an edge docks beside, and
-   * dropping on another tab moves it there.
+   * A place outside the panes that takes a dragged one: `key()` is the tab it moves to, or T.NEW.
+   * Only a pane dragged in this window counts, not a file, text or another window's, and not in
+   * its own tab.
+   */
+  dropPlace(node, key) {
+    const taken = () => {
+      const id = this.dragged();
+      return id != null && this.tabOf(id)?.key !== key() ? id : null;
+    };
+    node.addEventListener('dragover', event => {
+      if (taken() == null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = 'move';
+      node.dataset.drop = '';
+    });
+    node.addEventListener('dragleave', event => { if (!node.contains(event.relatedTarget)) delete node.dataset.drop; });
+    node.addEventListener('drop', event => {
+      const id = taken();
+      this.endDrag();
+      if (id == null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.moveToTab(id, key());
+    });
+  }
+
+  /** The pane being dragged, while it is still the run its grip was taken on; else null. */
+  dragged() {
+    return this.dragging && this.views.get(this.dragging.id)?.info.run === this.dragging.run ? this.dragging.id : null;
+  }
+
+  endDrag() {
+    this.dragging = null;
+    for (const node of document.querySelectorAll('[data-dragging]')) if (node.classList.contains('pane')) delete node.dataset.dragging;
+    for (const node of document.querySelectorAll('#layout [data-drop], .topbar [data-drop]')) delete node.dataset.drop;
+  }
+
+  /**
+   * Drag a pane by its header grip: drop in the centre swaps, near an edge docks beside, dropping on
+   * another tab moves it there, and on + or the space beside it to a new tab.
    */
   bindDrag() {
     const zoneOf = (event, node) => {
@@ -1696,24 +1972,26 @@ export class Workspace {
       if (edge === 1 - x) return 'right';
       return edge === y ? 'top' : 'bottom';
     };
-    const clear = () => { for (const n of document.querySelectorAll('#layout [data-drop], #tabs [data-drop]')) delete n.dataset.drop; };
+    const clear = () => { for (const n of document.querySelectorAll('#layout [data-drop]')) delete n.dataset.drop; };
     this.root.addEventListener('dragstart', event => {
       const grip = event.target.closest?.('.grip');
       const pane = grip?.closest('.pane');
-      if (!pane) return;
-      this.dragging = Number(pane.dataset.pane);
-      event.dataTransfer.setData('text/x-loom-pane', String(this.dragging));
+      const view = this.views.get(Number(pane?.dataset.pane));
+      if (!view) return;
+      this.dragging = { id: view.id, run: view.info.run };
+      event.dataTransfer.setData('text/x-loom-pane', String(view.id));
       event.dataTransfer.effectAllowed = 'move';
       pane.dataset.dragging = '';
     });
-    this.root.addEventListener('dragend', () => {
-      this.root.querySelector('[data-dragging]')?.removeAttribute('data-dragging');
-      this.dragging = null;
-      clear();
-    });
+    // On the window: the pane may be in another tab by then. A drag's end that a removed grip never
+    // sends is made up for by the next press.
+    window.addEventListener('dragend', () => this.endDrag());
+    window.addEventListener('pointerdown', () => { if (this.dragging) this.endDrag(); }, true);
+    this.dropPlace($('#new-tab'), () => T.NEW);
+    this.dropPlace($('#grow'), () => T.NEW);
     this.root.addEventListener('dragover', event => {
       const pane = event.target.closest?.('.pane');
-      if (this.dragging == null || !pane || Number(pane.dataset.pane) === this.dragging) { clear(); return; }
+      if (this.dragged() == null || !pane || Number(pane.dataset.pane) === this.dragging.id) { clear(); return; }
       event.preventDefault();
       event.dataTransfer.dropEffect = 'move';
       const zone = zoneOf(event, pane);
@@ -1725,13 +2003,12 @@ export class Workspace {
     });
     this.root.addEventListener('drop', event => {
       const pane = event.target.closest?.('.pane');
-      if (this.dragging == null || !pane) return;
+      const id = this.dragged();
+      if (id == null || !pane) { this.endDrag(); return; }
       event.preventDefault();
       const target = Number(pane.dataset.pane);
       const zone = zoneOf(event, pane);
-      const id = this.dragging;
-      this.dragging = null;
-      clear();
+      this.endDrag();
       if (target !== id) this.moveTo(id, target, zone);
       this.focus(id, { content: true });
     });

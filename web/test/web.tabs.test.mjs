@@ -5,121 +5,40 @@ import { shortcut } from '../lib/keys.js';
 import * as L from '../lib/layout.js';
 import * as T from '../lib/tabs.js';
 
-const agentPane = (id, group, extra = {}) => ({ id, group, createdBy: 'agent', createdByAgent: 'alice', status: 'running', ...extra });
-const tab = (group, index, ids = []) => ({
-  key: T.tabKey(group, index), group, index,
-  tree: ids.reduce((tree, id) => L.split(tree, L.ids(tree).at(-1), id, 'right'), null),
+const tab = (key, label, ids = [], extra = {}) => ({
+  key, label, group: null, index: 1, focused: null,
+  tree: ids.reduce((tree, id) => L.split(tree, L.ids(tree).at(-1), id, 'right'), null), ...extra,
 });
 
-test('tab keys are injective: overflow tab 2 of "lab" never collides with group "lab#2"', () => {
-  assert.notEqual(T.tabKey('lab', 2), T.tabKey('lab#2', 1));
-  const labels = ['lab', 'lab#2', 'lab 2', 'lab:2', '2:lab', 'g:lab', 'main', 'Main', 'a:1', 'a', '1:a'];
-  const keys = new Set();
-  for (const group of labels) for (const index of [1, 2, 3, 12]) keys.add(T.tabKey(group, index));
-  keys.add(T.tabKey(null));
-  assert.equal(keys.size, labels.length * 4 + 1, 'every (group, index) pair has its own key');
-  assert.equal(T.tabKey(null), T.MAIN);
-  assert.notEqual(T.tabKey('main', 1), T.MAIN);
+test('a tab is called what the server calls it; lists to choose from add the ID to a label used twice', () => {
+  const tabs = [tab('main', 'Main'), tab('t1', 'lab', [], { group: 'lab' }), tab('t2', 'lab · 2', [], { group: 'lab', index: 2 }), tab('t3', 'lab'), tab('t4', 'Tab 4')];
+  assert.deepEqual(tabs.map(T.tabLabel), ['Main', 'lab', 'lab · 2', 'lab', 'Tab 4']);
+  assert.deepEqual(tabs.map(each => T.tabName(each, tabs)), ['Main', 'lab (t1)', 'lab · 2', 'lab (t3)', 'Tab 4']);
+  const draft = tab('draft:lab · 2', 'lab · 2', [], { group: 'lab · 2', draft: true });
+  assert.equal(T.tabName(draft, [...tabs, draft]), 'lab · 2 (not used yet)', 'a draft has no ID of the server');
 });
 
-test('agent panes overflow by group; "lab" overflow and group "lab#2" stay apart', () => {
-  const infos = new Map();
-  const tabs = [tab(null, 1)];
-  const place = info => {
-    infos.set(info.id, info);
-    const choice = T.chooseTab(tabs, info, { capacity: 2, infoOf: id => infos.get(id) });
-    let target = tabs.find(t => t.key === choice.key);
-    if (!target) {
-      target = { key: choice.key, group: choice.group, index: choice.index, tree: null };
-      tabs.splice(T.insertAt(tabs, choice.group), 0, target);
-    }
-    target.tree = L.split(target.tree, L.ids(target.tree).at(-1), info.id, 'right');
-    return target;
-  };
-  assert.equal(place(agentPane(1, 'lab')).key, T.tabKey('lab', 1));
-  assert.equal(place(agentPane(2, 'lab')).key, T.tabKey('lab', 1));
-  const overflow = place(agentPane(3, 'lab'));
-  assert.equal(overflow.key, T.tabKey('lab', 2), 'third live agent pane overflows');
-  const other = place(agentPane(4, 'lab#2'));
-  assert.equal(other.key, T.tabKey('lab#2', 1));
-  assert.notEqual(other, overflow, 'group "lab#2" gets its own tab');
-  assert.deepEqual(L.ids(overflow.tree), [3]);
-  assert.deepEqual(L.ids(other.tree), [4]);
-  assert.equal(T.tabLabel(overflow), 'lab · 2');
-  assert.equal(T.tabLabel(other), 'lab#2');
-  assert.deepEqual(tabs.map(t => t.key), [T.MAIN, T.tabKey('lab', 1), T.tabKey('lab', 2), T.tabKey('lab#2', 1)]);
-  // A fourth "lab" agent pane fills overflow tab 2, not the "lab#2" group.
-  assert.equal(place(agentPane(5, 'lab')).key, T.tabKey('lab', 2));
-  assert.equal(place(agentPane(6, 'lab#2')).key, T.tabKey('lab#2', 1));
+test('a draft goes after the last tab of its group, else to the end', () => {
+  const tabs = [tab('main', 'Main'), tab('t1', 'lab', [], { group: 'lab', index: 2 }), tab('t2', 'Tab 2')];
+  assert.equal(T.insertAt(tabs, 'lab'), 2);
+  assert.equal(T.insertAt(tabs, 'new'), 3);
 });
 
-test('only live agent panes count; user and ungrouped panes never overflow', () => {
-  const infos = new Map([[1, agentPane(1, 'lab')], [2, agentPane(2, 'lab', { status: 'exited' })]]);
-  const tabs = [tab(null, 1), tab('lab', 1, [1, 2])];
-  const infoOf = id => infos.get(id);
-  assert.equal(T.chooseTab(tabs, agentPane(3, 'lab'), { capacity: 2, infoOf }).key, T.tabKey('lab', 1), 'an exited pane frees a slot');
-  infos.set(2, agentPane(2, 'lab'));
-  assert.equal(T.chooseTab(tabs, agentPane(3, 'lab'), { capacity: 2, infoOf }).key, T.tabKey('lab', 2));
-  const human = { id: 4, group: 'lab', createdBy: 'human', status: 'running' };
-  assert.equal(T.chooseTab(tabs, human, { capacity: 2, infoOf }).key, T.tabKey('lab', 1), 'a user pane joins the first tab of its group');
-  assert.equal(T.chooseTab(tabs, agentPane(5, null), { infoOf }).key, T.MAIN);
-  assert.equal(T.chooseTab(tabs, agentPane(6, '   '), { infoOf }).key, T.MAIN, 'a blank label means no group');
-  assert.equal(T.chooseTab(tabs, { id: 7, createdBy: 'human', kind: 'uart' }, { infoOf }).key, T.MAIN);
-  const fresh = T.chooseTab(tabs, agentPane(8, 'new'), { infoOf });
-  assert.deepEqual(fresh, { key: T.tabKey('new', 1), group: 'new', index: 1, isNew: true });
+test('a window\'s view round-trips for one server; drafts and empty tabs are left out', () => {
+  const tabs = [tab('main', 'Main', [1, 2], { focused: 2 }), tab('t1', 'lab', [3], { focused: 3 }), tab('t2', 'empty'), tab('draft:x', 'x', [], { draft: true })];
+  tabs[0].tree = L.setRatio(tabs[0].tree, '', 0.3);
+  const back = T.parseView(JSON.stringify(T.viewOf('run-a', tabs, 't1')));
+  assert.deepEqual([back.instance, back.active, [...back.tabs.keys()]], ['run-a', 't1', ['main', 't1']]);
+  assert.deepEqual(back.tabs.get('main'), { tree: tabs[0].tree, focused: 2 });
+  assert.equal(T.viewOf('run-a', tabs, 'draft:x').active, 'main', 'a draft is not there to come back to');
 });
 
-test('capacity is two by default and grows only on large layouts', () => {
-  assert.equal(T.capacityFor(1280, 800), T.DEFAULT_CAPACITY);
-  assert.equal(T.DEFAULT_CAPACITY, 2);
-  assert.equal(T.capacityFor(1800, 900), 3);
-  assert.equal(T.capacityFor(2400, 1300), 4);
-});
-
-test('legacy v1 layout seeds the main tab; v2 keeps both colliding labels apart', () => {
-  const legacy = { tree: { dir: 'right', ratio: 0.3, a: { pane: 1 }, b: { pane: 2 } }, focused: 2 };
-  const fromLegacy = T.parseTabs(null, legacy);
-  assert.deepEqual(fromLegacy.tabs.map(t => t.key), [T.MAIN]);
-  assert.equal(fromLegacy.tabs[0].tree.ratio, 0.3, 'splitter ratio preserved');
-  assert.equal(fromLegacy.tabs[0].focused, 2);
-  assert.equal(fromLegacy.active, T.MAIN);
-
-  const saved = {
-    tabs: [
-      { group: 'lab', index: 2, tree: { pane: 5 }, focused: 5 },
-      { group: null, index: 1, tree: { pane: 1 } },
-      { group: 'lab#2', index: 1, tree: { pane: 6 } },
-      { group: 'lab', index: 1, tree: { dir: 'down', ratio: 0.7, a: { pane: 3 }, b: { pane: 4 } }, focused: 99 },
-      { group: 'lab', index: 1, tree: { pane: 7 } },
-      { group: 'dupe', index: 1, tree: { pane: 1 } },
-      { group: 42, tree: { pane: 8 } },
-      null,
-    ],
-    active: T.tabKey('lab#2', 1),
-  };
-  const { tabs, active } = T.parseTabs(saved, legacy);
-  assert.deepEqual(tabs.map(t => t.key), [T.MAIN, T.tabKey('lab', 2), T.tabKey('lab#2', 1), T.tabKey('lab', 1), T.tabKey('dupe', 1)]);
-  assert.equal(active, T.tabKey('lab#2', 1));
-  const byKey = Object.fromEntries(tabs.map(t => [t.key, t]));
-  assert.deepEqual(L.ids(byKey[T.MAIN].tree), [1], 'v2 wins over the legacy tree');
-  assert.deepEqual(L.ids(byKey[T.tabKey('lab', 2)].tree), [5]);
-  assert.deepEqual(L.ids(byKey[T.tabKey('lab#2', 1)].tree), [6]);
-  assert.equal(byKey[T.tabKey('lab', 1)].tree.ratio, 0.7);
-  assert.equal(byKey[T.tabKey('lab', 1)].focused, null, 'focus outside the tree is dropped');
-  assert.equal(byKey[T.tabKey('dupe', 1)].tree, null, 'a pane ID lives in one tab only');
-  assert.equal(T.parseTabs({ tabs: [], active: 'g:1:gone' }, null).active, T.MAIN);
-  assert.deepEqual(T.parseTabs('junk', 7).tabs.map(t => t.key), [T.MAIN]);
-});
-
-test('serialized tabs round-trip and drop empty group tabs', () => {
-  const tabs = [tab(null, 1, [1, 2]), tab('lab', 2, [3]), tab('lab#2', 1, [4]), tab('empty', 1)];
-  tabs[0].focused = 2;
-  const stored = JSON.parse(JSON.stringify(T.serializeTabs(tabs, T.tabKey('lab', 2))));
-  assert.equal(stored.tabs.length, 3);
-  const back = T.parseTabs(stored, null);
-  assert.deepEqual(back.tabs.map(t => [t.key, L.ids(t.tree)]), [[T.MAIN, [1, 2]], [T.tabKey('lab', 2), [3]], [T.tabKey('lab#2', 1), [4]]]);
-  assert.equal(back.active, T.tabKey('lab', 2));
-  assert.equal(back.tabs[0].focused, 2);
+test('a saved view is untrusted: junk is none, a pane is in one tree only, bad leaves go', () => {
+  for (const text of [null, '', 'junk', '7', '[]', '{}', '{"instance":"a"}', '{"instance":1,"tabs":{}}', '{"instance":"a","tabs":"x"}']) assert.equal(T.parseView(text), null, String(text));
+  const { tabs } = T.parseView(JSON.stringify({ instance: 'a', tabs: {
+    main: { tree: { dir: 'right', ratio: 9, a: { pane: 1 }, b: { pane: 1 } } }, t1: { tree: { dir: 'down', ratio: 0.7, a: { pane: 1 }, b: { pane: -4 } } }, t2: null,
+  } }));
+  assert.deepEqual([...tabs].map(([key, { tree }]) => [key, tree]), [['main', { pane: 1 }], ['t1', null], ['t2', null]]);
 });
 
 test('owner, creator and watcher labels use agent IDs, with legacy fallbacks', () => {

@@ -39,7 +39,7 @@ test('the session file is 0600, names the agent socket, and is removed on shutdo
   const { run, ...view } = panes[0];
   assert.match(run, /^[0-9a-f]{16}-1$/, 'server instance plus pane ID names the pane run');
   assert.deepEqual({ ...view, generation: 0 }, {
-    id: 1, kind: 'shell', title: 'shell', group: null, owner: null, ownerAgent: null,
+    id: 1, kind: 'shell', title: 'shell', group: null, tab: 'main', owner: null, ownerAgent: null,
     generation: 0, dirty: false, inputRevision: 0, shared: false, sharedBy: null, sharedAt: null, shareEpoch: null,
     controlRevision: 0, guarded: false, reclaimed: false, inputEvents: [], createdBy: 'human', createdByAgent: null,
     watched: false, watchingAgents: [], status: 'running', exitCode: null, purpose: null, name: null, nameBy: null,
