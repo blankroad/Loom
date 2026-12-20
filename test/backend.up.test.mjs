@@ -12,8 +12,8 @@ import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 
 import { customWorkspace, launchPlan } from '../src/cli.mjs';
-import { readSession } from '../src/config.mjs';
-import { ROOT, child, freePort, until, windows } from './backend-support.mjs';
+import { API_VERSION, readSession } from '../src/config.mjs';
+import { ROOT, child, fakeAgentSocket, freePort, until, windows } from './backend-support.mjs';
 
 const HEADLESS_WINDOW = `// Headless stand-in for desktop/window.mjs.
 process.on('message', message => { if (message?.type === 'open') process.send({ type: 'shown' }); });
@@ -163,9 +163,10 @@ test('up: starts the desktop app when nothing runs, then reuses it', { skip: ski
   assert.equal(first.stdout, 'Loom started: http://127.0.0.1:' + env.LOOM_PORT + ' (pid ' + session.pid + ')\n');
   assert.deepEqual([...started], [session.pid], 'the app process is the one up started');
 
-  const whoami = await cli(['whoami'], env);
+  const whoami = await cli(['whoami'], { ...env, LOOM_AGENT: 'tester' });
   assert.equal(whoami.code, 0, whoami.stderr);
-  assert.equal(whoami.stdout, 'agent\n');
+  assert.equal(whoami.stdout, 'tester\n');
+  assert.equal((await cli(['whoami'], env)).code, 2, 'only up works without a name');
 
   const again = await cli(['up'], env, started);
   assert.equal(again.code, 0, again.stderr);
@@ -189,7 +190,7 @@ test('up: replaces a stale session file but reports a live server that does not 
   assert.match(result.stdout, /^Loom started: /);
   assert.notEqual(readSession(env.LOOM_SESSION_FILE).pid, gone.pid);
   assert.equal(readSession(env.LOOM_SESSION_FILE).socket, socket, 'the new app took over the dead socket path');
-  assert.equal((await cli(['whoami'], env)).stdout, 'agent\n');
+  assert.equal((await cli(['whoami'], { ...env, LOOM_AGENT: 'tester' })).stdout, 'tester\n');
 
   // A live process named in the session file that does not answer: report it, start nothing.
   const other = await workspaceEnv(context);
@@ -243,6 +244,61 @@ test('up: removed variables are ignored with a warning; a bad LOOM_AGENT is a us
   const bad = await cli(['up'], { ...env, LOOM_AGENT: 'human' }, started);
   assert.equal(bad.code, 2);
   assert.equal(started.size, 0);
+});
+
+test('up: asks as loom-up without a name; a running Loom of another version is exit 1 and no second start', { skip: skipPosix }, async context => {
+  const { env, started } = await workspaceEnv(context);
+  for (const [version, name] of [[API_VERSION, undefined], [API_VERSION, 'alice'], [API_VERSION + 1, undefined], [undefined, undefined]]) {
+    const asked = [];
+    const fake = await fakeAgentSocket(context, (req, res) => {
+      asked.push(req.url + ' ' + req.headers['x-loom-agent']);
+      res.end(JSON.stringify({ principal: 'agent', agent: req.headers['x-loom-agent'], version }));
+    }, { greet: false });
+    const result = await cli(['up'], { ...env, LOOM_SESSION_FILE: fake.sessionFile, ...(name ? { LOOM_AGENT: name } : {}) }, started);
+    assert.deepEqual(asked, ['/api/whoami ' + (name ?? 'loom-up')], 'one question');
+    if (version === API_VERSION) assert.match(result.stdout, /^Loom running: /, result.stderr);
+    else assert.match(result.stderr, /update Loom and restart it/);
+    assert.equal(result.code, version === API_VERSION ? 0 : 1, result.stderr);
+  }
+  assert.equal(started.size, 0);
+});
+
+test('up: a Loom that has no such whoami, or answers it oddly, is another version at once, also while up waits', { skip: skipPosix }, async context => {
+  const { env, dir, started } = await workspaceEnv(context);
+  let reply;
+  let asked = 0;
+  const fake = await fakeAgentSocket(context, (req, res) => { asked++; res.writeHead(reply.status ?? 200); res.end(JSON.stringify(reply.value)); },
+    { greet: false });
+  const odd = [{ status: 404, value: { error: 'Not found' } }, { status: 405, value: { error: 'Use POST' } }, { value: { version: API_VERSION } }];
+  for (reply of odd) {
+    asked = 0;
+    const result = await cli(['up'], { ...env, LOOM_SESSION_FILE: fake.sessionFile }, started);
+    assert.deepEqual([result.code, result.stdout, asked], [1, '', 1], JSON.stringify(reply) + ' ' + result.stderr);
+    assert.match(result.stderr, /update Loom and restart it/);
+    assert.equal(started.size, 0, 'nothing was started');
+  }
+  // Any other failure is not a version: the live server is reported as before.
+  reply = { status: 503, value: { error: 'busy' } };
+  const busy = await cli(['up'], { ...env, LOOM_SESSION_FILE: fake.sessionFile }, started);
+  assert.equal(busy.code, 1);
+  assert.match(busy.stderr, /does not answer at .*\(HTTP 503\)/);
+
+  // The same answers from a server that appears while up waits for the app it started.
+  const silent = join(dir, 'silent-app');
+  writeFileSync(silent, '#!/bin/sh\ncp "$FAKE_SESSION" "$LOOM_SESSION_FILE"\nexec sleep 30\n');
+  chmodSync(silent, 0o755);
+  // Its session file names no pid, so the clean-up stops only what up started.
+  const session = join(dir, 'fake-session.json');
+  writeFileSync(session, JSON.stringify({ url: 'http://127.0.0.1:1', socket: fake.socket }));
+  for (reply of odd) {
+    asked = 0;
+    rmSync(env.LOOM_SESSION_FILE, { force: true });
+    const before = started.size;
+    const result = await cli(['up', '--timeout', '5'], { ...env, LOOM_APP: silent, FAKE_SESSION: session }, started);
+    assert.deepEqual([result.code, result.stdout, asked], [1, '', 1], JSON.stringify(reply) + ' ' + result.stderr);
+    assert.match(result.stderr, /update Loom and restart it/);
+    assert.equal(started.size, before + 1);
+  }
 });
 
 test('up: launch failures, timeouts and a foreign port', { skip: skipPosix }, async context => {

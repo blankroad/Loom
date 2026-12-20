@@ -73,9 +73,9 @@ async function loom(context, extraEnv = {}) {
   const url = 'http://127.0.0.1:' + port;
 
   // The user goes through TCP with the browser token; the agent through the session's socket.
-  // 'agent' is the legacy agent; any other role is a named one.
+  // Any role other than 'human' is the name of an agent.
   async function api(path, { role = 'human', method = 'GET', body, status = 200 } = {}) {
-    const headers = { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(['human', 'agent'].includes(role) ? {} : { 'X-Loom-Agent': role }) };
+    const headers = { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(role === 'human' ? {} : { 'X-Loom-Agent': role }) };
     let reply;
     if (role === 'human') {
       reply = await fetch(url + '/api' + path, { method, headers: { ...headers, Authorization: 'Bearer ' + tokens.human },
@@ -90,7 +90,7 @@ async function loom(context, extraEnv = {}) {
 
   try {
     await until(async () => {
-      try { return await api('/panes') && await api('/panes', { role: 'agent' }); } catch { return false; }
+      try { return await api('/panes') && await api('/panes', { role: 'tester' }); } catch { return false; }
     }, 'Loom API');
   } catch (error) {
     // The server emits credentials at boot. Report only that it produced diagnostics.
@@ -120,7 +120,7 @@ async function open(api, body) {
   return pane.id;
 }
 
-const take = (api, id, role = 'agent') => api('/panes/' + id + '/control',
+const take = (api, id, role = 'tester') => api('/panes/' + id + '/control',
   { method: 'POST', role, body: { action: 'take' } });
 const paneState = async (api, id) => (await api('/panes')).panes.find(pane => pane.id === id);
 async function release(api, id, role, ready = false) {
@@ -129,7 +129,7 @@ async function release(api, id, role, ready = false) {
     body: { action: 'release', generation, ...(ready ? { ready, inputRevision } : {}) } });
 }
 // The user of a shared pane writes under its shareEpoch and names the run.
-async function write(api, id, data, role = 'agent') {
+async function write(api, id, data, role = 'tester') {
   const { generation, shared, shareEpoch, run } = await paneState(api, id);
   return api('/panes/' + id + '/input', { method: 'POST', role,
     body: role === 'human' && shared ? { data, generation: shareEpoch, run } : { data, generation } });
@@ -142,7 +142,7 @@ test('native PTY, multiple observers, and independent human input', async contex
   const api = await loom(context);
   const first = await open(api, { kind: 'shell' });
   const second = await open(api, { kind: 'shell' });
-  await api('/watch', { method: 'PUT', role: 'agent', body: { ids: [first, second] } });
+  await api('/watch', { method: 'PUT', role: 'tester', body: { ids: [first, second] } });
   assert.deepEqual((await api('/panes')).panes.filter(pane => pane.watched).map(pane => pane.id), [first, second]);
   const originalLease = (await take(api, first)).pane.generation;
   const command = process.platform === 'win32'
@@ -152,7 +152,7 @@ test('native PTY, multiple observers, and independent human input', async contex
   await until(async () => (await outputOf(api, first)).includes('LOOM_PTY_OK'), 'native shell output');
   await take(api, first, 'human');
   const denied = await api('/panes/' + first + '/input',
-    { method: 'POST', role: 'agent', body: { data: 'ignored', generation: originalLease }, status: 409 });
+    { method: 'POST', role: 'tester', body: { data: 'ignored', generation: originalLease }, status: 409 });
   assert.ok(denied.error);
   await write(api, first, command.replace('PTY_OK', 'HUMAN_OK'), 'human');
   await until(async () => (await outputOf(api, first)).includes('LOOM_HUMAN_OK'), 'human PTY output');
@@ -164,13 +164,13 @@ test('native PTY, multiple observers, and independent human input', async contex
   assert.equal((await paneState(api, first)).owner, 'human');
   assert.equal((await paneState(api, first)).dirty, true);
   await release(api, first, 'human');
-  await api('/panes/' + first + '/control', { method: 'POST', role: 'agent', body: { action: 'take' }, status: 409 });
+  await api('/panes/' + first + '/control', { method: 'POST', role: 'tester', body: { action: 'take' }, status: 409 });
   await take(api, first, 'human');
   await write(api, first, '\x03', 'human');
   await release(api, first, 'human', true);
   const freshLease = (await take(api, first)).pane.generation;
   assert.ok(freshLease > originalLease);
-  await api('/panes/' + first + '/input', { method: 'POST', role: 'agent', body: { data: 'stale', generation: originalLease }, status: 409 });
+  await api('/panes/' + first + '/input', { method: 'POST', role: 'tester', body: { data: 'stale', generation: originalLease }, status: 409 });
 });
 
 test('native PTY: the user and an agent share input, and a forced take clears the unfinished line', async context => {
@@ -262,7 +262,7 @@ test('real OpenSSH shell survives agent input release', { skip: !linuxFixtures }
   await write(api, id, "loom_session=" + continuity + "; printf 'LOOM_%s %s %s\\n' SSH_OK \"$(id -un)\" \"$SSH_CONNECTION\"\r");
   await until(async () => /LOOM_SSH_OK loomfixture 127\.0\.0\.1 \d+ 127\.0\.0\.1 \d+/.test(await outputOf(api, id)),
     'verified remote SSH output');
-  await release(api, id, 'agent');
+  await release(api, id, 'tester');
   await take(api, id, 'human');
   await write(api, id, "printf 'LOOM_%s %s\\n' SSH_REUSED \"$loom_session\"\r", 'human');
   await until(async () => (await outputOf(api, id)).includes('LOOM_SSH_REUSED ' + continuity),

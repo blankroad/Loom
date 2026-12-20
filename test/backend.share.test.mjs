@@ -18,7 +18,8 @@ import { TX_CHUNK } from '../src/transports/uart.mjs';
 import { clearLineKey, Workspace } from '../src/workspace.mjs';
 import { fakeAgentSocket, scratchDir, socketRequest, startLoom, until, windows } from './backend-support.mjs';
 
-const [H, A, B, L] = ['human', 'alice', 'bob', 'agent']; // L: the legacy agent
+// L is the unnamed agent of older Looms: the ownership rules still know it, the socket refuses it.
+const [H, A, B, L] = ['human', 'alice', 'bob', 'agent'];
 
 function sink() {
   let text = '';
@@ -666,15 +667,15 @@ test('C-share a shared pane is closed by nobody but the user, and tidy keeps it'
   const app = await serve(context);
   const pane = app.shell(A);
   const entry = { id: pane.id, run: pane.run };
-  assert.equal(app.workspace.tidy(A, { group: 'fw' }).candidates.length, 1);
+  assert.deepEqual(app.workspace.tidy(A, { group: 'fw' }).kept.map(kept => kept.reason), ['running']);
   await app.control(pane.id, A, shareBody(pane, true));
-  assert.deepEqual(app.workspace.tidy(A, { group: 'fw' }).kept.map(kept => kept.reason), ['shared']);
-  assert.deepEqual(app.workspace.tidy(A, { group: 'fw', apply: [entry] }).results, [{ ...entry, result: 'kept', reason: 'shared' }]);
+  assert.deepEqual(app.workspace.tidy(A, { group: 'fw' }).kept.map(kept => kept.reason), ['shared,running']);
+  assert.deepEqual(app.workspace.tidy(A, { group: 'fw', apply: [entry] }).results, [{ ...entry, result: 'kept', reason: 'shared,running' }]);
   assert.equal(thrown(() => app.workspace.close(pane.id, B)).status, 403, 'not the creator comes first');
   assert.deepEqual([thrown(() => app.workspace.close(pane.id, A))].map(e => [e.status, e.reason]), [[409, 'shared']]);
   app.workspace.take(pane.id, A);
   await app.input(pane.id, H, { data: 'x', generation: pane.ownership.shareEpoch, run: pane.run });
-  assert.deepEqual(app.workspace.tidy(A, { group: 'fw' }).kept.map(kept => kept.reason), ['input_held,shared,dirty']);
+  assert.deepEqual(app.workspace.tidy(A, { group: 'fw' }).kept.map(kept => kept.reason), ['input_held,shared,dirty,running']);
   assert.equal(thrown(() => app.workspace.close(pane.id, A)).reason, 'shared', 'its own lease does not help');
   assert.equal((await cli(['close', String(pane.id)], app.cliEnv(A))).code, 3);
   // Reuse by purpose keeps the sharing state.
@@ -801,7 +802,9 @@ test('C5 control bodies, principals and order of checks on both listeners', asyn
   ];
   for (const role of [A, H]) for (const [body, status] of bad) await refusal(app, pane, role, body, status);
   await refusal(app, pane, H, { action: 'guard', on: 'x', run }, 400);
-  for (const body of [forceBody(pane), shareBody(pane, true), shareBody(pane, false), guardBody(pane, true)]) await refusal(app, pane, L, body, 403);
+  for (const body of [forceBody(pane), shareBody(pane, true), shareBody(pane, false), guardBody(pane, true)]) {
+    await refusal(app, pane, L, body, 400, 'agent_name_required');
+  }
   await refusal(app, pane, H, forceBody(pane), 403);
   for (const on of [true, false]) await refusal(app, pane, A, guardBody(pane, on), 403);
   for (const body of [{ action: 'force', run: 'r' }, { action: 'share', on: true, run: 'r' }]) await refusal(app, pane, A, body, 409, 'run_changed');
@@ -827,7 +830,6 @@ test('C5 control bodies, principals and order of checks on both listeners', asyn
   for (const [role, body] of [[A, forceBody(gone)], [A, shareBody(gone, true)], [H, guardBody(gone, true)]]) {
     await refusal(app, gone, role, body, 409, 'not_running');
   }
-  assert.deepEqual(app.workspace.organization().input, ['force', 'share', 'guard']);
 });
 
 test('C8 CLI take --force and share: output, warnings and exit codes; list shows the new state only in --details', async context => {
@@ -841,7 +843,7 @@ test('C8 CLI take --force and share: output, warnings and exit codes; list shows
 
   const plain = await cli(['take', n], alice);
   assert.deepEqual([plain.code, plain.out], [3, '']);
-  assert.equal((await cli(['take', n, '--force'], app.cliEnv())).code, 1, 'the legacy agent');
+  assert.equal((await cli(['take', n, '--force'], app.cliEnv())).code, 2, 'no name');
   const forced = await cli(['take', n, '--force'], alice);
   assert.equal(forced.code, 0, forced.err);
   assert.equal(forced.out, 'pane ' + n + ' input: agent alice\n');
@@ -868,7 +870,7 @@ test('C8 CLI take --force and share: output, warnings and exit codes; list shows
   assert.deepEqual([on.code, on.out], [0, 'pane ' + n + ' share: on input: agent alice\n'], on.err);
   assert.equal((await cli(['share', n], alice)).code, 0, 'repeating is fine');
   assert.equal((await cli(['share', n, '--off'], app.cliEnv(B))).code, 3, 'bob did not turn it on');
-  assert.equal((await cli(['share', n], app.cliEnv())).code, 1);
+  assert.equal((await cli(['share', n], app.cliEnv())).code, 2);
   await app.control(pane.id, H, guardBody(pane, true));
   const base = [n, 'shell', 'running', 'input:agent:alice', 'by:human', '-', 'group:fw', 'shell'];
   assert.equal((await cli(['list'], alice)).out, base.join('\t') + '\n', 'still 8 columns');
@@ -896,16 +898,13 @@ test('C8 CLI take --force and share: output, warnings and exit codes; list shows
   assert.equal((await cli(['share', String(draining.id)], alice)).code, 3);
 });
 
-test('C10 CLI usage errors send nothing, and an older or odd server gets no control request', async context => {
+test('C10 CLI usage errors send nothing; force and share read the run first, a plain take does not', async context => {
+  // What another server version gets is in backend.cli.test.mjs.
   const requests = [];
-  let features;
   const fake = await fakeAgentSocket(context, (req, res) => {
     requests.push(req.method + ' ' + req.url);
-    if (req.url === '/api/organization') {
-      if (features === null) { res.writeHead(404, { 'Content-Type': 'application/json' }); return res.end('{"error":"Not found"}'); }
-      return res.end(JSON.stringify({ version: 1, kinds: ['shell'], ...(features === undefined ? {} : { input: features }) }));
-    }
-    res.end(JSON.stringify({ panes: [{ id: 7, kind: 'shell', run: 'r-7', status: 'running', title: 'shell' }], pane: { id: 7, owner: 'agent' } }));
+    res.end(JSON.stringify({ panes: [{ id: 7, kind: 'shell', run: 'r-7', status: 'running', title: 'shell' }],
+      pane: { id: 7, owner: 'agent', ownerAgent: A } }));
   });
   const env = { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: A };
   for (const args of [['take'], ['take', 'x'], ['take', '7', '8'], ['take', '7', '--froce'], ['take', '7', '--force', '--force'],
@@ -914,16 +913,11 @@ test('C10 CLI usage errors send nothing, and an older or odd server gets no cont
     const result = await cli(args, env);
     assert.deepEqual([result.code, result.out], [2, ''], args.join(' ') + ': ' + result.err);
   }
-  assert.deepEqual(requests, [], 'nothing reached the server');
-  for (const value of [null, undefined, [], 'force share', ['guard'], ['force', 7, 'share'], { force: true }]) {
-    features = value;
-    for (const args of [['take', '7', '--force'], ['share', '7'], ['share', '7', '--off']]) {
-      requests.length = 0;
-      const result = await cli(args, env);
-      assert.equal(result.code, 1, JSON.stringify(value) + ' ' + args.join(' '));
-      assert.match(result.err, /update Loom and restart it.*Nothing was changed/);
-      assert.deepEqual(requests, ['GET /api/organization']);
-    }
+  assert.deepEqual([requests, fake.greetings], [[], []], 'nothing reached the server');
+  for (const args of [['take', '7', '--force'], ['share', '7'], ['share', '7', '--off']]) {
+    requests.length = 0;
+    assert.equal((await cli(args, env)).code, 0, args.join(' '));
+    assert.deepEqual(requests, ['GET /api/panes', 'POST /api/panes/7/control'], args.join(' '));
   }
   requests.length = 0;
   assert.equal((await cli(['take', '7'], env)).code, 0);

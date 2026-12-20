@@ -157,12 +157,12 @@ test('a capture file replays through the decoder and ends the pane', async conte
 });
 
 test('agents open, read and analyze a simulated ETH pane through the CLI', async context => {
-  const loom = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' }); // the legacy agent opens it
+  const loom = await startLoom(context);
   let output = '';
   const stdout = { write: value => { output += value; } };
   const stderr = { write() {} };
-  const env = loom.cliEnv();
-  assert.equal(await main(['open', 'eth', '--decode-as', 'udp:64681=doip', '--json'], { env, stdout }), 0);
+  const env = loom.cliEnv('tester');
+  assert.equal(await main(['open', 'eth', '--name', 'doip-trace', '--group', 'Bench', '--decode-as', 'udp:64681=doip', '--json'], { env, stdout }), 0);
   const pane = JSON.parse(output);
   assert.equal(pane.kind, 'eth');
   assert.deepEqual(pane.decodeAs, ['udp:64681=doip']);
@@ -172,7 +172,7 @@ test('agents open, read and analyze a simulated ETH pane through the CLI', async
   assert.match(output, /Vehicle announcement \(0x0004\) VIN=LOOMSIM0000000001/);
   await assert.rejects(main(['read', String(pane.id), '--cursor', 'end', '--until', 'never-printed', '--timeout', '1'], { env, stdout, stderr }),
     e => e.code === 4 && /Timed out/.test(e.message));
-  for (const role of ['human', 'agent']) assert.match((await loom.take(pane.id, role, 403)).error, /ETH capture is read-only/);
+  for (const role of ['human', 'tester']) assert.match((await loom.take(pane.id, role, 403)).error, /ETH capture is read-only/);
 
   output = '';
   assert.equal(await main(['eth', 'list', String(pane.id), '--display', 'uds.sid == 0x22', '--max', '5'], { env, stdout, stderr }), 0);
@@ -185,7 +185,7 @@ test('agents open, read and analyze a simulated ETH pane through the CLI', async
   assert.equal(await main(['eth', 'stats', String(pane.id), '--by', 'conv'], { env, stdout, stderr }), 0);
   assert.match(output, /192\.168\.0\.10:13400 ↔ 192\.168\.0\.1:49152 tcp/);
   await assert.rejects(main(['eth', 'list', String(pane.id), '--display', 'uds.sid =='], { env, stdout, stderr }), /Display filter/);
-  await loom.api('/panes/' + pane.id, { method: 'DELETE', role: 'agent' });
+  await loom.api('/panes/' + pane.id, { method: 'DELETE', role: 'tester' });
   assert.ok(existsSync(pane.capture), 'the recording outlives the pane');
 });
 

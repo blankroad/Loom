@@ -11,6 +11,8 @@ import { dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+import { API_VERSION } from '../src/config.mjs';
+
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const windows = process.platform === 'win32';
 
@@ -73,21 +75,31 @@ export function socketRequest(socket, path, { method = 'GET', headers = {}, body
 }
 
 // A scripted HTTP server on a scratch agent socket (a named pipe on Windows) and a session file
-// naming it. `handler(req, res)` answers; the CLI reaches it with LOOM_SESSION_FILE only.
-export async function fakeAgentSocket(context, handler) {
+// naming it. `handler(req, res)` answers; the CLI reaches it with LOOM_SESSION_FILE. The CLI's
+// version question (GET /api/whoami) is answered here as the real server does and listed in
+// `greetings`; with `greet: false` the handler gets it too.
+export async function fakeAgentSocket(context, handler, { greet = true } = {}) {
   const dir = scratchDir(context, 'loom-fake-');
   const socket = windows ? '\\\\.\\pipe\\loom-test-' + randomBytes(16).toString('hex') : join(dir, 'session.sock');
-  const server = createHttpServer(handler);
+  const greetings = [];
+  const server = createHttpServer((req, res) => {
+    if (!greet || req.url !== '/api/whoami') return handler(req, res);
+    const agent = req.headers['x-loom-agent'];
+    greetings.push(agent);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ principal: 'agent', agent, version: API_VERSION }));
+  });
   await new Promise(resolve => server.listen(socket, resolve));
   context.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
   const sessionFile = join(dir, 'session.json');
   writeFileSync(sessionFile, JSON.stringify({ url: 'http://127.0.0.1:1', socket, pid: process.pid }));
-  return { server, socket, sessionFile };
+  return { server, socket, sessionFile, greetings };
 }
 
 // A real server with a scratch session file (so its agent socket is scratch too). Roles:
-// 'human' is the browser token over TCP; 'agent' is the agent socket with no name; any other
-// string is the agent socket with that name in X-Loom-Agent. `bearer` sends a raw TCP token.
+// 'human' is the browser token over TCP; 'nameless' is the agent socket with no name; any other
+// string is the agent socket with that name in X-Loom-Agent ('tester' where a test needs just
+// some agent). `bearer` sends a raw TCP token.
 export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) {
   const port = await freePort();
   const tokens = given === null ? null : given ?? { human: randomBytes(32).toString('hex') };
@@ -95,8 +107,8 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
   const sessionFile = extraEnv.LOOM_SESSION_FILE ?? join(scratchDir(context, 'loom-session-'), 'session.json');
   const env = { ...process.env, LOOM_PORT: String(port), LOOM_DEFAULT_SHELL: '0', LOOM_CAPTURE_DIR: captures, ...extraEnv,
     LOOM_SESSION_FILE: sessionFile };
-  // The agent pane settings come only from the test, so a test without them checks the defaults.
-  for (const name of ['LOOM_BROWSER_TOKEN', 'LOOM_AGENT_TOKEN', 'LOOM_URL', 'LOOM_AGENT', 'LOOM_AGENT_POLICY', 'LOOM_MAX_AGENT_PANES']) {
+  // The agent pane limit comes only from the test, so a test without it checks the default.
+  for (const name of ['LOOM_BROWSER_TOKEN', 'LOOM_AGENT_TOKEN', 'LOOM_URL', 'LOOM_AGENT', 'LOOM_MAX_AGENT_PANES']) {
     if (!(name in extraEnv)) delete env[name];
   }
   if (tokens) env.LOOM_BROWSER_TOKEN = tokens.human;
@@ -106,7 +118,7 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
   const human = tokens?.human ?? /#token=([0-9a-f]+)/.exec(server.output())[1];
   const session = JSON.parse(readFileSync(sessionFile, 'utf8'));
   const socket = session.socket;
-  // CLI environment for an agent of this server (no name: the legacy agent).
+  // CLI environment for an agent of this server; without a name the CLI refuses to ask it anything.
   const cliEnv = (name, extra = {}) => ({ LOOM_SESSION_FILE: sessionFile, ...(name ? { LOOM_AGENT: name } : {}), ...extra });
 
   async function api(path, { role = 'human', method = 'GET', body, status = 200, raw, bearer } = {}) {
@@ -119,7 +131,7 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
       const response = await fetch(url + '/api' + path, { method, headers, body: text });
       reply = { status: response.status, text: await response.text() };
     } else {
-      if (role !== 'agent') headers['X-Loom-Agent'] = role;
+      if (role !== 'nameless') headers['X-Loom-Agent'] = role;
       reply = await socketRequest(socket, '/api' + path, { method, headers, body: text });
     }
     const value = JSON.parse(reply.text);
@@ -130,9 +142,9 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
 
   const open = async (body, role = 'human') => (await api('/panes', { method: 'POST', role, body, status: 201 })).pane;
   const pane = async id => (await api('/panes')).panes.find(entry => entry.id === id);
-  const take = (id, role = 'agent', status = 200) => api('/panes/' + id + '/control', { method: 'POST', role, body: { action: 'take' }, status });
+  const take = (id, role = 'tester', status = 200) => api('/panes/' + id + '/control', { method: 'POST', role, body: { action: 'take' }, status });
   // Releases the lease observed now unless a generation/inputRevision is given.
-  const release = async (id, role = 'agent', { ready, status = 200, generation, inputRevision } = {}) => {
+  const release = async (id, role = 'tester', { ready, status = 200, generation, inputRevision } = {}) => {
     const now = await pane(id);
     const body = { action: 'release', generation: generation ?? now.generation };
     if (ready !== undefined) Object.assign(body, { ready, inputRevision: inputRevision ?? now.inputRevision });
@@ -140,7 +152,7 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
   };
   // Writes under the marker the role has now unless one is given: the pane's generation, or for
   // the user of a shared pane its shareEpoch together with the pane run.
-  const write = async (id, data, role = 'agent', { status = 200, generation, run } = {}) => {
+  const write = async (id, data, role = 'tester', { status = 200, generation, run } = {}) => {
     const now = generation === undefined ? await pane(id) : null;
     const sharing = role === 'human' && now?.shared;
     const body = { data, generation: generation ?? (sharing ? now.shareEpoch : now.generation) };
@@ -155,7 +167,15 @@ export async function startLoom(context, extraEnv = {}, { tokens: given } = {}) 
   const guard = (id, on = true, role = 'human', status = 200) => control(id, role, { action: 'guard', on }, status);
   const output = async id => (await api('/panes/' + id + '/output?cursor=0')).data;
   const waitFor = (id, text, what = text) => until(async () => (await output(id)).includes(text), what);
-  return { url, port, tokens, human, server, api, open, take, release, force, share, guard, write, output, pane, waitFor, sessionFile, socket, cliEnv };
+  // Until the pane has printed something and then nothing more for 300 ms (a shell prints its prompt in pieces).
+  const settle = async id => {
+    for (let last = 0, now = -1; last === 0 || last !== now;) {
+      last = now;
+      await pause(300);
+      now = (await api('/panes/' + id + '/output?cursor=end')).cursor;
+    }
+  };
+  return { url, port, tokens, human, server, api, open, take, release, force, share, guard, write, output, pane, waitFor, settle, sessionFile, socket, cliEnv };
 }
 
 // Raw HTTP request with full control over Host and other headers.

@@ -1,6 +1,6 @@
-// Organized agent panes (ORG-M1): the server policy (strict by default), purpose + group reuse,
-// per-agent limits, rename, show requests, tidy, CLI filters and strict option parsing, and the
-// feature probe that keeps a new CLI from writing to an old server.
+// Agent panes: the name, purpose and group every open needs, purpose + group reuse, per-agent
+// limits, rename, show requests, tidy, CLI filters and strict option parsing, and the version
+// question that keeps a new CLI from writing to an old server.
 //
 // Real server processes (startLoom) check the shipped defaults with real shells. Fixtures that
 // need UART, SSH, CAN or ETH panes, a controlled clock or exact transport counts run the real HTTP
@@ -95,7 +95,7 @@ async function serve(context, options = {}) {
       const response = await fetch(url + '/api' + path, { method, headers: { Authorization: 'Bearer ' + human, ...headers }, body: text });
       reply = { status: response.status, text: await response.text() };
     } else {
-      if (role !== 'agent') headers['X-Loom-Agent'] = role;
+      if (role !== 'nameless') headers['X-Loom-Agent'] = role;
       reply = await socketRequest(socket, '/api' + path, { method, headers, body: text });
     }
     const value = JSON.parse(reply.text);
@@ -110,30 +110,28 @@ async function serve(context, options = {}) {
 
 const organized = (name, group, extra = {}) => ({ kind: 'shell', name, group, ...extra });
 
-// ---- C1 / C2: strict by default ----------------------------------------------------------------
+// ---- C1 / C2: what an open needs ---------------------------------------------------------------
 
-test('C1 strict by default: agent opens need a named agent, a purpose and a group; the user and the default shell are exempt', async context => {
-  const loom = await startLoom(context, { LOOM_DEFAULT_SHELL: '1' });
+test('C1 agent opens need a named agent, a purpose and a group; the user and the default shell are exempt', async context => {
+  // The removed LOOM_AGENT_POLICY changes nothing, and does not keep the server from starting.
+  const loom = await startLoom(context, { LOOM_DEFAULT_SHELL: '1', LOOM_AGENT_POLICY: 'compat' });
   const before = (await loom.api('/panes')).panes;
   assert.equal(before.length, 1);
   assert.deepEqual([before[0].createdBy, before[0].createdByAgent], ['human', null], 'the default shell is the user\'s');
-  assert.deepEqual(await loom.api('/organization', { role: 'alice' }), { version: 1, policy: 'strict', maxAgentPanes: 8, maxPanes: 64,
-    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null, input: ['force', 'share', 'guard'] });
+  await loom.api('/organization', { role: 'alice', status: 404 });
 
   const refused = [
     ['alice', { kind: 'shell', group: 'fw' }, 'purpose_required'],
     ['alice', { kind: 'shell' }, 'purpose_required'],
     ['alice', { kind: 'shell', name: 'build' }, 'group_required'],
     ['alice', { kind: 'shell', name: 'build', group: '  \t ' }, 'group_required'],
-    ['agent', { kind: 'shell', name: 'build', group: 'fw' }, 'agent_name_required'],
-    ['agent', { kind: 'shell' }, 'agent_name_required'],
-    ['agent', { kind: 'uart', target: '/dev/null' }, 'agent_name_required'],
+    ['nameless', { kind: 'shell', name: 'build', group: 'fw' }, 'agent_name_required'],
+    ['nameless', { kind: 'uart', target: '/dev/null' }, 'agent_name_required'],
   ];
   for (const [role, body, reason] of refused) {
     const reply = await loom.api('/panes', { method: 'POST', role, body, status: 400 });
     assert.equal(reply.reason, reason, JSON.stringify(body));
-    assert.match(reply.error, /loom open shell --name build --group /, 'a corrected command');
-    assert.match(reply.error, /environment variable LOOM_AGENT/, 'how to name the agent');
+    assert.match(reply.error, role === 'nameless' ? /LOOM_AGENT/ : /loom open shell --name build --group /, 'how to fix it');
   }
   const bad = await loom.api('/panes', { method: 'POST', role: 'alice', body: { kind: 'shell', name: 'Bad Name', group: 'fw' }, status: 400 });
   assert.equal(bad.reason, 'invalid_name');
@@ -143,19 +141,9 @@ test('C1 strict by default: agent opens need a named agent, a purpose and a grou
   assert.deepEqual([human.createdBy, human.purpose, human.name, human.group], ['human', null, null, null]);
   const named = await loom.open(organized('build', 'fw'), 'alice');
   assert.deepEqual([named.createdByAgent, named.purpose, named.name, named.nameBy, named.group], ['alice', 'build', 'build', 'alice', 'fw']);
-
-  const compat = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' });
-  assert.equal((await compat.api('/organization')).policy, 'compat');
-  const one = await compat.open({ kind: 'shell' }, 'agent');
-  const two = await compat.open({ kind: 'shell' }, 'agent');
-  assert.notEqual(one.id, two.id, 'compat: each unnamed open creates a pane, as before');
-  assert.equal((await compat.open({ kind: 'shell', group: 'x' }, 'alice')).purpose, null);
-  // A named (organized) open needs all three in compat too.
-  assert.equal((await compat.api('/panes', { method: 'POST', role: 'alice', body: { kind: 'shell', name: 'build' }, status: 400 })).reason, 'group_required');
-  assert.equal((await compat.api('/panes', { method: 'POST', role: 'agent', body: organized('build', 'fw'), status: 400 })).reason, 'agent_name_required');
 });
 
-test('C2 the CLI maps strict refusals to usage (2) with a fix, prints one ID, and keeps group precedence', async context => {
+test('C2 the CLI maps these refusals to usage (2) with a fix, prints one ID, and keeps group precedence', async context => {
   const loom = await startLoom(context);
   const alice = loom.cliEnv('alice');
   const unnamed = await cli(['open', 'shell'], alice);
@@ -164,9 +152,9 @@ test('C2 the CLI maps strict refusals to usage (2) with a fix, prints one ID, an
   const noGroup = await cli(['open', 'shell', '--name', 'build'], alice);
   assert.equal(noGroup.code, 2, noGroup.err);
   assert.match(noGroup.err, /group/);
-  const legacy = await cli(['open', 'shell', '--name', 'build', '--group', 'fw'], loom.cliEnv());
-  assert.equal(legacy.code, 2, legacy.err);
-  assert.match(legacy.err, /LOOM_AGENT/);
+  const nameless = await cli(['open', 'shell', '--name', 'build', '--group', 'fw'], loom.cliEnv());
+  assert.equal(nameless.code, 2, nameless.err);
+  assert.match(nameless.err, /LOOM_AGENT/);
   assert.deepEqual((await loom.api('/panes')).panes, [], 'refused opens created nothing');
 
   const opened = await cli(['open', 'shell', '--name', 'build', '--group', 'fw'], alice);
@@ -179,7 +167,7 @@ test('C2 the CLI maps strict refusals to usage (2) with a fix, prints one ID, an
   const json = await cli(['open', 'shell', '--name', 'build', '--group', 'fw', '--json'], alice);
   assert.equal(JSON.parse(json.out).id, Number(opened.out), '--json prints the pane record');
 
-  // LOOM_PANE_GROUP is the default; an explicit --group wins, and an explicit empty group is refused in strict.
+  // LOOM_PANE_GROUP is the default; an explicit --group wins, and an explicit empty group is refused.
   const inGroup = { ...alice, LOOM_PANE_GROUP: ' Broker  task ' };
   const byEnv = Number((await cli(['open', 'shell', '--name', 'env'], inGroup)).out);
   const byFlag = Number((await cli(['open', 'shell', '--name', 'flag', '--group', 'Mine'], inGroup)).out);
@@ -188,14 +176,6 @@ test('C2 the CLI maps strict refusals to usage (2) with a fix, prints one ID, an
   assert.equal(empty.code, 2, empty.err);
   assert.match(empty.err, /group/);
   assert.equal((await loom.api('/panes')).panes.length, 3);
-
-  // compat keeps the unnamed open and its explicit empty group.
-  const compat = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' });
-  const ungrouped = await cli(['open', 'shell', '--group='], { ...compat.cliEnv('alice'), LOOM_PANE_GROUP: 'X' });
-  assert.equal(ungrouped.code, 0, ungrouped.err);
-  assert.equal((await compat.pane(Number(ungrouped.out))).group, null);
-  const organizedEmpty = await cli(['open', 'shell', '--name', 'b', '--group='], { ...compat.cliEnv('alice'), LOOM_PANE_GROUP: 'X' });
-  assert.equal(organizedEmpty.code, 2, organizedEmpty.err);
 });
 
 // ---- C3 / C4 / C5: reuse ----------------------------------------------------------------------
@@ -318,8 +298,6 @@ test('C5 an exited or failed pane keeps its key (409) until tidy or its creator 
 
 test('C6 per-agent and total limits in order; reuse at the limit', async context => {
   const loom = await startLoom(context, { LOOM_MAX_PANES: '4', LOOM_MAX_AGENT_PANES: '2' });
-  assert.deepEqual(await loom.api('/organization', { role: 'alice' }), { version: 1, policy: 'strict', maxAgentPanes: 2, maxPanes: 4,
-    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null, input: ['force', 'share', 'guard'] });
   const post = (role, name, status) => loom.api('/panes', { method: 'POST', role, body: organized(name, 'fw'), status });
   const a1 = (await post('alice', 'one', 201)).pane;
   await post('alice', 'two', 201);
@@ -334,39 +312,34 @@ test('C6 per-agent and total limits in order; reuse at the limit', async context
   assert.equal((await loom.api('/panes')).panes.length, 4);
 });
 
-test('C6 configuration: a total of 1 starts; bad policy or limits fail; empty values mean unset', async context => {
+test('C6 configuration: a total of 1 starts; bad limits fail; empty values mean unset', async context => {
   const one = await startLoom(context, { LOOM_MAX_PANES: '1' });
-  assert.deepEqual(await one.api('/organization'), { version: 1, policy: 'strict', maxAgentPanes: 1, maxPanes: 1,
-    kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null, input: ['force', 'share', 'guard'] });
+  assert.equal((await one.open(organized('build', 'fw'), 'alice')).purpose, 'build');
 
   const config = env => serverConfig({ LOOM_PORT: '0', LOOM_SESSION_FILE: '/x/s.json', ...env });
-  assert.deepEqual([config({}).agentPolicy, config({}).maxAgentPanes], ['strict', 8]);
-  assert.deepEqual([config({ LOOM_AGENT_POLICY: '', LOOM_MAX_AGENT_PANES: '' }).agentPolicy,
-    config({ LOOM_AGENT_POLICY: '', LOOM_MAX_AGENT_PANES: '' }).maxAgentPanes], ['strict', 8]);
-  assert.equal(config({ LOOM_AGENT_POLICY: 'compat' }).agentPolicy, 'compat');
+  assert.deepEqual([config({}).maxAgentPanes, config({ LOOM_MAX_AGENT_PANES: '' }).maxAgentPanes], [8, 8]);
   assert.equal(config({ LOOM_MAX_PANES: '3' }).maxAgentPanes, 3, 'the default is clamped to the total');
   assert.equal(config({ LOOM_MAX_PANES: '20', LOOM_MAX_AGENT_PANES: '20' }).maxAgentPanes, 20);
-  for (const value of ['lenient', 'STRICT', ' strict', 'compat,strict']) {
-    assert.throws(() => config({ LOOM_AGENT_POLICY: value }), /LOOM_AGENT_POLICY must be strict or compat/, value);
+  for (const value of ['strict', 'compat', 'lenient']) {
+    assert.deepEqual(config({ LOOM_AGENT_POLICY: value, LOOM_BROWSER_TOKEN: 'x'.repeat(32) }), config({ LOOM_BROWSER_TOKEN: 'x'.repeat(32) }), value);
   }
   for (const [value, total] of [['0', undefined], ['65', undefined], ['9', '8'], ['x', undefined], ['1.5', undefined], ['-1', undefined]]) {
     assert.throws(() => config({ LOOM_MAX_AGENT_PANES: value, ...(total ? { LOOM_MAX_PANES: total } : {}) }),
       /LOOM_MAX_AGENT_PANES must be an integer from 1 to/, value);
   }
 
-  // up passes both settings to a Loom it starts, so on macOS it starts desktop/main.mjs with them.
-  assert.equal(customWorkspace({ LOOM_AGENT_POLICY: 'strict' }), true);
+  // up passes the limit to a Loom it starts, so on macOS it starts desktop/main.mjs with it.
   assert.equal(customWorkspace({ LOOM_MAX_AGENT_PANES: '4' }), true);
-  assert.equal(customWorkspace({ LOOM_AGENT_POLICY: '', LOOM_MAX_AGENT_PANES: '' }), false, 'empty is unset');
+  assert.equal(customWorkspace({ LOOM_MAX_AGENT_PANES: '' }), false, 'empty is unset');
+  assert.equal(customWorkspace({ LOOM_AGENT_POLICY: 'compat' }), false, 'the removed setting names no other workspace');
 
   const dir = scratchDir(context, 'loom-badcfg-');
   const env = { ...process.env, LOOM_PORT: String(await freePort()), LOOM_DEFAULT_SHELL: '0', LOOM_SESSION_FILE: join(dir, 's.json'),
-    LOOM_CAPTURE_DIR: join(dir, 'c'), LOOM_AGENT_POLICY: 'lenient' };
-  delete env.LOOM_MAX_AGENT_PANES;
+    LOOM_CAPTURE_DIR: join(dir, 'c'), LOOM_MAX_AGENT_PANES: 'x' };
   const server = child(context, ['src/server.mjs'], env);
   const ended = await server.ended;
   assert.equal(ended.code, 1);
-  assert.match(server.output(), /LOOM_AGENT_POLICY must be strict or compat/);
+  assert.match(server.output(), /LOOM_MAX_AGENT_PANES must be an integer from 1 to/);
 });
 
 // ---- C7 / C8: rename --------------------------------------------------------------------------
@@ -378,7 +351,7 @@ test('C7 rename: own panes for agents, any pane for the user, locks, holders, st
 
   assert.deepEqual([(await rename('alice', { run: pane.run, name: 'compile' }, 200)).pane.name, org.view(pane.id).nameBy], ['compile', 'alice']);
   assert.equal((await rename('bob', { run: pane.run, name: 'mine' }, 403)).error.length > 0, true);
-  await rename('agent', { run: pane.run, name: 'mine' }, 403);
+  await rename('nameless', { run: pane.run, name: 'mine' }, 400);
   await rename('alice', { run: pane.run, name: 'x' }, 404, 999);
   assert.equal((await rename('alice', { run: 'ffffffffffffffff-1', name: 'x' }, 409)).reason, 'run_changed');
   for (const [role, body] of [
@@ -448,7 +421,9 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   const exit = pane => sessionOf(org.log, pane).events.onExit(0);
   const exited = make(organized('exited', 'fw'));
   exit(exited);
-  const idle = make(organized('idle', 'fw'));
+  const spare = make(organized('spare', 'fw'));
+  exit(spare);
+  const running = make(organized('running', 'fw'));
   const uart = make({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'boot-console', group: 'fw' });
   const ssh = make({ kind: 'ssh', target: 'pi@board', name: 'board', group: 'fw' });
   const held = make(organized('held', 'fw'));
@@ -466,6 +441,7 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   const starting = make({ kind: 'uart', target: '/dev/ttyFAKE1', name: 'starting', group: 'fw' });
   sessionOf(org.log, starting).events.onStatus('starting');
   const selfWatched = make(organized('self-watched', 'fw'));
+  exit(selfWatched);
   ws.watch([selfWatched.id], 'alice');
   // Not alice's or not this group: never listed, never closed.
   const otherGroup = make(organized('exited', 'other'));
@@ -479,10 +455,10 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   const preview = await org.api('/tidy', { method: 'POST', role: 'alice', body: { group: ' fw ' } });
   assert.equal(count(), total, 'a preview closes nothing');
   const byId = list => Object.fromEntries(list.map(entry => [entry.id, entry.reason]));
-  assert.deepEqual(byId(preview.candidates), { [exited.id]: 'exited', [idle.id]: 'idle_shell', [selfWatched.id]: 'idle_shell' });
+  assert.deepEqual(byId(preview.candidates), { [exited.id]: 'exited', [spare.id]: 'exited', [selfWatched.id]: 'exited' });
   assert.deepEqual(byId(preview.kept), {
-    [uart.id]: 'live_connection', [ssh.id]: 'live_connection', [held.id]: 'input_held', [watched.id]: 'watched',
-    [dirty.id]: 'dirty', [locked.id]: 'name_locked', [starting.id]: 'starting',
+    [running.id]: 'running', [uart.id]: 'live_connection', [ssh.id]: 'live_connection', [held.id]: 'input_held,running',
+    [watched.id]: 'watched', [dirty.id]: 'dirty', [locked.id]: 'name_locked,running', [starting.id]: 'starting',
   });
   for (const entry of [...preview.candidates, ...preview.kept]) assert.equal(entry.run, ws.list().find(pane => pane.id === entry.id).run);
 
@@ -498,18 +474,19 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   assert.equal(applied.code, 0, applied.err);
   assert.equal(applied.out, 'closed\t' + exited.id + ':' + exited.run + '\texited\n');
   assert.equal(count(), total - 1);
-  assert.ok(ws.list().some(pane => pane.id === idle.id), 'an unnamed candidate stays');
+  assert.ok(ws.list().some(pane => pane.id === spare.id), 'a candidate not named in --apply stays');
 
-  // Between preview and apply: a new watcher, a user rename, a replaced run, foreign IDs.
-  ws.watch([idle.id], 'bob');
+  // Between preview and apply: a new watcher, a user rename, a replaced run, foreign IDs. A
+  // running shell is kept even when it is named.
+  ws.watch([spare.id], 'bob');
   ws.rename(selfWatched.id, 'human', { run: selfWatched.run, name: 'Mine now' });
   const reply = await org.api('/tidy', { method: 'POST', role: 'alice', body: { group: 'fw', apply: [
-    { id: idle.id, run: idle.run }, { id: selfWatched.id, run: selfWatched.run }, { id: exited.id, run: exited.run },
+    { id: spare.id, run: spare.run }, { id: running.id, run: running.run }, { id: selfWatched.id, run: selfWatched.run }, { id: exited.id, run: exited.run },
     { id: bobs.id, run: bobs.run }, { id: users.id, run: users.run }, { id: otherGroup.id, run: otherGroup.run },
     { id: uart.id, run: 'ffffffffffffffff-' + uart.id },
   ] } });
   assert.deepEqual(reply.results.map(entry => [entry.id, entry.result, entry.reason]), [
-    [idle.id, 'kept', 'watched'], [selfWatched.id, 'kept', 'name_locked'], [exited.id, 'gone', null],
+    [spare.id, 'kept', 'watched'], [running.id, 'kept', 'running'], [selfWatched.id, 'kept', 'name_locked'], [exited.id, 'gone', null],
     [bobs.id, 'kept', 'not_yours'], [users.id, 'kept', 'not_yours'], [otherGroup.id, 'kept', 'other_group'], [uart.id, 'gone', null],
   ]);
   assert.equal(count(), total - 1, 'nothing else was closed');
@@ -521,18 +498,17 @@ test('C9 tidy previews, applies only named runs that still qualify, and never to
   assert.deepEqual(again.results.map(entry => entry.result), ['gone']);
   assert.ok(ws.list().some(pane => pane.id === replacement.id));
   // Repeating an apply deletes nothing more.
-  const twice = await cli(['tidy', '--group', 'fw', '--apply', idle.id + ':' + idle.run, idle.id + ':' + idle.run], org.cliEnv('alice'));
-  assert.equal(twice.out, 'closed\t' + idle.id + ':' + idle.run + '\tidle\ngone\t' + idle.id + ':' + idle.run + '\t-\n');
-  for (const pane of [uart, ssh, held, watched, dirty, locked, starting, selfWatched, otherGroup, bobs, users, replacement]) {
+  const twice = await cli(['tidy', '--group', 'fw', '--apply', spare.id + ':' + spare.run, spare.id + ':' + spare.run], org.cliEnv('alice'));
+  assert.equal(twice.out, 'closed\t' + spare.id + ':' + spare.run + '\tspare\ngone\t' + spare.id + ':' + spare.run + '\t-\n');
+  for (const pane of [running, uart, ssh, held, watched, dirty, locked, starting, selfWatched, otherGroup, bobs, users, replacement]) {
     assert.ok(ws.list().some(entry => entry.id === pane.id), 'pane ' + pane.id + ' kept');
   }
 
-  await org.api('/tidy', { method: 'POST', role: 'agent', body: { group: 'fw' }, status: 403 });
+  await org.api('/tidy', { method: 'POST', role: 'nameless', body: { group: 'fw' }, status: 400 });
   await org.api('/tidy', { method: 'POST', role: 'human', body: { group: 'fw' }, status: 403 });
   await org.api('/tidy', { method: 'POST', role: 'alice', body: {}, status: 400 });
   await org.api('/tidy', { method: 'POST', role: 'alice', body: { group: 'fw', apply: [] }, status: 400 });
   await org.api('/tidy', { method: 'POST', role: 'alice', body: { group: 'fw', apply: [{ id: '1', run: 'x' }] }, status: 400 });
-  assert.equal((await cli(['tidy', '--group', 'fw'], org.cliEnv())).code, 1, 'the legacy agent is refused');
 });
 
 // ---- C10: show --------------------------------------------------------------------------------
@@ -562,7 +538,7 @@ test('C10 show: any pane for a named agent, one per agent every 2 s, nothing els
   org.clock.now += 2000;
   assert.equal((await show('alice', users)).pane.reveal.seq, 4, 'the user\'s pane');
   org.clock.now += 2000;
-  await show('agent', mine, 403);
+  await show('nameless', mine, 400);
   await show('human', mine, 403);
   await show('alice', mine, 409, { run: 'ffffffffffffffff-1' });
   await show('alice', mine, 400, { run: mine.run, note: 'look here' });
@@ -582,7 +558,7 @@ test('C10 show: any pane for a named agent, one per agent every 2 s, nothing els
 // ---- C11: list filters and strict parsing -----------------------------------------------------
 
 test('C11 list filters AND together; plain output keeps its 8 columns; --details adds name and purpose', async context => {
-  const org = await serve(context, { workspace: { policy: 'compat' } });
+  const org = await serve(context);
   const ws = org.workspace;
   const group = '펌웨어 검증';
   const h1 = ws.acquire({ kind: 'shell', group: '  펌웨어   검증 ' }, 'human').pane;
@@ -591,8 +567,6 @@ test('C11 list filters AND together; plain output keeps its 8 columns; --details
   const a2 = ws.acquire({ kind: 'uart', target: '/dev/ttyFAKE0', name: 'boot-console', group: 'fw' }, 'alice').pane;
   const b1 = ws.acquire({ kind: 'ssh', target: 'pi@board', name: 'board', group: 'fw' }, 'bob').pane;
   ws.take(b1.id, 'bob');
-  const l1 = ws.acquire({ kind: 'shell' }, 'agent').pane;
-  ws.take(l1.id, 'agent');
   const f1 = ws.acquire({ kind: 'shell', name: 'x', group: 'fw' }, 'free').pane;
   ws.take(f1.id, 'free');
   const e1 = ws.acquire({ kind: 'shell', name: 'old', group: 'fw' }, 'alice').pane;
@@ -607,20 +581,18 @@ test('C11 list filters AND together; plain output keeps its 8 columns; --details
     assert.equal(result.code, 0, args.join(' ') + ': ' + result.err);
     return result.out.split('\n').filter(Boolean).map(line => Number(line.split('\t')[0]));
   };
-  const all = [h1, a1, a2, b1, l1, f1, e1, u1].map(pane => pane.id);
+  const all = [h1, a1, a2, b1, f1, e1, u1].map(pane => pane.id);
   assert.deepEqual(await ids(), all);
   assert.deepEqual(await ids('--kind', 'uart'), [a2.id]);
   assert.deepEqual(await ids('--group', ' 펌웨어  검증'), [h1.id, a1.id]);
   assert.deepEqual(await ids('--by', 'alice'), [a1.id, a2.id, e1.id]);
   assert.deepEqual(await ids('--by', 'human'), [h1.id, u1.id]);
-  assert.deepEqual(await ids('--by', 'agent'), [l1.id]);
   assert.deepEqual(await ids('--mine'), [a1.id, a2.id, e1.id]);
   assert.deepEqual(await ids('--status', 'exited'), [e1.id]);
   assert.deepEqual(await ids('--input', 'free'), [h1.id, a2.id, e1.id]);
   assert.deepEqual(await ids('--input', 'human'), [u1.id]);
   assert.deepEqual(await ids('--input', 'alice'), [a1.id]);
   assert.deepEqual(await ids('--input', 'agent:free'), [f1.id]);
-  assert.deepEqual(await ids('--input', 'agent'), [l1.id]);
   assert.deepEqual(await ids('--name', 'BUI'), [a1.id]);
   assert.deepEqual(await ids('--name', 'ttyfake'), [a2.id], 'the title is searched too');
   assert.deepEqual(await ids('--by', 'alice', '--group', 'fw', '--kind', 'uart'), [a2.id]);
@@ -648,6 +620,7 @@ test('C11 unknown, extra and conflicting options are usage errors before any req
   for (const args of [
     ['open', 'shell', '--nmae', 'x'], ['list', '--knd', 'uart'], ['list', '--json', '--details'], ['list', '--mine', '--by', 'bob'],
     ['list', 'extra'], ['list', '--kind', 'telnet'], ['list', '--status', 'done'], ['list', '--input', 'Bad!'], ['list', '--by', 'Bob'],
+    ['list', '--input', 'agent'], ['list', '--input', 'agent:human'], ['list', '--by', 'agent'],
     ['list', '--json=yes'], ['list', '--kind', 'shell', '--kind', 'uart'], ['open', 'shell', 'extra'], ['open', 'ssh'], ['open', 'ssh', 'a', 'b'],
     ['open', 'shell', '--name', 'Bad Name', '--group', 'g'], ['open', 'shell', '--name=', '--group', 'g'], ['open', 'shell', '--baud', '9600'],
     ['open', 'shell', '--filter', 'udp'], ['rename', '1'], ['rename', '1', 'a', 'b'], ['rename', 'x', 'a'], ['rename', '1', 'Bad Name'],
@@ -659,41 +632,13 @@ test('C11 unknown, extra and conflicting options are usage errors before any req
     assert.equal(result.code, 2, args.join(' ') + ': ' + result.err);
     assert.equal(result.out, '', args.join(' '));
   }
-  assert.deepEqual(requests, [], 'nothing reached the server');
+  assert.deepEqual([requests, fake.greetings], [[], []], 'nothing reached the server');
 });
 
-// ---- C12: feature probe and access ------------------------------------------------------------
+// ---- C12: access ------------------------------------------------------------------------------
 
-test('C12 a new CLI writes nothing to an old server for organized open, rename, show and tidy', async context => {
-  const requests = [];
-  const old = await fakeAgentSocket(context, (req, res) => {
-    requests.push(req.method + ' ' + req.url);
-    if (req.url === '/api/panes' && req.method === 'POST') {
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ pane: { id: 7, kind: 'shell' } }));
-    }
-    if (req.url === '/api/panes') return res.end(JSON.stringify({ panes: [{ id: 7, kind: 'shell', run: 'r-7', status: 'running', title: 'shell' }] }));
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
-  });
-  const env = { LOOM_SESSION_FILE: old.sessionFile, LOOM_AGENT: 'alice' };
-  for (const args of [['open', 'shell', '--name', 'build', '--group', 'fw'], ['rename', '7', 'x'], ['show', '7'], ['tidy', '--group', 'fw'],
-    ['tidy', '--group', 'fw', '--apply', '7:r-7']]) {
-    requests.length = 0;
-    const result = await cli(args, env);
-    assert.equal(result.code, 1, args.join(' '));
-    assert.match(result.err, /does not know this feature.*update Loom and restart it/i, args.join(' '));
-    assert.deepEqual(requests, ['GET /api/organization'], args.join(' ') + ': no write');
-  }
-  const unsupported = await fakeAgentSocket(context, (req, res) => { requests.push(req.method + ' ' + req.url); res.end(JSON.stringify({ version: 2 })); });
-  requests.length = 0;
-  assert.equal((await cli(['show', '7'], { LOOM_SESSION_FILE: unsupported.sessionFile, LOOM_AGENT: 'alice' })).code, 1);
-  assert.deepEqual(requests, ['GET /api/organization']);
-  requests.length = 0;
-  assert.equal((await cli(['open', 'shell'], env)).code, 0, 'a plain open still works on an old server');
-  assert.equal((await cli(['list', '--kind', 'shell'], env)).out.split('\t')[0], '7', 'filters run in the CLI');
-
-  // A new server: a missing pane is not an upgrade problem.
+test('C12 a missing pane is not an upgrade problem; the routes keep the TCP guards', async context => {
+  // What another server version gets is in backend.cli.test.mjs.
   const org = await serve(context);
   for (const args of [['rename', '999', 'x'], ['show', '999'], ['tidy', '--group', 'fw', '--apply', '999:r']]) {
     const result = await cli(args, org.cliEnv('alice'));
@@ -706,8 +651,8 @@ test('C12 a new CLI writes nothing to an old server for organized open, rename, 
       assert.doesNotMatch(result.err, /update Loom/);
     }
   }
-  // The new routes keep the TCP guards: token, loopback Host and same origin.
-  for (const [method, path] of [['GET', '/api/organization'], ['POST', '/api/tidy'], ['PATCH', '/api/panes/1'], ['POST', '/api/panes/1/reveal']]) {
+  // Token, loopback Host and same origin.
+  for (const [method, path] of [['GET', '/api/whoami'], ['POST', '/api/tidy'], ['PATCH', '/api/panes/1'], ['POST', '/api/panes/1/reveal']]) {
     assert.equal((await rawRequest(org.port, { method, path })).status, 401, path);
     const foreign = await rawRequest(org.port, { method, path, headers: { Authorization: 'Bearer ' + org.human, Origin: 'http://evil.invalid' } });
     assert.equal(foreign.status, 403, path);
@@ -720,7 +665,7 @@ test('fix1 #1 an option without its value never takes the next option as the val
   const requests = [];
   const fake = await fakeAgentSocket(context, (req, res) => {
     requests.push(req.method + ' ' + req.url);
-    res.end(req.url === '/api/organization' ? JSON.stringify({ version: 1 }) : JSON.stringify({ panes: [] }));
+    res.end(JSON.stringify({ panes: [] }));
   });
   const env = { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: 'alice' };
   for (const args of [
@@ -800,14 +745,11 @@ test('fix1 #5 show reports a recorded request and its number, not that the user 
   assert.equal(shown.out, 'pane ' + pane.id + ': show request 1 recorded\n');
 });
 
-test('fix1 #6 an empty or blank purpose is a missing purpose, with the fix and the LOOM_AGENT hint', async context => {
+test('fix1 #6 an empty or blank purpose is a missing purpose, with the fix', async context => {
   const org = await serve(context);
-  for (const workspace of [org.workspace, new Workspace({ policy: 'compat', transports: fakes().transports })]) {
-    for (const name of ['', '   ', '\t']) {
-      assert.throws(() => workspace.acquire(organized(name, 'fw'), 'alice'), error => error.status === 400
-        && error.reason === 'purpose_required' && /loom open shell --name build --group /.test(error.message)
-        && /environment variable LOOM_AGENT/.test(error.message), workspace.policy + ' ' + JSON.stringify(name));
-    }
+  for (const name of ['', '   ', '\t']) {
+    assert.throws(() => org.workspace.acquire(organized(name, 'fw'), 'alice'), error => error.status === 400
+      && error.reason === 'purpose_required' && /loom open shell --name build --group /.test(error.message), JSON.stringify(name));
   }
   const direct = await org.api('/panes', { method: 'POST', role: 'alice', body: organized('', 'fw'), status: 400 });
   assert.equal(direct.reason, 'purpose_required');
@@ -815,7 +757,6 @@ test('fix1 #6 an empty or blank purpose is a missing purpose, with the fix and t
     const result = await cli(args, org.cliEnv('alice'));
     assert.equal(result.code, 2, result.err);
     assert.match(result.err, /loom open shell --name build --group /);
-    assert.match(result.err, /LOOM_AGENT/);
   }
   assert.deepEqual(org.workspace.list(), [], 'nothing was opened');
 });
@@ -838,83 +779,43 @@ test('C13 pane shells inherit neither policy variable', async context => {
   await loom.waitFor(id, windows ? 'ENV_False_False' : 'ENV_none_none');
 });
 
-// ---- ORG-M2 G1: an agent names the task, not the kind of pane -------------------------------------
+// ---- G1: a purpose is any valid name ------------------------------------------------------------
 
-test('G1 an agent purpose or rename that only names a kind or a vague word is 400 generic_name; the user may use it', async context => {
-  const org = await serve(context);
+test('G1 a purpose or rename may be a kind or a short word; the key stays per agent', async context => {
+  const org = await serve(context, { workspace: { maxAgentPanes: 32 } });
   const alice = org.cliEnv('alice');
-  const examples = /fw-build.*uart-boot-log.*doip-capture/;
-  for (const name of ['shell', 'uart2', 'pane-3']) {
-    const result = await cli(['open', 'shell', '--name', name, '--group', 'fw'], alice);
-    assert.equal(result.code, 2, name + ': ' + result.err);
-    assert.match(result.err, examples, name);
-    assert.equal(result.out, '');
-  }
-  for (const name of ['shell', 'ssh', 'uart', 'serial', 'can0', 'eth', 'ethernet', 'terminal', 'term', 'pane', 'tab', 'console',
-    'session', 'tmp', 'temp', 'misc', 'default', 'new', 'main', 'agent', 'work', 'task', 'shell-2', 'shell_2', 'shell.2', 'tab10']) {
-    const reply = await org.api('/panes', { method: 'POST', role: 'alice', body: organized(name, 'fw'), status: 400 });
-    assert.equal(reply.reason, 'generic_name', name);
-    assert.match(reply.error, examples, name);
-  }
-  assert.deepEqual(org.workspace.list(), [], 'nothing was opened');
-  // Names that say what the work is pass, also when they start with a kind.
-  const ok = await cli(['open', 'shell', '--name', 'fw-build', '--group', 'fw'], alice);
-  assert.equal(ok.code, 0, ok.err);
-  const id = Number(ok.out);
-  for (const name of ['shell-build', 'uart-boot-log', 'can-trace', 'task-a', 'main-loop', 'eth-sim', 'shell-2b']) {
-    await org.open(organized(name, 'fw'), 'alice');
-  }
-  // rename: the same rule for agents, none for the user.
-  const run = org.view(id).run;
-  const refused = await org.api('/panes/' + id, { method: 'PATCH', role: 'alice', body: { run, name: 'shell' }, status: 400 });
-  assert.equal(refused.reason, 'generic_name');
-  assert.match(refused.error, examples);
-  const cliRename = await cli(['rename', String(id), 'term1'], alice);
-  assert.equal(cliRename.code, 2, cliRename.err);
-  assert.match(cliRename.err, examples);
-  assert.deepEqual([org.view(id).name, org.view(id).nameBy], ['fw-build', 'alice'], 'the refused renames changed nothing');
-  const human = await org.api('/panes/' + id, { method: 'PATCH', role: 'human', body: { run, name: 'shell' } });
-  assert.deepEqual([human.pane.name, human.pane.nameBy, human.pane.purpose], ['shell', 'human', 'fw-build']);
-  const userPane = await org.open({ kind: 'shell', name: 'shell' }, 'human');
-  assert.equal(userPane.name, 'shell', 'the user names a pane as they like');
-  assert.equal((await cli(['rename', String(id), 'flash-log'], alice)).code, 3, 'and that name stays locked');
+  const open = async (name, env = alice) => {
+    const result = await cli(['open', 'shell', '--name', name, '--group', 'fw'], env);
+    assert.equal(result.code, 0, name + ': ' + result.err);
+    return Number(result.out);
+  };
+  const id = await open('shell');
+  for (const name of ['uart2', 'pane-3', 'doc', 'main', 'agent', 'task', 'shell.2', '7']) assert.notEqual(await open(name), id, name);
+  assert.equal(await open('shell'), id, 'the same agent gets its pane again');
+  assert.notEqual(await open('shell', org.cliEnv('bob')), id, 'another agent gets its own');
+  const renamed = await cli(['rename', String(id), 'term1'], alice);
+  assert.equal(renamed.code, 0, renamed.err);
+  assert.deepEqual([org.view(id).name, org.view(id).purpose], ['term1', 'shell']);
 });
 
-test('G1 a pane that already holds a generic purpose is still found by it', async () => {
-  const fake = fakes();
-  const ws = new Workspace({ transports: fake.transports });
-  // A pane opened before this rule: the rule in force is swapped out for that open only.
-  const rule = ws.genericName;
-  ws.genericName = /(?!)/;
-  const old = ws.acquire(organized('shell', 'fw'), 'alice').pane;
-  ws.genericName = rule;
-  const again = ws.acquire(organized('shell', 'fw'), 'alice');
-  assert.deepEqual([again.pane, again.reused], [old, true], 'reuse is not refused');
-  assert.equal(fake.log.pty, 1);
-  assert.throws(() => ws.acquire(organized('shell', 'other'), 'alice'), error => error.status === 400 && error.reason === 'generic_name',
-    'a new pane with that purpose is');
-  sessionOf(fake.log, old).events.onExit(0);
-  assert.throws(() => ws.acquire(organized('shell', 'fw'), 'alice'), error => error.status === 409 && error.reason === 'name_in_use',
-    'an exited one still holds its purpose');
-});
+// ---- G2: tidy shows the display name ---------------------------------------------------------
 
-// ---- ORG-M2 G2: tidy shows the display name ---------------------------------------------------------
-
-test('G2 tidy preview and apply lines end with the display name: name, then purpose, then title', async context => {
-  const org = await serve(context, { workspace: { policy: 'compat' } });
+test('G2 tidy preview and apply lines end with the display name: name, then purpose', async context => {
+  const org = await serve(context);
   const ws = org.workspace;
   const exit = pane => sessionOf(org.log, pane).events.onExit(0);
   const built = ws.acquire(organized('fw-build', 'fw'), 'alice').pane; // name = purpose
   exit(built);
   const renamed = ws.acquire(organized('idle-shell', 'fw'), 'alice').pane;
   ws.rename(renamed.id, 'alice', { run: renamed.run, name: 'flash-log' });
+  exit(renamed);
   const cleared = ws.acquire(organized('test-run', 'fw'), 'alice').pane;
   ws.rename(cleared.id, 'human', { run: cleared.run, name: 'Temp' });
   ws.rename(cleared.id, 'human', { run: cleared.run, name: null }); // the user cleared it: the purpose shows
   exit(cleared);
   const locked = ws.acquire(organized('board-log', 'fw'), 'alice').pane;
   ws.rename(locked.id, 'human', { run: locked.run, name: 'Boot 로그' });
-  const unnamed = ws.acquire({ kind: 'shell', group: 'fw' }, 'alice').pane; // compat: no purpose, the title shows
+  exit(locked);
   const env = org.cliEnv('alice');
 
   const preview = await cli(['tidy', '--group', 'fw'], env);
@@ -924,7 +825,7 @@ test('G2 tidy preview and apply lines end with the display name: name, then purp
   const last = Object.fromEntries(lines.map(columns => [Number(columns[1].split(':')[0]), [columns[0], columns.at(-1)]]));
   assert.deepEqual(last, {
     [built.id]: ['candidate', 'fw-build'], [renamed.id]: ['candidate', 'flash-log'], [cleared.id]: ['candidate', 'test-run'],
-    [unnamed.id]: ['candidate', 'shell'], [locked.id]: ['keep', 'Boot 로그'],
+    [locked.id]: ['keep', 'Boot 로그'],
   });
   assert.equal(lines.find(columns => columns[1].startsWith(locked.id + ':'))[4], 'name_locked', 'the reason column stays');
 

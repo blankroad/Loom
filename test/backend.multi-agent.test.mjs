@@ -1,12 +1,12 @@
 // Multi-agent workspace: agents named over the agent socket (X-Loom-Agent / LOOM_AGENT),
-// per-agent input leases, watch lists and close rights, group labels, and compatibility for
-// legacy single-agent clients.
+// per-agent input leases, watch lists and close rights, and group labels.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { validAgentId } from '../src/agent-id.mjs';
 import { main } from '../src/cli.mjs';
+import { API_VERSION } from '../src/config.mjs';
 import { Ownership } from '../src/ownership.mjs';
 import { childEnvironment } from '../src/transports/pty.mjs';
 import { normalizeGroup } from '../src/workspace.mjs';
@@ -41,25 +41,29 @@ test('agent names: a-z start, 1 to 32 of a-z 0-9 _ -, never the reserved agent o
   }
 });
 
-test('the socket names agents by header, refuses bad and reserved names, and is never the human', async context => {
+test('the socket names agents by header, refuses missing, bad and reserved names, and is never the human', async context => {
   const { loom } = await team(context);
-  assert.deepEqual(await loom.api('/whoami', { role: 'agent' }), { principal: 'agent', agent: 'agent' }, 'no header: legacy agent');
-  assert.deepEqual(await loom.api('/whoami', { role: 'alice' }), { principal: 'agent', agent: 'alice' });
+  for (const [path, method] of [['/whoami', 'GET'], ['/panes', 'GET'], ['/panes', 'POST'], ['/watch', 'PUT'], ['/nowhere', 'GET']]) {
+    const refused = await loom.api(path, { role: 'nameless', method, ...(method === 'GET' ? {} : { body: { kind: 'shell' } }), status: 400 });
+    assert.equal(refused.reason, 'agent_name_required', method + ' ' + path);
+    assert.match(refused.error, /X-Loom-Agent.*LOOM_AGENT/);
+  }
+  assert.deepEqual(await loom.api('/whoami', { role: 'alice' }), { principal: 'agent', agent: 'alice', version: API_VERSION });
   for (const bad of ['Bad!', 'human', 'agent', 'alice/' + 'A'.repeat(43), '']) {
     const reply = await socketRequest(loom.socket, '/api/whoami', { headers: { 'X-Loom-Agent': bad } });
     assert.equal(reply.status, 400, JSON.stringify(bad));
     assert.match(JSON.parse(reply.text).error, /reserved/);
   }
   // The user's token over the socket is ignored: still an agent, and human-only calls refuse it.
-  const bearer = { Authorization: 'Bearer ' + loom.human };
+  const bearer = { Authorization: 'Bearer ' + loom.human, 'X-Loom-Agent': 'alice' };
   assert.deepEqual(JSON.parse((await socketRequest(loom.socket, '/api/whoami', { headers: bearer })).text),
-    { principal: 'agent', agent: 'agent' });
+    { principal: 'agent', agent: 'alice', version: API_VERSION });
   const { id } = await loom.open({ kind: 'shell' });
   const resize = await socketRequest(loom.socket, '/api/panes/' + id + '/resize', { method: 'POST',
     headers: { ...bearer, 'Content-Type': 'application/json' }, body: '{"cols":90,"rows":30}' });
   assert.equal(resize.status, 403);
   // Any Host is accepted on the socket (none is checked); static files are not served there.
-  assert.equal((await socketRequest(loom.socket, '/api/panes', { headers: { Host: 'example.invalid' } })).status, 200);
+  assert.equal((await socketRequest(loom.socket, '/api/panes', { headers: { Host: 'example.invalid', 'X-Loom-Agent': 'alice' } })).status, 200);
   assert.equal((await socketRequest(loom.socket, '/index.html')).status, 404);
 });
 
@@ -79,7 +83,6 @@ test('ownership distinguishes agents; the human keeps priority', () => {
   o.take('alice'); // idempotent
   assert.equal(o.generation, 1);
   assert.throws(() => o.take('bob'), { reason: 'agent_owns' });
-  assert.throws(() => o.take('agent'), { reason: 'agent_owns' }, 'the legacy agent is a separate principal');
   assert.throws(() => o.check('bob', 1), { reason: 'agent_owns' });
   assert.throws(() => o.release('bob', { generation: 1 }), { reason: 'agent_owns' });
   o.check('alice', 1);
@@ -100,32 +103,27 @@ test('child environments never carry a Loom token variable or an agent name', ()
   assert.deepEqual(Object.keys(env).filter(name => name.toUpperCase().startsWith('LOOM_')), ['LOOM_PANE_GROUP', 'LOOM_AGENTS']);
 });
 
-// The legacy agent, and an agent's open without a purpose, work only on a compat server.
-const COMPAT = { LOOM_AGENT_POLICY: 'compat' };
-
-test('views keep legacy fields and add agent IDs and the group label', async context => {
-  const { loom, alice } = await team(context, COMPAT);
+test('views have the role fields, the agent IDs and the group label', async context => {
+  const { loom, alice, bob } = await team(context);
   const human = await loom.open({ kind: 'shell', group: '  Lab   A ' });
-  const legacy = await loom.open({ kind: 'shell' }, 'agent');
-  const scoped = await loom.open({ kind: 'shell', group: 'Lab A' }, alice);
-  await loom.api('/panes', { method: 'POST', role: alice, body: { kind: 'shell', group: 7 }, status: 400 });
+  const bobs = await loom.open({ kind: 'shell', name: 'build', group: 'Lab B' }, bob);
+  const scoped = await loom.open({ kind: 'shell', name: 'build', group: 'Lab A' }, alice);
+  await loom.api('/panes', { method: 'POST', role: alice, body: { kind: 'shell', name: 'other', group: 7 }, status: 400 });
 
-  assert.deepEqual(await loom.api('/whoami'), { principal: 'human', agent: null });
-  assert.deepEqual(await loom.api('/whoami', { role: 'agent' }), { principal: 'agent', agent: 'agent' });
-  assert.deepEqual(await loom.api('/whoami', { role: alice }), { principal: 'agent', agent: 'alice' });
+  assert.deepEqual(await loom.api('/whoami'), { principal: 'human', agent: null, version: API_VERSION });
   // TCP takes only the user's token: an old root or scoped agent token is refused there.
   for (const bearer of ['alice/' + 'A'.repeat(43), 'f'.repeat(64), '']) await loom.api('/whoami', { bearer, status: 401 });
 
   const pick = pane => [pane.group, pane.createdBy, pane.createdByAgent, pane.owner, pane.ownerAgent, pane.watched, pane.watchingAgents];
   assert.deepEqual(pick(human), ['Lab A', 'human', null, null, null, false, []]);
-  assert.deepEqual(pick(legacy), [null, 'agent', 'agent', null, null, false, []]);
+  assert.deepEqual(pick(bobs), ['Lab B', 'agent', 'bob', null, null, false, []]);
   assert.deepEqual(pick(scoped), ['Lab A', 'agent', 'alice', null, null, false, []]);
 
   await loom.take(scoped.id, alice);
-  await loom.take(legacy.id, 'agent');
+  await loom.take(bobs.id, bob);
   const listed = (await loom.api('/panes', { role: alice })).panes;
   assert.deepEqual(listed.map(pane => [pane.id, pane.owner, pane.ownerAgent]),
-    [[human.id, null, null], [legacy.id, 'agent', 'agent'], [scoped.id, 'agent', 'alice']]);
+    [[human.id, null, null], [bobs.id, 'agent', 'bob'], [scoped.id, 'agent', 'alice']]);
   // Scoped agents observe any pane's output; only the user resizes.
   await loom.api('/panes/' + human.id + '/output?cursor=0', { role: alice });
   await loom.api('/panes/' + human.id + '/resize', { method: 'POST', role: alice, body: { cols: 90, rows: 30 }, status: 403 });
@@ -138,7 +136,6 @@ test('agents never write, take or release under another agent; the user still pr
   const refused = await loom.take(id, bob, 409);
   assert.equal(refused.reason, 'agent_owns');
   assert.match(refused.error, /alice/);
-  await loom.take(id, 'agent', 409);
   assert.equal((await loom.write(id, 'x', bob, { status: 409 })).reason, 'agent_owns');
   assert.equal((await loom.release(id, bob, { status: 409 })).reason, 'agent_owns');
   const command = windows ? "Write-Output ('LOOM_' + 'SCOPED_OK')" : "printf 'LOOM_%s\\n' SCOPED_OK";
@@ -157,16 +154,15 @@ test('agents never write, take or release under another agent; the user still pr
 });
 
 test('close is limited to the creating agent and refused while someone else holds input', async context => {
-  const { loom, alice, bob } = await team(context, COMPAT);
+  const { loom, alice, bob } = await team(context);
   const human = await loom.open({ kind: 'shell' });
-  const mine = await loom.open({ kind: 'shell' }, alice);
-  const legacy = await loom.open({ kind: 'shell' }, 'agent');
+  const mine = await loom.open({ kind: 'shell', name: 'mine', group: 'team' }, alice);
+  const bobs = await loom.open({ kind: 'shell', name: 'mine', group: 'team' }, bob);
   const close = (id, role, status) => loom.api('/panes/' + id, { method: 'DELETE', role, status });
 
   await close(human.id, alice, 403);
   await close(mine.id, bob, 403);
-  await close(mine.id, 'agent', 403); // the legacy agent did not open it
-  await close(legacy.id, alice, 403);
+  await close(bobs.id, alice, 403);
 
   await loom.take(mine.id, 'human');
   assert.equal((await close(mine.id, alice, 409)).reason, 'human_owns');
@@ -176,13 +172,13 @@ test('close is limited to the creating agent and refused while someone else hold
   await loom.take(mine.id, alice);
   await close(mine.id, alice, 200);
   assert.equal(await loom.pane(mine.id), undefined);
-  await close(legacy.id, 'agent', 200);
+  await close(bobs.id, bob, 200);
   await close(human.id, 'human', 200);
 
   // Racing a user take against an agent close: the pane is either closed with no lease
   // granted, or kept with the user holding input. Never both.
   for (let round = 0; round < 6; round++) {
-    const { id } = await loom.open({ kind: 'shell' }, alice);
+    const { id } = await loom.open({ kind: 'shell', name: 'race-' + round, group: 'team' }, alice);
     const [taken, closed] = await Promise.all([
       fetch(loom.url + '/api/panes/' + id + '/control', {
         method: 'POST', headers: { Authorization: 'Bearer ' + loom.human, 'Content-Type': 'application/json' }, body: '{"action":"take"}',
@@ -210,13 +206,13 @@ test('each agent keeps its own watch list; watched is their union', async contex
   const watch = (role, ids, status = 200) => loom.api('/watch', { method: 'PUT', role, body: { ids }, status });
 
   // Concurrent replacements from three principals: none overwrites another.
-  const replies = await Promise.all([watch(alice, [a.id, b.id]), watch(bob, [b.id, c.id]), watch('agent', [a.id])]);
+  const replies = await Promise.all([watch(alice, [a.id, b.id]), watch(bob, [b.id, c.id]), watch('carol', [a.id])]);
   assert.deepEqual(replies.map(reply => reply.watching), [[a.id, b.id], [b.id, c.id], [a.id]]);
   const state = async () => Object.fromEntries((await loom.api('/panes')).panes.map(pane => [pane.id, [pane.watched, pane.watchingAgents]]));
-  assert.deepEqual(await state(), { [a.id]: [true, ['agent', 'alice']], [b.id]: [true, ['alice', 'bob']], [c.id]: [true, ['bob']] });
+  assert.deepEqual(await state(), { [a.id]: [true, ['alice', 'carol']], [b.id]: [true, ['alice', 'bob']], [c.id]: [true, ['bob']] });
 
   await watch(alice, []);
-  assert.deepEqual(await state(), { [a.id]: [true, ['agent']], [b.id]: [true, ['bob']], [c.id]: [true, ['bob']] });
+  assert.deepEqual(await state(), { [a.id]: [true, ['carol']], [b.id]: [true, ['bob']], [c.id]: [true, ['bob']] });
   await watch('human', [a.id], 403);
   await watch(bob, [999], 404);
   assert.deepEqual((await state())[c.id], [true, ['bob']], 'a refused watch changed nothing');
@@ -227,19 +223,16 @@ test('each agent keeps its own watch list; watched is their union', async contex
     const ids = round % 2 ? [a.id] : [b.id];
     await Promise.all([watch(alice, ids), watch(bob, [a.id, b.id])]);
     const now = await state();
-    assert.deepEqual(now[a.id][1].filter(agent => agent !== 'agent').sort(), round % 2 ? ['alice', 'bob'] : ['bob']);
+    assert.deepEqual(now[a.id][1].filter(agent => agent !== 'carol').sort(), round % 2 ? ['alice', 'bob'] : ['bob']);
   }
 });
 
 test('the CLI acts as the agent LOOM_AGENT names', async context => {
-  const { loom } = await team(context, COMPAT); // unnamed opens and an explicit empty group
+  const { loom } = await team(context);
   const asAlice = loom.cliEnv('alice');
   const asBob = loom.cliEnv('bob');
-  const asLegacy = loom.cliEnv();
 
   assert.equal((await cli(['whoami'], asAlice)).out, 'alice\n');
-  assert.equal((await cli(['whoami'], asLegacy)).out, 'agent\n');
-  assert.equal((await cli(['whoami'], loom.cliEnv(null, { LOOM_AGENT: '' }))).out, 'agent\n', 'empty is unset');
   for (const bad of ['Bad!', 'human', 'agent']) {
     const refused = await cli(['whoami'], loom.cliEnv(bad));
     assert.equal(refused.code, 2, bad);
@@ -247,20 +240,11 @@ test('the CLI acts as the agent LOOM_AGENT names', async context => {
     assert.equal(refused.out, '');
   }
 
-  const opened = await cli(['open', 'shell', '--group', ' Bring  up '], asAlice);
+  const opened = await cli(['open', 'shell', '--name', 'probe', '--group', ' Bring  up '], asAlice);
   assert.equal(opened.code, 0, opened.err);
   const id = Number(opened.out);
   const pane = await loom.pane(id);
   assert.deepEqual([pane.group, pane.createdByAgent], ['Bring up', 'alice']);
-
-  // The broker's LOOM_PANE_GROUP is the default; an explicit --group wins, even empty.
-  const inGroup = { ...asAlice, LOOM_PANE_GROUP: ' Broker  task ' };
-  const byEnv = Number((await cli(['open', 'shell'], inGroup)).out);
-  const byFlag = Number((await cli(['open', 'shell', '--group', 'Mine'], inGroup)).out);
-  const ungrouped = Number((await cli(['open', 'shell', '--group='], inGroup)).out);
-  assert.deepEqual([(await loom.pane(byEnv)).group, (await loom.pane(byFlag)).group, (await loom.pane(ungrouped)).group],
-    ['Broker task', 'Mine', null]);
-  for (const extra of [byEnv, byFlag, ungrouped]) assert.equal((await cli(['close', String(extra)], asAlice)).code, 0);
 
   assert.match((await cli(['take', String(id)], asAlice)).out, /input: agent alice/);
   const blocked = await cli(['send', String(id), 'x'], asBob);
@@ -278,8 +262,8 @@ test('the CLI acts as the agent LOOM_AGENT names', async context => {
   assert.equal((await cli(['watch'], asAlice)).out, '\n');
   const listed = (await cli(['list'], asAlice)).out.split('\n').find(row => row.startsWith(id + '\t'));
   assert.match(listed, /\tinput:agent:alice\tby:alice\twatched:bob\tgroup:Bring up\t/);
-  const legacyList = JSON.parse((await cli(['list', '--json'], asLegacy)).out).find(entry => entry.id === id);
-  assert.equal(legacyList.owner, 'agent');
+  const bobsList = JSON.parse((await cli(['list', '--json'], asBob)).out).find(entry => entry.id === id);
+  assert.equal(bobsList.owner, 'agent');
 
   await loom.take(id, 'human');
   assert.equal((await cli(['close', String(id)], asAlice)).code, 3, 'the user holds input');

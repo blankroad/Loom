@@ -66,25 +66,25 @@ test('live capture reports missing software and refuses non-CAN links', () => {
 });
 
 test('agents can group, watch and read CAN simulator panes without acquiring input', async context => {
-  const loom = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' }); // the legacy agent opens it
+  const loom = await startLoom(context);
   let output = '';
   const stdout = { write: value => { output += value; } };
-  const env = loom.cliEnv(null, { LOOM_PANE_GROUP: 'Bench' });
-  assert.equal(await main(['open', 'can', '--json'], { env, stdout }), 0);
+  const env = loom.cliEnv('tester', { LOOM_PANE_GROUP: 'Bench' });
+  assert.equal(await main(['open', 'can', '--name', 'bus-trace', '--json'], { env, stdout }), 0);
   const pane = JSON.parse(output);
   assert.equal(pane.kind, 'can');
   assert.equal(pane.target, 'sim');
   assert.equal(pane.group, 'Bench');
   await loom.waitFor(pane.id, 'sim 310#');
   assert.match(await loom.output(pane.id), /\(\d+\.\d{6}\) sim 310#[\dA-F]{16}/);
-  await loom.api('/watch', { method: 'PUT', role: 'agent', body: { ids: [pane.id] } });
+  await loom.api('/watch', { method: 'PUT', role: 'tester', body: { ids: [pane.id] } });
   assert.equal((await loom.pane(pane.id)).watched, true);
-  for (const role of ['human', 'agent']) {
+  for (const role of ['human', 'tester']) {
     assert.match((await loom.take(pane.id, role, 403)).error, /read-only/);
     assert.match((await loom.write(pane.id, 'ignored', role, { status: 403 })).error, /read-only/);
   }
   await assert.rejects(main(['send', String(pane.id), 'ignored'], { env, stdout }), /read-only/);
-  await loom.api('/panes/' + pane.id, { method: 'DELETE', role: 'agent' });
+  await loom.api('/panes/' + pane.id, { method: 'DELETE', role: 'tester' });
   await loom.api('/panes/' + pane.id + '/output', { status: 404 });
 });
 
@@ -95,7 +95,7 @@ test('following a failed CAN capture drains its output and returns', { timeout: 
   let output = '';
   const stdout = { write: value => { output += value; } };
   const stderr = { write() {} };
-  const env = loom.cliEnv();
+  const env = loom.cliEnv('tester');
   assert.equal(await main(['read', String(pane.id), '--follow'], { env, stdout, stderr }), 0);
   assert.match(output, /cannot start can/);
 });

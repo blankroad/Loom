@@ -120,22 +120,22 @@ test('a stalled program bounds accepted input and holds the handoff until it dra
   // Raw mode, then stop reading until told to; then copy every byte to a file.
   const script = 'stty raw -echo; printf "READY\\n"; while [ ! -e "$GO" ]; do sleep 0.05; done; exec cat > "$SINK"';
   const backlogMax = 32 * 1024;
-  const ws = new Workspace({ policy: 'compat', transports: { // the legacy agent opens it
+  const ws = new Workspace({ transports: {
     shellSpec: ({ cols, rows }) => ({ file: '/bin/sh', args: ['-c', script], cols, rows, cwd: directory,
       env: childEnvironment({ GO: go, SINK: sink }) }),
     ptyOptions: { backlogMax },
   } });
   context.after(() => ws.closeAll());
-  const pane = ws.open({ kind: 'shell' }, 'agent');
+  const pane = ws.open({ kind: 'shell', name: 'stall', group: 'pty' }, 'tester');
   await until(() => pane.output.read(0).data.includes('READY'), 'stalled program');
-  ws.take(pane.id, 'agent');
+  ws.take(pane.id, 'tester');
   const lease = pane.ownership.generation;
 
   let accepted = 0;
   let refusal;
   for (let i = 0; i < 400 && !refusal; i++) {
     try {
-      await ws.input(pane.id, 'agent', 'x'.repeat(4096), lease);
+      await ws.input(pane.id, 'tester', 'x'.repeat(4096), lease);
       accepted += 4096;
     } catch (error) { refusal = error; }
   }
@@ -144,7 +144,7 @@ test('a stalled program bounds accepted input and holds the handoff until it dra
   assert.ok(waiting > 0 && waiting <= backlogMax, 'backlog ' + waiting);
 
   assert.throws(() => ws.take(pane.id, 'human'), error => error.status === 409 && error.reason === 'draining');
-  assert.throws(() => ws.release(pane.id, 'agent', { generation: lease }), error => error.reason === 'draining');
+  assert.throws(() => ws.release(pane.id, 'tester', { generation: lease }), error => error.reason === 'draining');
   assert.equal(pane.ownership.owner, 'agent');
   assert.equal(pane.ownership.generation, lease, 'a refused handoff changed nothing');
 

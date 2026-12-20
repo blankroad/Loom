@@ -39,7 +39,7 @@ function scratch(context) {
 async function server(context, extra = {}) {
   const sessionFile = scratch(context);
   const loom = await startLoom(context, { LOOM_SESSION_FILE: sessionFile, ...extra });
-  return { loom, env: loom.cliEnv() };
+  return { loom, env: loom.cliEnv('tester') };
 }
 
 async function json(args, env) {
@@ -175,7 +175,7 @@ test('search: run IDs, JSON and human output, observer access, paging and usage 
 test('search: trimmed retention is reported, and a token from another run is refused', { skip }, async context => {
   const { loom, env } = await server(context, { LOOM_RETAIN: '4096' });
   const pane = await loom.open({ kind: 'shell' });
-  await loom.take(pane.id, 'agent');
+  await loom.take(pane.id);
   await loom.write(pane.id, "for i in $(seq 1 400); do printf 'LINE%s_%s\\n' X $i; done; printf '%s%s\\n' FIN ISH\r");
   await loom.waitFor(pane.id, 'FINISH');
   await settle(loom, pane.id);
@@ -236,7 +236,7 @@ async function scripted(context, script) {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
     res.end(text);
   });
-  return { env: { LOOM_SESSION_FILE: sessionFile }, requests };
+  return { env: { LOOM_SESSION_FILE: sessionFile, LOOM_AGENT: 'tester' }, requests };
 }
 
 const list = run => ({ panes: [{ id: 1, kind: 'shell', run }] });

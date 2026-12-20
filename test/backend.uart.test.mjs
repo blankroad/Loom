@@ -81,13 +81,13 @@ async function until(check, what) {
 }
 
 function workspace(device, extra = {}) {
-  return new Workspace({ policy: 'compat', transports: { uartOptions: { // the legacy agent opens panes here
+  return new Workspace({ transports: { uartOptions: {
     serial: device.serial, checkDevice: false, reconnectWindowMs: 2000, reconnectPollMs: 20, ...extra,
   } } });
 }
 
 async function opened(ws, role = 'human') {
-  const pane = ws.open({ kind: 'uart', target: TARGET }, role);
+  const pane = ws.open({ kind: 'uart', target: TARGET, name: 'board-log', group: 'uart' }, role);
   await until(() => pane.status === 'running', 'open');
   return pane;
 }
@@ -106,18 +106,18 @@ test('UART pane receives, decodes raw bytes, and transmits only under the curren
   const device = bench();
   const ws = workspace(device);
   context.after(() => ws.closeAll());
-  const pane = ws.open({ kind: 'uart', target: TARGET, baudRate: 921600 }, 'agent');
+  const pane = ws.open({ kind: 'uart', target: TARGET, baudRate: 921600, name: 'board-log', group: 'uart' }, 'tester');
   assert.equal(pane.title, TARGET + ' @ 921600');
-  await rejects(ws.input(pane.id, 'agent', 'x', 0), 409); // still starting
+  await rejects(ws.input(pane.id, 'tester', 'x', 0), 409); // still starting
   await until(() => pane.status === 'running', 'open');
   assert.equal(device.state.current.openOptions.baudRate, 921600);
   device.receive([0x62, 0x6f, 0x6f, 0x74, 0xe2, 0x9c]);
   device.receive([0x93, 0x0d, 0x0a, 0x61, 0x9b, 0x33, 0x31, 0x6d, 0x62]);
   await until(() => pane.output.read(0).data.includes('b'), 'receive');
   assert.equal(pane.output.read(0).data, 'boot✓\r\na�31mb');
-  await rejects(ws.input(pane.id, 'agent', 'x', pane.ownership.generation), 409);
-  ws.take(pane.id, 'agent');
-  await ws.input(pane.id, 'agent', 'printenv\r', pane.ownership.generation);
+  await rejects(ws.input(pane.id, 'tester', 'x', pane.ownership.generation), 409);
+  ws.take(pane.id, 'tester');
+  await ws.input(pane.id, 'tester', 'printenv\r', pane.ownership.generation);
   assert.equal(device.wire(0), 'printenv\r', 'resolved after the driver accepted the bytes');
 });
 
@@ -248,13 +248,13 @@ test('the transmit queue is bounded and a takeover drops the rest at a chunk bou
   const device = bench();
   const ws = workspace(device, { txQueueMax: 4 * TX_CHUNK });
   context.after(() => ws.closeAll());
-  const pane = await opened(ws, 'agent');
-  ws.take(pane.id, 'agent');
+  const pane = await opened(ws, 'tester');
+  ws.take(pane.id, 'tester');
   const lease = pane.ownership.generation;
   device.stall();
-  const big = ws.input(pane.id, 'agent', 'a'.repeat(3 * TX_CHUNK), lease);
+  const big = ws.input(pane.id, 'tester', 'a'.repeat(3 * TX_CHUNK), lease);
   big.catch(() => {});
-  await rejects(ws.input(pane.id, 'agent', 'b'.repeat(2 * TX_CHUNK), lease), 429);
+  await rejects(ws.input(pane.id, 'tester', 'b'.repeat(2 * TX_CHUNK), lease), 429);
   assert.equal(pane.session.pending, 3 * TX_CHUNK, 'the refused write left nothing queued');
   ws.take(pane.id, 'human'); // the user wins mid-transfer
   device.resume();

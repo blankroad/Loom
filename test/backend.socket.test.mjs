@@ -9,7 +9,7 @@ import { test } from 'node:test';
 
 import { SOCKET_PATH_MAX } from '../src/agent-socket.mjs';
 import { failureText, main, runningLine, socketLabel } from '../src/cli.mjs';
-import { agentAddress, socketPath } from '../src/config.mjs';
+import { API_VERSION, agentAddress, socketPath } from '../src/config.mjs';
 import { child, fakeAgentSocket, freePort, scratchDir, socketRequest, startLoom, until, windows } from './backend-support.mjs';
 
 function sink() {
@@ -55,8 +55,8 @@ test('the agent address: session.sock next to the session file; a random named p
   assert.equal(agentAddress({ LOOM_SESSION_FILE: '/x/s.json' }, { platform: 'linux' }), socketPath({ LOOM_SESSION_FILE: '/x/s.json' }));
 });
 
-test('an agent with only LOOM_SESSION_FILE lists, opens, takes, runs, searches, releases and closes', async context => {
-  const loom = await startLoom(context, { LOOM_AGENT_POLICY: 'compat' }); // the legacy agent opens a pane
+test('an agent with only a name and LOOM_SESSION_FILE lists, opens, takes, runs, searches, releases and closes', async context => {
+  const loom = await startLoom(context);
   const session = readJson(loom.sessionFile);
   assert.deepEqual(Object.keys(session).sort(), ['pid', 'socket', 'url'], 'no token in the session file');
   assert.equal(session.url, loom.url);
@@ -69,9 +69,9 @@ test('an agent with only LOOM_SESSION_FILE lists, opens, takes, runs, searches, 
     assert.equal(statSync(loom.sessionFile).mode & 0o777, 0o600, 'session file 0600');
   }
 
-  const env = { LOOM_SESSION_FILE: loom.sessionFile }; // nothing else: no token, no URL
-  assert.equal((await cli(['whoami'], env)).out, 'agent\n');
-  const opened = await cli(['open', 'shell'], env);
+  const env = { LOOM_SESSION_FILE: loom.sessionFile, LOOM_AGENT: 'tester' }; // nothing else: no token, no URL
+  assert.equal((await cli(['whoami'], env)).out, 'tester\n');
+  const opened = await cli(['open', 'shell', '--name', 'probe', '--group', 'socket'], env);
   assert.equal(opened.code, 0, opened.err);
   const id = opened.out.trim();
   assert.match((await cli(['list'], env)).out, new RegExp('^' + id + '\\tshell\\t', 'm'));
@@ -92,9 +92,12 @@ test('TCP serves only the user token; old agent token shapes and the socket neve
   for (const bearer of ['', 'f'.repeat(64), 'alice/' + 'A'.repeat(43), 'agent-token-0123456789']) {
     await loom.api('/whoami', { bearer, status: 401 });
   }
-  assert.deepEqual(await loom.api('/whoami'), { principal: 'human', agent: null });
-  const viaSocket = await socketRequest(loom.socket, '/api/whoami', { headers: { Authorization: 'Bearer ' + loom.human } });
-  assert.deepEqual(JSON.parse(viaSocket.text), { principal: 'agent', agent: 'agent' });
+  assert.deepEqual(await loom.api('/whoami'), { principal: 'human', agent: null, version: API_VERSION });
+  const bearer = { Authorization: 'Bearer ' + loom.human };
+  const viaSocket = await socketRequest(loom.socket, '/api/whoami', { headers: { ...bearer, 'X-Loom-Agent': 'tester' } });
+  assert.deepEqual(JSON.parse(viaSocket.text), { principal: 'agent', agent: 'tester', version: API_VERSION });
+  const nameless = await socketRequest(loom.socket, '/api/whoami', { headers: bearer });
+  assert.deepEqual([nameless.status, JSON.parse(nameless.text).reason], [400, 'agent_name_required']);
 });
 
 test('removed variables are ignored with one warning each; a missing workspace points to loom up', async context => {
@@ -105,14 +108,14 @@ test('removed variables are ignored with one warning each; a missing workspace p
   assert.match(warned.err, /^loom: LOOM_URL is no longer used.*\nloom: LOOM_AGENT_TOKEN is no longer used.*\n$/);
 
   const dir = scratchDir(context);
-  const none = await cli(['list'], { LOOM_SESSION_FILE: join(dir, 'none.json') });
+  const none = await cli(['list'], { LOOM_SESSION_FILE: join(dir, 'none.json'), LOOM_AGENT: 'alice' });
   assert.equal(none.code, 1);
   assert.match(none.err, /Loom is not running for .*none\.json .*loom up/);
   writeFileSync(join(dir, 'old.json'), JSON.stringify({ url: 'http://127.0.0.1:1', agentToken: 'old-token-0123456789', pid: 1 }));
-  assert.match((await cli(['list'], { LOOM_SESSION_FILE: join(dir, 'old.json') })).err, /names no agent socket/);
+  assert.match((await cli(['list'], { LOOM_SESSION_FILE: join(dir, 'old.json'), LOOM_AGENT: 'alice' })).err, /names no agent socket/);
   const gone = windows ? '\\\\.\\pipe\\loom-test-' + 'd'.repeat(32) : join(dir, 'gone.sock');
   writeFileSync(join(dir, 'gone.json'), JSON.stringify({ url: 'http://127.0.0.1:1', socket: gone, pid: 1 }));
-  const unreachable = await cli(['list'], { LOOM_SESSION_FILE: join(dir, 'gone.json') });
+  const unreachable = await cli(['list'], { LOOM_SESSION_FILE: join(dir, 'gone.json'), LOOM_AGENT: 'alice' });
   assert.equal(unreachable.code, 1);
   // POSIX names the socket path; a Windows pipe name stays secret (see the next test).
   assert.ok(unreachable.err.includes('Cannot reach Loom at ' + (windows ? 'the agent pipe in ' + join(dir, 'gone.json') : gone)),
@@ -126,7 +129,7 @@ test('a Windows pipe name never appears in CLI messages; the session file is nam
   const pipe = '\\\\.\\pipe\\loom-test-' + secret;
   const file = join(dir, 'pipe.json');
   // LOOM_APP that does not exist: should up ever get past the live pid, it starts nothing.
-  const env = { LOOM_SESSION_FILE: file, LOOM_PORT: String(await freePort()), LOOM_APP: join(dir, 'no-app') };
+  const env = { LOOM_SESSION_FILE: file, LOOM_AGENT: 'alice', LOOM_PORT: String(await freePort()), LOOM_APP: join(dir, 'no-app') };
   // The parent (the test runner) is alive and is not this process: up reports it, starts nothing.
   writeFileSync(file, JSON.stringify({ url: 'http://127.0.0.1:1', socket: pipe, pid: process.ppid }));
   for (const args of [['list'], ['whoami'], ['up', '--timeout', '1']]) {
@@ -146,10 +149,10 @@ test('a Windows pipe name never appears in CLI messages; the session file is nam
 });
 
 test('a socket that accepts and never answers ends the CLI with exit 1; long polls keep their wait', async context => {
-  const silent = await fakeAgentSocket(context, () => {}); // never answers
+  const silent = await fakeAgentSocket(context, () => {}, { greet: false }); // never answers
   for (const args of [['whoami'], ['list'], ['read', '1']]) {
     const started = Date.now();
-    const result = await cli(args, { LOOM_SESSION_FILE: silent.sessionFile }, { requestMs: 200 });
+    const result = await cli(args, { LOOM_SESSION_FILE: silent.sessionFile, LOOM_AGENT: 'alice' }, { requestMs: 200 });
     assert.equal(result.code, 1, args + ': ' + result.err);
     assert.match(result.err, /did not answer in time; run loom up/, args.join(' '));
     assert.ok(Date.now() - started < 5000, args + ' ended late');
@@ -160,14 +163,14 @@ test('a socket that accepts and never answers ends the CLI with exit 1; long pol
     waits.push(new URL(req.url, 'http://x').searchParams.get('wait'));
     setTimeout(() => res.end(JSON.stringify({ data: 'late reply\n', cursor: 11, run: 'r', done: false })), 400);
   });
-  const read = await cli(['read', '1', '--wait', '600'], { LOOM_SESSION_FILE: slow.sessionFile }, { requestMs: 200 });
+  const read = await cli(['read', '1', '--wait', '600'], { LOOM_SESSION_FILE: slow.sessionFile, LOOM_AGENT: 'alice' }, { requestMs: 200 });
   assert.equal(read.code, 0, read.err);
   assert.equal(read.out, 'late reply\n');
   assert.deepEqual(waits, ['600']);
 
   // A --wait beyond what the server honours (it caps at 30 s) still goes to the server as given,
   // and the client deadline stays within the timer range.
-  const huge = await cli(['read', '1', '--wait', '4294967296'], { LOOM_SESSION_FILE: slow.sessionFile }, { requestMs: 200 });
+  const huge = await cli(['read', '1', '--wait', '4294967296'], { LOOM_SESSION_FILE: slow.sessionFile, LOOM_AGENT: 'alice' }, { requestMs: 200 });
   assert.equal(huge.code, 0, huge.err);
   assert.equal(huge.out, 'late reply\n');
   assert.deepEqual(waits, ['600', '4294967296']);
@@ -189,14 +192,15 @@ test('a dead socket is replaced; a live one stops a second server; a clean stop 
   const session = readJson(sessionFile);
   assert.equal(session.socket, socket);
   assert.equal(statSync(socket).mode & 0o777, 0o600);
-  assert.equal((await cli(['whoami'], { LOOM_SESSION_FILE: sessionFile })).out, 'agent\n');
+  const env = { LOOM_SESSION_FILE: sessionFile, LOOM_AGENT: 'tester' };
+  assert.equal((await cli(['whoami'], env)).out, 'tester\n');
 
   const second = await serverProcess(context, sessionFile);
   await until(() => second.exit(), 'second server exit');
   assert.equal(second.exit().code, 1);
   assert.match(second.output(), /Another Loom is using the agent socket .*session\.sock/);
   assert.deepEqual(readJson(sessionFile), session, 'the session file still names the first server');
-  assert.equal((await cli(['whoami'], { LOOM_SESSION_FILE: sessionFile })).code, 0, 'the first server still answers');
+  assert.equal((await cli(['whoami'], env)).code, 0, 'the first server still answers');
 
   first.proc.kill('SIGTERM');
   await first.ended;

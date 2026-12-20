@@ -34,7 +34,7 @@ test('the session file is 0600, names the agent socket, and is removed on shutdo
   assert.equal(typeof session.socket, 'string');
   assert.equal(session.agentToken, undefined);
   if (!windows) assert.equal(statSync(file).mode & 0o777, 0o600);
-  const { panes } = await loom.api('/panes', { role: 'agent' });
+  const { panes } = await loom.api('/panes', { role: 'tester' });
   assert.equal(panes.length, 1, 'the default shell opened once');
   const { run, ...view } = panes[0];
   assert.match(run, /^[0-9a-f]{16}-1$/, 'server instance plus pane ID names the pane run');
@@ -115,22 +115,21 @@ test('bundled terminal font styles are served as WOFF2', async context => {
   }
 });
 
-// The legacy agent ('agent', no LOOM_AGENT) opens panes only on a compat server.
-const COMPAT = { LOOM_AGENT_POLICY: 'compat' };
+const shell = (name = 'probe') => ({ kind: 'shell', name, group: 'api' });
 
 test('pane IDs are monotonic, never reused, and closed panes stay closed', async context => {
-  const loom = await startLoom(context, COMPAT);
-  const a = await loom.open({ kind: 'shell' }, 'agent');
+  const loom = await startLoom(context);
+  const a = await loom.open(shell('first'), 'tester');
   const b = await loom.open({ kind: 'shell' }, 'human');
   assert.equal(b.id, a.id + 1);
-  assert.equal(a.createdBy, 'agent');
+  assert.deepEqual([a.createdBy, a.createdByAgent], ['agent', 'tester']);
   assert.equal(b.createdBy, 'human');
-  await loom.api('/panes/' + b.id, { method: 'DELETE', role: 'agent', status: 403 });
-  await loom.api('/panes/' + a.id, { method: 'DELETE', role: 'agent' });
+  await loom.api('/panes/' + b.id, { method: 'DELETE', role: 'tester', status: 403 });
+  await loom.api('/panes/' + a.id, { method: 'DELETE', role: 'tester' });
   await loom.api('/panes/' + a.id + '/output?cursor=0', { status: 404 });
-  await loom.take(a.id, 'agent', 404);
-  await loom.api('/panes/' + a.id + '/input', { method: 'POST', role: 'agent', body: { data: 'x', generation: 1 }, status: 404 });
-  const c = await loom.open({ kind: 'shell' }, 'agent');
+  await loom.take(a.id, 'tester', 404);
+  await loom.api('/panes/' + a.id + '/input', { method: 'POST', role: 'tester', body: { data: 'x', generation: 1 }, status: 404 });
+  const c = await loom.open(shell('first'), 'tester');
   assert.equal(c.id, b.id + 1, 'the closed ID is not reused');
   await loom.api('/panes/' + c.id, { method: 'DELETE', role: 'human' });
   await loom.api('/panes/' + b.id, { method: 'DELETE', role: 'human' });
@@ -142,13 +141,13 @@ test('watch is the agent observation list and never touches input', async contex
   const a = await loom.open({ kind: 'shell' });
   const b = await loom.open({ kind: 'shell' });
   await loom.api('/watch', { method: 'PUT', role: 'human', body: { ids: [a.id] }, status: 403 });
-  await loom.api('/watch', { method: 'PUT', role: 'agent', body: { ids: [a.id, 999] }, status: 404 });
-  await loom.api('/watch', { method: 'PUT', role: 'agent', body: { ids: ['1'] }, status: 400 });
-  const { panes } = await loom.api('/watch', { method: 'PUT', role: 'agent', body: { ids: [a.id, b.id] } });
+  await loom.api('/watch', { method: 'PUT', role: 'tester', body: { ids: [a.id, 999] }, status: 404 });
+  await loom.api('/watch', { method: 'PUT', role: 'tester', body: { ids: ['1'] }, status: 400 });
+  const { panes } = await loom.api('/watch', { method: 'PUT', role: 'tester', body: { ids: [a.id, b.id] } });
   assert.deepEqual(panes.map(pane => [pane.id, pane.watched, pane.owner]), [[a.id, true, null], [b.id, true, null]]);
   await loom.api('/panes/' + a.id, { method: 'DELETE' });
   assert.deepEqual((await loom.api('/panes')).panes.filter(pane => pane.watched).map(pane => pane.id), [b.id]);
-  await loom.api('/watch', { method: 'PUT', role: 'agent', body: { ids: [] } });
+  await loom.api('/watch', { method: 'PUT', role: 'tester', body: { ids: [] } });
   assert.ok((await loom.api('/panes')).panes.every(pane => !pane.watched));
 });
 
@@ -158,22 +157,22 @@ test('input leases: explicit takes, stale generations, dirty drafts and ready re
   const human = await loom.pane(id);
   // No implicit take: the browser must choose Take before typing.
   await loom.write(id, 'echo nope', 'human', { status: 409 });
-  const agentLease = (await loom.take(id, 'agent')).pane.generation;
+  const agentLease = (await loom.take(id, 'tester')).pane.generation;
   assert.ok(agentLease > human.generation);
-  await loom.write(id, printLine('LOOM_', 'AGENT_OK'), 'agent');
+  await loom.write(id, printLine('LOOM_', 'AGENT_OK'), 'tester');
   await loom.waitFor(id, 'LOOM_AGENT_OK');
   assert.equal((await loom.pane(id)).dirty, false, 'agent input does not count as a user draft');
-  await loom.release(id, 'agent', { ready: true, status: 403 });
+  await loom.release(id, 'tester', { ready: true, status: 403 });
   await loom.release(id, 'human', { status: 409 });
   // The user takes over mid-session; the agent's lease is dead.
   const humanLease = (await loom.take(id, 'human')).pane.generation;
-  await loom.write(id, 'late', 'agent', { generation: agentLease, status: 409 });
-  await loom.take(id, 'agent', 409);
-  await loom.release(id, 'agent', { status: 409 });
+  await loom.write(id, 'late', 'tester', { generation: agentLease, status: 409 });
+  await loom.take(id, 'tester', 409);
+  await loom.release(id, 'tester', { status: 409 });
   await loom.write(id, 'echo half typed', 'human', { generation: humanLease });
   assert.equal((await loom.pane(id)).dirty, true);
   await loom.release(id, 'human');
-  const blocked = await loom.take(id, 'agent', 409);
+  const blocked = await loom.take(id, 'tester', 409);
   assert.match(blocked.error, /not marked it ready/);
   await loom.release(id, 'human', { ready: true, status: 409 }); // must own to confirm
   const confirmLease = (await loom.take(id, 'human')).pane;
@@ -188,21 +187,22 @@ test('input leases: explicit takes, stale generations, dirty drafts and ready re
   assert.deepEqual([kept.owner, kept.dirty], ['human', true], 'refused releases changed nothing');
   await loom.release(id, 'human', { ready: true });
   assert.equal((await loom.pane(id)).dirty, false);
-  const fresh = (await loom.take(id, 'agent')).pane.generation;
-  await loom.write(id, 'stale', 'agent', { generation: agentLease, status: 409 });
-  await loom.write(id, 'x', 'agent', { generation: 'x', status: 400 });
-  await loom.release(id, 'agent');
-  await loom.take(id, 'agent');
-  await loom.write(id, 'stale after retake', 'agent', { generation: fresh, status: 409 });
+  const fresh = (await loom.take(id, 'tester')).pane.generation;
+  await loom.write(id, 'stale', 'tester', { generation: agentLease, status: 409 });
+  await loom.write(id, 'x', 'tester', { generation: 'x', status: 400 });
+  await loom.release(id, 'tester');
+  await loom.take(id, 'tester');
+  await loom.write(id, 'stale after retake', 'tester', { generation: fresh, status: 409 });
   assert.ok(!(await loom.output(id)).includes('stale'), 'no refused byte reached the shell');
 });
 
 test('output cursor: retained reads, head cursor, long poll and resets', async context => {
-  const loom = await startLoom(context, { LOOM_RETAIN: '4096', ...COMPAT });
-  const { id } = await loom.open({ kind: 'shell' }, 'agent');
+  const loom = await startLoom(context, { LOOM_RETAIN: '4096' });
+  const { id } = await loom.open(shell(), 'tester');
   await loom.take(id);
   await loom.write(id, printLine('READY_', 'ONE'));
   await loom.waitFor(id, 'READY_ONE');
+  await loom.settle(id); // the prompt after it, or the reads below see different ends
   const all = await loom.api('/panes/' + id + '/output?cursor=0');
   assert.equal(all.reset, false);
   const head = await loom.api('/panes/' + id + '/output?cursor=end');
@@ -241,8 +241,8 @@ test('output cursor: retained reads, head cursor, long poll and resets', async c
 test('a shell exit is reported, ends the lease, and the child never sees Loom tokens', async context => {
   // On POSIX a mixed-case name is a distinct variable the child must not see either. On
   // Windows names are case-insensitive, so the uppercase launch already covers it.
-  const loom = await startLoom(context, windows ? COMPAT : { Loom_Browser_Token: 'mixed-case-disposable-value', ...COMPAT });
-  const { id } = await loom.open({ kind: 'shell' }, 'agent');
+  const loom = await startLoom(context, windows ? {} : { Loom_Browser_Token: 'mixed-case-disposable-value' });
+  const { id } = await loom.open(shell(), 'tester');
   await loom.take(id);
   const probe = windows
     ? "Write-Output ('ENV_' + [bool]$env:LOOM_BROWSER_TOKEN + '_' + [bool]$env:LOOM_AGENT_TOKEN)\r"
@@ -254,15 +254,15 @@ test('a shell exit is reported, ends the lease, and the child never sees Loom to
   const pane = await loom.pane(id);
   assert.equal(pane.exitCode, 3);
   assert.equal(pane.owner, null);
-  await loom.write(id, 'x', 'agent', { status: 409 });
-  await loom.take(id, 'agent', 409);
+  await loom.write(id, 'x', 'tester', { status: 409 });
+  await loom.take(id, 'tester', 409);
   assert.ok((await loom.output(id)).length > 0, 'output stays readable after exit');
 });
 
 test('human resize reaches the PTY; the agent cannot resize', { skip: windows }, async context => {
-  const loom = await startLoom(context, COMPAT);
-  const { id } = await loom.open({ kind: 'shell', cols: 90, rows: 30 }, 'agent');
-  await loom.api('/panes/' + id + '/resize', { method: 'POST', role: 'agent', body: { cols: 100, rows: 40 }, status: 403 });
+  const loom = await startLoom(context);
+  const { id } = await loom.open({ ...shell(), cols: 90, rows: 30 }, 'tester');
+  await loom.api('/panes/' + id + '/resize', { method: 'POST', role: 'tester', body: { cols: 100, rows: 40 }, status: 403 });
   await loom.api('/panes/' + id + '/resize', { method: 'POST', body: { cols: 1, rows: 40 }, status: 400 });
   await loom.api('/panes/' + id + '/resize', { method: 'POST', body: { cols: 101, rows: 41 } });
   await loom.take(id);
@@ -278,12 +278,12 @@ test('SSH passes one destination after "--" and refuses option-shaped targets', 
   // A stand-in ssh that reports its argv and then behaves like a remote shell.
   writeFileSync(join(bin, 'ssh'), '#!/bin/sh\nfor a in "$@"; do printf "ARGV[%s]\\n" "$a"; done\nexec /bin/sh -i\n');
   chmodSync(join(bin, 'ssh'), 0o755);
-  const loom = await startLoom(context, { PATH: bin + ':' + process.env.PATH, ...COMPAT });
+  const loom = await startLoom(context, { PATH: bin + ':' + process.env.PATH });
   for (const target of ['-oProxyCommand=touch /tmp/x', '-J evil', 'host name', 'host;id', '', 'a\nb', 'x'.repeat(300)]) {
     await loom.api('/panes', { method: 'POST', body: { kind: 'ssh', target }, status: 400 });
   }
   await loom.api('/panes', { method: 'POST', body: { kind: 'ssh' }, status: 400 });
-  const pane = await loom.open({ kind: 'ssh', target: 'pi@lab-board' }, 'agent');
+  const pane = await loom.open({ kind: 'ssh', target: 'pi@lab-board', name: 'board', group: 'api' }, 'tester');
   assert.equal(pane.title, 'pi@lab-board');
   await loom.waitFor(pane.id, 'ARGV[pi@lab-board]');
   const argv = (await loom.output(pane.id)).match(/ARGV\[[^\]]*\]/g);

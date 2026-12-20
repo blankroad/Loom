@@ -7,20 +7,20 @@
 //   - The agent socket (src/agent-socket.mjs) serves agents only. Its file permissions are the
 //     credential, so it takes no token, and an Authorization header there is ignored: a socket
 //     request is never the human. The agent names itself with X-Loom-Agent (src/agent-id.mjs);
-//     without the header it is the legacy agent 'agent'. Host is not checked there.
+//     without the header every request is 400 agent_name_required. Host is not checked there.
 // Every agent can list panes and observe output; input, watch lists and closing are scoped to
 // the agent's own name. Request bodies never reach a command line except as a validated SSH
-// destination or UART path. The pane policy (strict or compat), reuse by purpose and group,
-// rename, show requests and tidy are the workspace's (src/workspace.mjs); GET /api/organization
-// tells a client which of them this server has, and which pane kinds it opens. A document pane's
-// text comes only from GET /api/panes/ID/doc?run=RUN, never from the static web paths.
+// destination or UART path. The naming rules for agent panes, reuse by purpose and group, rename,
+// show requests and tidy are the workspace's (src/workspace.mjs). GET /api/whoami tells a client
+// which API version this server speaks (API_VERSION). A document pane's text comes only from
+// GET /api/panes/ID/doc?run=RUN, never from the static web paths.
 //
 // Input control is POST /api/panes/ID/control with { action }: take { run?, controlRevision? },
 // release { generation, ready?, inputRevision?, run? }, force { run, controlRevision? } (named
 // agents), share { on, run, controlRevision? } (the user and named agents) and guard { on, run,
 // controlRevision? } (the user). The reply is { pane, event? }. POST /api/panes/ID/input takes
 // { data, generation, run? }; the user of a shared pane sends its shareEpoch as generation, and
-// the run. GET /api/organization lists force, share and guard in `input`.
+// the run.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
@@ -29,8 +29,8 @@ import { createRequire } from 'node:module';
 import { dirname, extname, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AGENT_ID_RULE, LEGACY_AGENT, validAgentId } from './agent-id.mjs';
-import { MAX_WAIT_MS } from './config.mjs';
+import { AGENT_ID_RULE, validAgentId } from './agent-id.mjs';
+import { API_VERSION, MAX_WAIT_MS } from './config.mjs';
 import { httpError } from './workspace.mjs';
 
 const require = createRequire(import.meta.url);
@@ -93,11 +93,14 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
     return LOOPBACK_NAMES.some(name => host === name + ':' + port || (port === 80 && host === name));
   }
 
-  // TCP: 'human' or null. Socket: the declared agent name, 'agent' when none is given.
+  // TCP: 'human' or null. Socket: the declared agent name; none or a bad one is 400.
   function principal(req, agentSocket) {
     if (agentSocket) {
       const name = req.headers[AGENT_HEADER];
-      if (name === undefined) return LEGACY_AGENT;
+      if (name === undefined) {
+        throw Object.assign(httpError(400, 'Name this agent in X-Loom-Agent (the loom command sends LOOM_AGENT). ' + AGENT_ID_RULE),
+          { reason: 'agent_name_required' });
+      }
       if (!validAgentId(name)) throw httpError(400, 'X-Loom-Agent: ' + AGENT_ID_RULE);
       return name;
     }
@@ -139,11 +142,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
 
     if (parts.length === 1 && parts[0] === 'whoami') {
       if (method !== 'GET') throw httpError(405, 'Use GET');
-      return send(res, 200, { principal: who === 'human' ? 'human' : 'agent', agent: who === 'human' ? null : who });
-    }
-    if (parts.length === 1 && parts[0] === 'organization') {
-      if (method !== 'GET') throw httpError(405, 'Use GET');
-      return send(res, 200, workspace.organization());
+      return send(res, 200, { principal: who === 'human' ? 'human' : 'agent', agent: who === 'human' ? null : who, version: API_VERSION });
     }
     if (parts.length === 1 && parts[0] === 'panes') {
       if (method === 'GET') return send(res, 200, { panes: workspace.list() });

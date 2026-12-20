@@ -1,6 +1,6 @@
 // Document panes (DOC-M1): opening a Markdown or HTML report read-only, the path rules and
 // LOOM_DOC_ROOT, watching the file with an injected clock and timers, the error states, the
-// snapshot API, input refusal, tidy, lifetime, the CLI and its feature check.
+// snapshot API, input refusal, tidy, lifetime and the CLI.
 //
 // Most tests run the workspace (and the real HTTP app over a scratch agent socket) in this process
 // with fake PTYs and fake timers, so every watcher step is fired by the test. Files are real, in
@@ -118,7 +118,7 @@ async function serve(context, options = {}) {
       const response = await fetch(url + '/api' + path, { method, headers: { Authorization: 'Bearer ' + human, ...headers }, body: text });
       reply = { status: response.status, text: await response.text(), headers: Object.fromEntries(response.headers) };
     } else {
-      if (role !== 'agent') headers['X-Loom-Agent'] = role;
+      if (role !== 'nameless') headers['X-Loom-Agent'] = role;
       reply = await socketRequest(socket, '/api' + path, { method, headers, body: text });
     }
     const value = JSON.parse(reply.text);
@@ -226,36 +226,33 @@ test('1 a named agent opens a report: 201, the ID on stdout, running, ok at vers
   assert.equal(org.timers.count, 2, 'one watcher per document pane');
 });
 
-test('1 strict needs a purpose and a group; compat opens unnamed documents; reuse at the agent limit', async context => {
+test('1 an agent needs a name, a purpose and a group, the user none; reuse at the agent limit', async context => {
   const dir = scratchDir(context, 'loom-doc-');
   const file = reportIn(dir);
-  const strict = await serve(context, { workspace: { maxAgentPanes: 1 } });
-  const alice = strict.cliEnv('alice');
+  const org = await serve(context, { workspace: { maxAgentPanes: 1 } });
+  const alice = org.cliEnv('alice');
   const unnamed = await cli(['open', 'doc', file, '--group', 'fw'], alice);
   assert.equal(unnamed.code, 2, unnamed.err);
   assert.match(unnamed.err, /purpose/);
-  assert.equal((await strict.api('/panes', { method: 'POST', role: 'alice', body: { kind: 'doc', target: file, name: 'test-report' }, status: 400 })).reason,
+  assert.equal((await org.api('/panes', { method: 'POST', role: 'alice', body: { kind: 'doc', target: file, name: 'test-report' }, status: 400 })).reason,
     'group_required');
-  assert.equal((await strict.api('/panes', { method: 'POST', role: 'agent', body: docOpen(file), status: 400 })).reason, 'agent_name_required');
-  assert.deepEqual(strict.ws.list(), []);
-  const first = await strict.api('/panes', { method: 'POST', role: 'alice', body: docOpen(file), status: 201 });
-  const limit = await strict.api('/panes', { method: 'POST', role: 'alice', body: docOpen(file, 'second-report'), status: 429 });
+  assert.equal((await org.api('/panes', { method: 'POST', role: 'nameless', body: docOpen(file), status: 400 })).reason, 'agent_name_required');
+  assert.deepEqual(org.ws.list(), []);
+  const first = await org.api('/panes', { method: 'POST', role: 'alice', body: docOpen(file), status: 201 });
+  const limit = await org.api('/panes', { method: 'POST', role: 'alice', body: docOpen(file, 'second-report'), status: 429 });
   assert.equal(limit.reason, 'agent_limit');
-  assert.equal((await strict.api('/panes', { method: 'POST', role: 'alice', body: docOpen(file) })).pane.id, first.pane.id, 'reuse at the limit');
+  assert.equal((await org.api('/panes', { method: 'POST', role: 'alice', body: docOpen(file) })).pane.id, first.pane.id, 'reuse at the limit');
 
-  const compat = await serve(context, { workspace: { policy: 'compat' } });
+  // The user opens a document too (the API; the window's open control is for later), a new pane each time.
   const ids = [];
   for (let round = 0; round < 2; round++) {
-    const result = await cli(['open', 'doc', file], compat.cliEnv(null));
-    assert.equal(result.code, 0, result.err);
-    ids.push(Number(result.out));
+    const { pane } = await org.api('/panes', { method: 'POST', body: { kind: 'doc', target: file }, status: 201 });
+    assert.equal(pane.createdBy, 'human');
+    ids.push(pane.id);
   }
-  assert.notEqual(ids[0], ids[1], 'an unnamed open is a new pane each time');
-  for (const id of ids) await settle(compat.ws.get(id).session);
-  assert.deepEqual(ids.map(id => compat.view(id).doc.state), ['ok', 'ok']);
-  // The user opens a document too (the API; the window's open control is for later).
-  const users = await compat.api('/panes', { method: 'POST', body: { kind: 'doc', target: file }, status: 201 });
-  assert.equal(users.pane.createdBy, 'human');
+  assert.notEqual(ids[0], ids[1]);
+  for (const id of ids) await settle(org.ws.get(id).session);
+  assert.deepEqual(ids.map(id => org.view(id).doc.state), ['ok', 'ok']);
 });
 
 // ---- 2. path refusals and LOOM_DOC_ROOT -------------------------------------------------------
@@ -308,7 +305,7 @@ test('2 LOOM_DOC_ROOT allows its folder and subfolders by real path; not a simil
   const root = resolveDocRoot(join(base, 'reports'));
   assert.equal(root, realpathSync.native(join(base, 'reports')), 'resolved once, through any link (macOS: /var -> /private/var)');
   const { ws } = docWorkspace({ workspace: { docRoot: root } });
-  assert.equal(ws.organization().docRoot, root);
+  assert.equal(ws.docRoot, root);
   for (const name of ['reports/top.md', 'reports/sub/deep.md']) {
     const pane = ws.acquire(docOpen(join(base, name), 'r' + ws.list().length), 'alice').pane;
     await settle(pane.session);
@@ -578,7 +575,7 @@ test('5 GET /api/panes/ID/doc serves the text to the user and agents; guards, 40
   await settle(org.ws.get(pane.id).session);
   const path = '/panes/' + pane.id + '/doc?run=' + pane.run;
   const expected = { run: pane.run, version: 1, format: 'html', state: 'ok', stale: false, readAt: org.clock.now, text: source.toString('utf8') };
-  for (const role of ['human', 'alice', 'bob', 'agent']) assert.deepEqual(await org.api(path, { role }), expected, role);
+  for (const role of ['human', 'alice', 'bob']) assert.deepEqual(await org.api(path, { role }), expected, role);
   const reply = await rawRequest(org.port, { path: '/api' + path, headers: { Authorization: 'Bearer ' + org.human } });
   assert.equal(reply.status, 200);
   assert.deepEqual([reply.headers['cache-control'], reply.headers['x-content-type-options'], reply.headers['content-type']],
@@ -647,7 +644,7 @@ test('6 a document takes no input: take exit 1, send and run exit 3, API 403; th
   assert.equal((await cli(['list', '--kind', 'doc', '--json'], alice)).out, JSON.stringify([after], null, 2) + '\n');
 });
 
-test('6 tidy offers a running document as idle_doc; another agent\'s watch and the user\'s name keep it; apply closes only the pairs given', async context => {
+test('6 tidy keeps an open document, also when it is named in --apply; loom close closes it', async context => {
   const org = await serve(context);
   const dir = scratchDir(context, 'loom-doc-');
   const env = org.cliEnv('alice');
@@ -659,20 +656,21 @@ test('6 tidy offers a running document as idle_doc; another agent\'s watch and t
   const idle = await open('build-summary');
   const watched = await open('test-results');
   const named = await open('log-analysis');
-  const spare = await open('plan-notes');
   org.ws.watch([watched.id], 'bob');
   org.ws.rename(named.id, 'human', { run: named.run, name: '분석 결과' });
   const preview = await cli(['tidy', '--group', 'fw', '--json'], env);
   const reply = JSON.parse(preview.out);
-  assert.deepEqual(reply.candidates.map(entry => [entry.id, entry.reason]), [[idle.id, 'idle_doc'], [spare.id, 'idle_doc']]);
-  assert.deepEqual(reply.kept.map(entry => [entry.id, entry.reason]), [[watched.id, 'watched'], [named.id, 'name_locked']]);
-  assert.equal(org.timers.count, 4);
-  const applied = await cli(['tidy', '--group', 'fw', '--apply', idle.id + ':' + idle.run, watched.id + ':' + watched.run], env);
-  assert.equal(applied.code, 0, applied.err);
-  assert.equal(applied.out, 'closed\t' + idle.id + ':' + idle.run + '\tbuild-summary\nkept\t' + watched.id + ':' + watched.run + '\ttest-results\n');
-  assert.deepEqual(org.ws.list().map(pane => pane.id), [watched.id, named.id, spare.id], 'only the pair that still qualified closed');
+  assert.deepEqual(reply.candidates, []);
+  assert.deepEqual(reply.kept.map(entry => [entry.id, entry.reason]),
+    [[idle.id, 'running'], [watched.id, 'watched,running'], [named.id, 'name_locked,running']]);
+  const pair = idle.id + ':' + idle.run;
+  const applied = await cli(['tidy', '--group', 'fw', '--apply', pair], env);
+  assert.deepEqual([applied.code, applied.out, applied.err], [0, 'kept\t' + pair + '\tbuild-summary\n', 'loom: kept ' + pair + ': running\n']);
+  assert.equal(org.timers.count, 3);
+  assert.equal((await cli(['close', String(idle.id)], env)).code, 0);
+  assert.deepEqual(org.ws.list().map(pane => pane.id), [watched.id, named.id]);
   assert.deepEqual(idle.session.stats(), { timers: 0, handles: 0, busy: false, discarded: 0 });
-  assert.equal(org.timers.count, 3, 'its watcher timer is gone');
+  assert.equal(org.timers.count, 2, 'its watcher timer is gone');
 });
 
 // ---- 7. lifetime ------------------------------------------------------------------------------
@@ -704,13 +702,13 @@ test('7 close, closeAll and a server stop leave no timer, handle or step; a late
   assert.equal(timers.count, 0);
   for (const other of others) assert.deepEqual(other.session.stats(), { timers: 0, handles: 0, busy: false, discarded: 0 });
 
-  // A real server with real timers and LOOM_DOC_ROOT: organization reports both; stop clears the watcher.
+  // A real server with real timers and LOOM_DOC_ROOT: stop clears the watcher.
   const runtime = scratchDir(context, 'loom-docsrv-');
   const running = await startServer({ LOOM_PORT: '0', LOOM_SESSION_FILE: join(runtime, 's.json'), LOOM_DEFAULT_SHELL: '0',
     LOOM_CAPTURE_DIR: join(runtime, 'captures'), LOOM_BROWSER_TOKEN: randomBytes(24).toString('hex'), LOOM_DOC_ROOT: dir }, { log: () => {} });
   let stopped = false;
   context.after(() => (stopped ? undefined : running.stop()));
-  assert.deepEqual([running.workspace.organization().kinds.includes('doc'), running.workspace.organization().docRoot], [true, realpathSync.native(dir)]);
+  assert.equal(running.workspace.docRoot, realpathSync.native(dir));
   const served = running.workspace.acquire(docOpen(file), 'alice').pane;
   await settle(served.session);
   assert.equal(served.session.stats().timers, 1);
@@ -719,80 +717,26 @@ test('7 close, closeAll and a server stop leave no timer, handle or step; a late
   assert.deepEqual(served.session.stats(), { timers: 0, handles: 0, busy: false, discarded: 0 });
 });
 
-// ---- 8. feature check -------------------------------------------------------------------------
+// ---- 8. usage errors and refusals -------------------------------------------------------------
 
-test('8 open doc asks the server first: no kinds, no doc or no organization is exit 1 with nothing sent', async context => {
+test('8 open doc: usage errors send nothing; a refused file is exit 1', async context => {
   const dir = scratchDir(context, 'loom-doc-');
-  const file = reportIn(dir);
   const requests = [];
-  let organization = null;
-  const old = await fakeAgentSocket(context, (req, res) => {
-    requests.push(req.method + ' ' + req.url);
-    if (req.url === '/api/organization' && organization) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify(organization));
-    }
-    if (req.url === '/api/panes' && req.method === 'POST') {
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ pane: { id: 7, kind: 'doc' } }));
-    }
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Not found' }));
-  });
-  const env = { LOOM_SESSION_FILE: old.sessionFile, LOOM_AGENT: 'alice' };
-  for (const reply of [null, { version: 1, policy: 'strict', maxAgentPanes: 8, maxPanes: 64 }, { version: 1, policy: 'compat', kinds: ['shell', 'eth'] },
-    { version: 1, kinds: 'doc' }, { version: 2, kinds: ['doc'] }]) {
-    organization = reply;
-    for (const args of [['open', 'doc', file, '--name', 'test-report', '--group', 'fw'], ['open', 'doc', file]]) {
-      requests.length = 0;
-      const result = await cli(args, env);
-      assert.equal(result.code, 1, JSON.stringify(reply) + ' ' + args.join(' '));
-      assert.match(result.err, /update Loom and restart it/);
-      assert.deepEqual(requests, ['GET /api/organization'], 'no POST');
-    }
-  }
-  organization = null;
-  requests.length = 0;
-  assert.equal((await cli(['open', 'shell'], env)).code, 0, 'other unnamed opens still work on an old server');
-  assert.deepEqual(requests, ['POST /api/panes'], 'without a feature request');
-
-  // Usage errors before any request: no file, two files, another extension, options of other kinds.
-  requests.length = 0;
+  const fake = await fakeAgentSocket(context, (req, res) => { requests.push(req.method + ' ' + req.url); res.end('{}'); });
+  const env = { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: 'alice' };
+  // No file, two files, another extension, options of other kinds.
   for (const args of [['open', 'doc'], ['open', 'doc', 'a.md', 'b.md'], ['open', 'doc', 'notes.txt'], ['open', 'doc', 'report.md.bak'],
     ['open', 'doc', 'r.md', '--baud', '9600'], ['open', 'doc', 'r.md', '--filter', 'udp'], ['list', '--kind', 'docs']]) {
     const result = await cli(args, env);
     assert.equal(result.code, 2, args.join(' ') + ': ' + result.err);
   }
-  assert.deepEqual(requests, []);
+  assert.deepEqual([requests, fake.greetings], [[], []]);
 
-  // A new server: kinds and docRoot; a refused file is exit 1.
   const org = await serve(context);
-  const info = await org.api('/organization', { role: 'alice' });
-  assert.deepEqual([info.kinds, info.docRoot], [['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], null]);
   const missing = await cli(['open', 'doc', join(dir, 'missing.md'), '--name', 'test-report', '--group', 'fw'], org.cliEnv('alice'));
   assert.equal(missing.code, 1, missing.err);
   assert.match(missing.err, /No document file/);
   assert.deepEqual(org.ws.list(), []);
-});
-
-// ---- 9. generic names -------------------------------------------------------------------------
-
-test('9 doc and document are generic names; test-report is not', async context => {
-  const org = await serve(context);
-  const dir = scratchDir(context, 'loom-doc-');
-  const file = reportIn(dir);
-  const alice = org.cliEnv('alice');
-  for (const name of ['doc', 'document2', 'doc-1', 'document']) {
-    const result = await cli(['open', 'doc', file, '--name', name, '--group', 'fw'], alice);
-    assert.equal(result.code, 2, name + ': ' + result.err);
-    assert.equal((await org.api('/panes', { method: 'POST', role: 'alice', body: docOpen(file, name), status: 400 })).reason, 'generic_name');
-  }
-  assert.deepEqual(org.ws.list(), []);
-  const ok = await cli(['open', 'doc', file, '--name', 'test-report', '--group', 'fw'], alice);
-  assert.equal(ok.code, 0, ok.err);
-  await settle(org.ws.get(Number(ok.out)).session);
-  assert.equal((await org.api('/panes', { method: 'POST', role: 'alice', body: { kind: 'shell', name: 'doc-review', group: 'fw' }, status: 201 })).pane.kind,
-    'shell', 'names that only start with doc pass');
 });
 
 // ---- Fix 1 (review round 1): reproductions --------------------------------------------------------
@@ -930,6 +874,7 @@ test('fix1 #3 close, closeAll, DELETE, tidy apply and a server stop complete onl
     control.arm();
     const pane = org.ws.acquire(docOpen(file), 'alice').pane;
     await control.reached;
+    if (how === 'tidy') pane.status = 'exited'; // tidy closes only what has ended
     const request = how === 'delete' ? org.api('/panes/' + pane.id, { method: 'DELETE', role: 'alice' })
       : org.api('/tidy', { method: 'POST', role: 'alice', body: { group: 'fw', apply: [{ id: pane.id, run: pane.run }] } });
     const replied = done(request);
@@ -968,7 +913,7 @@ test('fix1 #4 on Windows the CLI refuses drive-relative, UNC, device, stream and
     req.on('end', () => {
       res.writeHead(req.method === 'POST' ? 201 : 200, { 'Content-Type': 'application/json' });
       if (req.method === 'POST') { targets.push(JSON.parse(body).target); return res.end(JSON.stringify({ pane: { id: 3, kind: 'doc' } })); }
-      res.end(JSON.stringify({ version: 1, kinds: ['shell', 'ssh', 'uart', 'can', 'eth', 'doc'], docRoot: null }));
+      res.end('{}');
     });
   });
   const env = { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: 'alice' };
@@ -1057,36 +1002,6 @@ test('fix1 #7 an open the file system refuses: permission is doc_denied, other p
   }
 });
 
-test('fix1 #8 a kinds list with anything but strings is a malformed reply: exit 1 and no POST', async context => {
-  const dir = scratchDir(context, 'loom-doc-');
-  const file = reportIn(dir);
-  const requests = [];
-  let kinds;
-  const fake = await fakeAgentSocket(context, (req, res) => {
-    requests.push(req.method + ' ' + req.url);
-    res.writeHead(req.method === 'POST' ? 201 : 200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(req.method === 'POST' ? { pane: { id: 4, kind: 'doc' } } : { version: 1, kinds }));
-  });
-  const env = { LOOM_SESSION_FILE: fake.sessionFile, LOOM_AGENT: 'alice' };
-  for (const value of [['doc', 1], ['doc', null], ['shell', 'doc', {}], ['doc', ['x']], ['doc', true]]) {
-    kinds = value;
-    for (const args of [['open', 'doc', file, '--name', 'test-report', '--group', 'fw'], ['open', 'doc', file]]) {
-      requests.length = 0;
-      const result = await cli(args, env);
-      assert.equal(result.code, 1, JSON.stringify(value) + ': ' + result.err);
-      assert.match(result.err, /update Loom and restart it/);
-      assert.deepEqual(requests, ['GET /api/organization'], JSON.stringify(value) + ': no POST');
-    }
-  }
-  kinds = ['shell', 'doc'];
-  requests.length = 0;
-  assert.equal((await cli(['open', 'doc', file], env)).code, 0);
-  assert.deepEqual(requests, ['GET /api/organization', 'POST /api/panes']);
-  requests.length = 0;
-  assert.equal((await cli(['open', 'shell'], env)).code, 0);
-  assert.deepEqual(requests, ['POST /api/panes'], 'other kinds: no extra request');
-});
-
 // ---- Fix 2 (review round 2): reproductions --------------------------------------------------------
 
 test('fix2 #1 an alias of the same real document is reused even when the file has grown past the open limit', { skip: !links && 'symbolic links' },
@@ -1125,6 +1040,7 @@ test('fix2 #2 a tidy preview, and an apply that closes other panes, do not wait 
     return pane;
   };
   const idle = await open('build-summary', 'fw');
+  idle.status = 'exited'; // tidy closes only what has ended
   const elsewhere = await open('plan-notes', 'other');
   control.arm();
   const slow = org.ws.acquire(docOpen(reportIn(dir, 'slow.md'), 'slow-report', 'other'), 'bob').pane;

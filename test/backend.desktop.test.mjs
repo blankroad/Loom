@@ -189,7 +189,7 @@ test('the app serves its window, shares the session and cleans up when the windo
   assert.equal(readJson(env.LOOM_SESSION_FILE).url, 'http://127.0.0.1:' + port);
   const { socket } = readJson(env.LOOM_SESSION_FILE);
 
-  const cli = child(context, ['src/cli.mjs', 'list', '--json'], env);
+  const cli = child(context, ['src/cli.mjs', 'list', '--json'], { ...env, LOOM_AGENT: 'tester' });
   assert.equal((await cli.ended).code, 0, cli.output());
 
   const second = child(context, ['desktop/main.mjs'], env);
