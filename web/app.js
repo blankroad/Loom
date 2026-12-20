@@ -340,6 +340,19 @@ export class Workspace {
     if (renamed) this.renameTab(tab, name);
   }
 
+  /**
+   * The tab a click or contextmenu `event` is for, when that tab was pressed while a name was typed
+   * and has since moved from under the pointer (the event comes to what is there now); else null.
+   * A release more than 4 px from the press is the user's own, so it is left as it comes.
+   */
+  movedPress(event) {
+    const press = this.strayPress;
+    this.strayPress = null;
+    if (!press || !this.tabs.includes(press.tab) || !press.tab.button?.isConnected) return null;
+    if (Math.abs(event.clientX - press.x) > 4 || Math.abs(event.clientY - press.y) > 4) return null;
+    return press.tab.button.contains(event.target) ? null : press.tab;
+  }
+
   /** Take the name field away, sending nothing: its tab is drawn again in its place. */
   dropEditor() {
     const { input } = this.editing ?? {};
@@ -1548,7 +1561,9 @@ export class Workspace {
       if (event.shiftKey || this.composing || this.pressComposing) return;
       // At the pointer, the corner (0, 0) included; by the element when nothing was pressed (assistive technology).
       const at = menuPress || event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
-      if (this.menuPlace(event.target)?.open(at, event.target)) event.preventDefault();
+      // A tab pressed beside a name field that went away is the tab of this menu (bindTabs).
+      const target = this.movedPress(event)?.button ?? event.target;
+      if (this.menuPlace(target)?.open(at, target)) event.preventDefault();
     });
   }
 
@@ -1939,6 +1954,23 @@ export class Workspace {
    * pane or tab dragged near either end scrolls it.
    */
   bindTabs() {
+    // A tab pressed while a name is typed: leaving the field redraws the strip, and the field is
+    // wider than its tab, so the pressed tab can move from under a pointer that stays put. The
+    // click or menu of that press is still the pressed tab's (movedPress); a pointer that moved
+    // away before the release asks for nothing, as for any press.
+    window.addEventListener('pointerdown', () => { this.strayPress = null; }, true);
+    window.addEventListener('keydown', () => { this.strayPress = null; }, true);
+    window.addEventListener('pointercancel', () => { this.strayPress = null; }, true);
+    this.tabBar.addEventListener('pointerdown', event => {
+      const tab = this.editing && this.tabs.find(each => each.button?.contains(event.target));
+      if (tab) this.strayPress = { tab, x: event.clientX, y: event.clientY };
+    }, true);
+    document.addEventListener('click', event => {
+      const tab = this.movedPress(event);
+      if (!tab) return;
+      event.stopPropagation();
+      this.activate(tab.key, { content: true });
+    }, true);
     this.tabBar.addEventListener('keydown', event => {
       const at = this.tabs.findIndex(tab => tab.button === event.target);
       if (at < 0) return;

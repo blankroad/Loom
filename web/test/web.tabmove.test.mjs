@@ -716,6 +716,51 @@ test('Rename tab: Esc, an empty name and the same name send nothing; leaving the
   assert.deepEqual([h.tabEdits.length, h.doc.activeElement, h.ws.tabByKey('t2').label], [3, button(h, 't2'), 'Rig 4']);
 });
 
+test('Rename tab: a tab pressed beside the field is chosen, or has its menu, though the strip moved it from under the pointer', async t => {
+  const h = await four(t);
+  const tabs = h.doc.querySelector('#tabs');
+  // The field is wider than its tab: when it goes, the tabs after it move left. Chromium then sends
+  // the release, and the click, to what is under the pointer now: the strip (or another tab).
+  const leave = (key, init) => {
+    button(h, key).fire('pointerdown', init);
+    button(h, key).fire('mousedown', init);
+    button(h, key).focus(); // the field's blur keeps the name and redraws the strip
+  };
+  button(h, 't1').fire('dblclick');
+  editor(h).value = 'Lab A';
+  leave('t2', { clientX: 300, clientY: 12 });
+  assert.equal(editor(h), null);
+  tabs.fire('click', { clientX: 300, clientY: 12, detail: 1 });
+  await settle();
+  assert.deepEqual([h.ws.activeKey, h.tabEdits], ['t2', [['rename', 't1', 'Lab A']]], 'the pressed tab, one rename');
+  // The pointer moved off before the release: as for any press, nothing is chosen.
+  h.ws.activate('main');
+  button(h, 't1').fire('dblclick');
+  editor(h).value = 'Lab B';
+  leave('t2', { clientX: 300, clientY: 12 });
+  tabs.fire('click', { clientX: 340, clientY: 12, detail: 1 });
+  h.doc.body.fire('click', { clientX: 300, clientY: 400, detail: 1 });
+  await settle();
+  assert.deepEqual([h.ws.activeKey, h.tabEdits.length], ['main', 2]);
+  // A secondary press: the menu is the pressed tab's, not the one under the pointer now.
+  button(h, 't1').fire('dblclick');
+  editor(h).value = 'Lab C';
+  leave('t2', { clientX: 300, clientY: 12, button: 2 });
+  const menu = button(h, 't3').fire('contextmenu', { clientX: 300, clientY: 12, button: 2 });
+  assert.equal(menu.defaultPrevented, true);
+  assert.equal(h.ws.menuOwner?.tab?.key, 't2');
+  h.key('Escape');
+  // Without a field nothing changes: a press and a click on a tab, and a click on the strip itself.
+  button(h, 't3').press({ clientX: 500, clientY: 12 });
+  tabs.fire('click', { clientX: 500, clientY: 12, detail: 1 });
+  assert.equal(h.ws.activeKey, 't3');
+  button(h, 't1').fire('pointerdown', { clientX: 200, clientY: 12 });
+  tabs.fire('click', { clientX: 200, clientY: 12, detail: 1 });
+  assert.equal(h.ws.activeKey, 't3');
+  await settle();
+  assert.equal(h.tabEdits.length, 3);
+});
+
 test('Rename tab: keys typed in the field reach no pane, tab or shortcut; main and a draft have none', async t => {
   const h = await four(t);
   h.ws.focus(3, { content: true });
