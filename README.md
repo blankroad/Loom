@@ -13,13 +13,16 @@ npm start
 
 Open the loopback URL printed by the server. Its fragment authorizes the browser and should stay local. Agents use the `loom` CLI, which connects through a local socket instead (see [Connect agents](#connect-agents)).
 
-Put the `loom` command on your `PATH` once from the checkout (the packaged app does this itself):
+Install the `loom` command once from the checkout (the packaged app does this on its first start). It prints what to add if its folder is not on your `PATH`:
 
 ```sh
 node src/cli.mjs install
 ```
 
+Every command that talks to Loom needs a name, yours too. Set `LOOM_AGENT` once per shell, also in a Loom pane, which does not pass a name on:
+
 ```sh
+export LOOM_AGENT=me          # one command only: LOOM_AGENT=me loom list
 loom list
 loom watch 1
 loom read 1
@@ -29,7 +32,7 @@ loom release 1
 loom search 1 --literal LOOM_DONE --context 1
 ```
 
-Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The example command uses a POSIX shell. On PowerShell, use `Write-Output ('LOOM_' + 'DONE')`. Run `loom --help` for available commands. Without the install, `node src/cli.mjs` from the checkout works the same way.
+Use the ID printed by `list`; `1` is the first pane in a fresh workspace. The example uses a POSIX shell. In PowerShell set the name with `$env:LOOM_AGENT='me'` and print with `Write-Output ('LOOM_' + 'DONE')`; in cmd use `set LOOM_AGENT=me`. Run `loom --help` for available commands. Without the install, `node src/cli.mjs` from the checkout works the same way.
 
 ### Connect agents
 
@@ -40,19 +43,20 @@ The server listens on two endpoints with separate users:
 
 The server writes the session file `~/.loom/session.json` (mode 0600) with `{ url, socket, pid }` and removes it, and its socket, when it stops. The CLI reads the socket from the session file, so it needs no token. Set `LOOM_SESSION_FILE` on both sides to isolate a workspace; on macOS and Linux keep its path short, since a socket path is limited to 103 bytes. A server whose socket path is already in use by a live Loom refuses to start; a socket left by a crash is replaced.
 
-An agent names itself with `LOOM_AGENT=<name>` (1 to 32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter; `agent` and `human` are reserved). Input leases, observation lists and close rights belong to that name. Without `LOOM_AGENT` the CLI acts as the legacy agent `agent`. The name is a label for cooperating agents of the same account, not a security boundary: the socket's file permissions are. Pane shells do not inherit `LOOM_AGENT`, any `LOOM_*TOKEN*` variable, or the server's `LOOM_AGENT_POLICY` and `LOOM_MAX_AGENT_PANES`.
+Whoever uses the CLI, an agent or you, gives a name with `LOOM_AGENT=<name>` (1 to 32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter; `agent` and `human` are reserved). Input leases, observation lists and close rights belong to that name. Without one a command stops with exit 2 and shows how to set it. `loom --help`, `install`, `uninstall`, `eth` on a file and `up` (which then asks as `loom-up`) work without a name. The name is a label for cooperating agents of the same account, not a security boundary: the socket's file permissions are. Pane shells do not inherit `LOOM_AGENT`, any `LOOM_*TOKEN*` variable, or the server's `LOOM_MAX_AGENT_PANES`.
+
+The `loom` command and the running Loom must be the same version. Otherwise every command, `up` included, changes nothing and exits 1 with "update Loom and restart it". Restart Loom after an update, which ends its shells and connections, and run `install` again if `loom` still starts another copy.
 
 | Variable | Side | Meaning |
 | --- | --- | --- |
 | `LOOM_SESSION_FILE` | server, CLI | Session file (default `~/.loom/session.json`); the agent socket sits next to it |
-| `LOOM_AGENT` | CLI | This agent's name, sent as the `X-Loom-Agent` header |
+| `LOOM_AGENT` | CLI | The caller's name, required, sent as the `X-Loom-Agent` header |
 | `LOOM_PORT` | server, `up` | Loopback port for the browser (default 4317) |
 | `LOOM_BROWSER_TOKEN` | server | Browser token to use instead of a random one |
 | `LOOM_PANE_GROUP` | CLI | Default `--group` for `open` |
 | `LOOM_APP` | `up` | App to start |
 | `LOOM_CAPTURE_DIR` | server | ETH recordings (default `~/.loom/captures`) |
 | `LOOM_MAX_PANES` | server | Panes open at once, for everyone (1–1024, default 64) |
-| `LOOM_AGENT_POLICY` | server | `strict` (default): every agent open needs `LOOM_AGENT`, `--name` and a group. `compat`: unnamed agent opens work as before. Anything else stops the server at start |
 | `LOOM_MAX_AGENT_PANES` | server | Panes one agent may keep, exited ones included (1 to `LOOM_MAX_PANES`, default 8 or `LOOM_MAX_PANES` if lower) |
 | `LOOM_DOC_ROOT` | server | Document panes open only files in this folder and its subfolders (an absolute path to an existing folder; anything else stops the server at start). Unset: any folder |
 
@@ -60,7 +64,7 @@ An empty value is the same as unset. `up` passes the server settings to a Loom i
 
 #### Organized agent panes
 
-Agents open panes by purpose: `loom open shell --name fw-build --group fw`. The same agent, purpose and group return the same pane (`reused pane N` on stderr) while it runs with the same connection. So an agent reopens by purpose instead of piling up shells. A default Loom is strict, and refuses an agent open without a name, a purpose or a group (exit 2, with the fixed command). Set `LOOM_AGENT_POLICY=compat` on the server only for scripts that can't be changed yet. A purpose names the task and its target, such as `fw-build`, `uart-boot-log` or `doip-capture`. The server refuses an agent purpose or rename that is only a kind or a vague word, with or without a number (`shell`, `uart2`, `pane-3`, `console`, `work`; exit 2, `generic_name`). The user's own names are not checked.
+Agents open panes by purpose: `loom open shell --name fw-build --group fw`. The same agent, purpose and group return the same pane (`reused pane N` on stderr) while it runs with the same connection. So an agent reopens by purpose instead of piling up shells. An open without a purpose or a group is refused (exit 2, with the fixed command). A purpose names the task and its target, such as `fw-build`, `uart-boot-log` or `doip-capture`.
 
 ```sh
 export LOOM_AGENT=builder
@@ -73,21 +77,36 @@ loom tidy --group fw                      # preview: candidates and kept panes w
 loom tidy --group fw --apply 4:RUN-OF-4   # close only the ID:RUN pairs given, after checking each again
 ```
 
-`tidy` closes only your own exited panes and idle shells that nobody else holds or watches, that are not shared, that the user didn't type in or name, and only the `ID:RUN` pairs passed to `--apply`. A shared pane is kept (reason `shared`), whoever turned sharing on. Live SSH, UART, CAN and ETH connections are kept. An exited pane keeps its purpose until it is tidied or closed, so its output stays readable. Each agent keeps at most 8 panes, exited ones included. `show` records a request on the pane (`reveal` in `list --json`), prints `pane N: show request SEQ recorded` and changes nothing else on the server. It doesn't mean the user saw the pane. The window reacts as described in [Use the workspace](#use-the-workspace). `tidy` lines end with the pane's display name. A new `loom` that talks to an older Loom refuses `--name`, `rename`, `show` and `tidy` without changing anything, and asks you to update and restart Loom. The [CLI reference](.agents/skills/loom/references/cli.md#organized-panes-policy-reuse-limits-tidy) has the full rules.
+`tidy` closes only your own ended panes (exited or failed) that nobody else holds or watches, that are not shared, that the user didn't type in or name, and only the `ID:RUN` pairs passed to `--apply`. A pane that still runs is kept, a shell or document too; close one with `loom close ID`. A shared pane is kept (reason `shared`), whoever turned sharing on. An exited pane keeps its purpose until it is tidied or closed, so its output stays readable. Each agent keeps at most 8 panes, exited ones included. `show` records a request on the pane (`reveal` in `list --json`), prints `pane N: show request SEQ recorded` and changes nothing else on the server. It doesn't mean the user saw the pane. The window reacts as described in [Use the workspace](#use-the-workspace). `tidy` lines end with the pane's display name. The [CLI reference](.agents/skills/loom/references/cli.md#organized-panes-purpose-reuse-limits-tidy) has the full rules.
 
-`LOOM_URL` and `LOOM_AGENT_TOKEN` were removed; the CLI and server ignore them with a warning.
+`LOOM_URL` and `LOOM_AGENT_TOKEN` were removed; the CLI and server ignore them with a warning. `LOOM_AGENT_POLICY` was removed too and is ignored.
 
 Claude Code and Codex sandboxes can block Unix sockets and named pipes. If `loom` reports `EPERM` or cannot reach the socket from inside a sandbox, run it outside the sandbox or allow the socket.
 
 #### Install the command and the skill
 
-`loom install [--bin DIR] [--no-skills] [--no-path]` writes a small `loom` launcher and links the loom skill into the agents' global skill folders, so an agent in any repository can run `loom up`:
+`loom install [--bin DIR] [--no-skills]` writes a small `loom` launcher and links the loom skill into the agents' global skill folders, so an agent in any repository can run `loom up`:
 
-- **macOS and Linux.** `~/.local/bin/loom`, a shell script that runs this Node with this `src/cli.mjs`. Install prints a hint when the folder is not on `PATH`; it does not edit shell profiles.
-- **Windows.** `%LOCALAPPDATA%\Loom\bin\loom.cmd`, plus an extensionless `loom` script for Git Bash. Install adds that folder to your user `Path` (HKCU\Environment) unless `--no-path` is given; open a new terminal to use it.
-- **Skill links.** `~/.claude/skills/loom` and `~/.codex/skills/loom` point to `.agents/skills/loom` (a directory junction on Windows, which needs no administrator rights). An agent home folder that does not exist is skipped.
+- **macOS and Linux.** `~/.local/bin/loom`, a shell script that runs this Node with this `src/cli.mjs`.
+- **Windows.** `%LOCALAPPDATA%\Loom\bin\loom.cmd`, plus an extensionless `loom` script for Git Bash.
+- **PATH.** Install never changes `PATH`, a shell profile or the registry. When the folder is not on `PATH`, it prints what to add. On Windows add it to your user `Path` in the system's environment variable settings and open a new terminal, or run the command in full in PowerShell: `& "$env:LOCALAPPDATA\Loom\bin\loom.cmd" --help`.
+- **Skill links.** `~/.claude/skills/loom` and `~/.codex/skills/loom` point to `.agents/skills/loom` (a directory junction on Windows, which needs no administrator rights). An agent home folder that does not exist is skipped. If you set up that agent later, run install again; the packaged app's log shows the command, and the app adds no link by itself.
 
-Install replaces only its own launchers (marked `loom-cli-shim v1`) and its own links to `.agents/skills/loom`. Any other file, link or directory in the way is left alone and reported as skipped, and the exit status is 1. Running install again reports `already current`. `loom uninstall [--bin DIR] [--no-path]` removes only what install created, including the `Path` entry it added.
+Install replaces only its own launchers (marked `loom-cli-shim v1`) and its own links to `.agents/skills/loom`. Any other file, link or directory in the way is left alone and reported as skipped, and the exit status is 1. Running install again reports `already current`. `loom uninstall [--bin DIR]` removes only what install created. An earlier version added its folder to the user `Path` on Windows; uninstall tells you so, and you remove that entry yourself.
+
+**After you move the app or the checkout**, `loom` and the skill links still point at the old place, and Loom does not repair them by itself. Run `install` from the new place with full paths, in quotes if they contain spaces:
+
+```sh
+node "/new/path/Loom/src/cli.mjs" install            # a checkout
+"/Applications/Loom.app/Contents/MacOS/node" "/Applications/Loom.app/Contents/Resources/app/src/cli.mjs" install    # macOS app
+"/opt/loom/node" "/opt/loom/app/src/cli.mjs" install # Linux app
+```
+
+```powershell
+& "C:\Apps\Loom\node.exe" "C:\Apps\Loom\app\src\cli.mjs" install   # Windows app
+```
+
+An app packed with `--system-node` has no `node` of its own; use Node 22 or later from the system. The same command repairs an install that is incomplete or points at another copy.
 
 ### Run as a desktop app
 
@@ -112,13 +131,9 @@ npm run app:pack -- --system-node     # no runtime; uses Node 22+ from the login
 npm run app:pack -- --node /path/to/node
 ```
 
-The bundle contains the app files, the loom skill (`.agents/skills/loom`) and production dependencies for this platform (about 10 MB), plus a Node runtime. A `packed.json` at the app root marks it as packaged: at each start the app quietly runs `loom install` with its own Node and files, so the `loom` command and the skill links follow the app. Install problems are only logged and never stop the app. `npm run app` from a checkout never installs anything. The current `node` is copied when it is a standalone build. If it uses shared libraries from Homebrew or a Linux distribution, the packager downloads the official build of the same version from nodejs.org and checks it against `SHASUMS256.txt`. The bundle is not signed or notarized. A locally built copy opens normally. If you copy it to another Mac, Gatekeeper may block it. Open it from the Finder context menu, or build it on that Mac. Linux and Windows packaging creates a `dist/Loom-<platform>-<arch>/` folder with a launcher. That output has not been verified on those systems.
+The bundle contains the app files, the loom skill (`.agents/skills/loom`) and production dependencies for this platform (about 10 MB), plus a Node runtime. A `packed.json` at the app root marks it as packaged: on its first start for you the app runs `loom install` with its own Node and files, and records that in `~/.loom/install-state.json`. It does so once. A restart, an update, a move or an uninstall never sets it up again, and an install from an earlier version is left as it is. If nothing of an earlier install is left, for example because you removed it with an older version, the first start counts as new and installs once. Install problems are only logged, with the command to run, and never stop the app. `npm run app` from a checkout never installs anything. The current `node` is copied when it is a standalone build. If it uses shared libraries from Homebrew or a Linux distribution, the packager downloads the official build of the same version from nodejs.org and checks it against `SHASUMS256.txt`. The bundle is not signed or notarized. A locally built copy opens normally. If you copy it to another Mac, Gatekeeper may block it. Open it from the Finder context menu, or build it on that Mac. Linux and Windows packaging creates a `dist/Loom-<platform>-<arch>/` folder with a launcher. That output has not been verified on those systems.
 
-After the app has started once, `loom` runs the CLI with the app's bundled Node. To install by hand instead:
-
-```sh
-/Applications/Loom.app/Contents/MacOS/node /Applications/Loom.app/Contents/Resources/app/src/cli.mjs install
-```
+After that, `loom` runs the CLI with the app's bundled Node. To install by hand, or after you moved the app, see [Install the command and the skill](#install-the-command-and-the-skill).
 
 The icon source is `desktop/icon/loom.svg`. After you edit it, run `node desktop/icon/build.mjs` on macOS to regenerate the `.icns`, `.ico`, PNG, and favicon files.
 
@@ -128,9 +143,9 @@ The icon source is `desktop/icon/loom.svg`. After you edit it, run `node desktop
 - Resize by dragging the divider or selecting it and using arrow keys. Drag a pane's title bar to swap or dock it, or use its swap control. Panes retain their numbers when moved. Agent-created panes appear when the view discovers them.
 - Use the workspace tabs to switch between terminal groups and leave their shells, SSH sessions and UART connections running. Each agent's observation list and input lease are shown by its name. Terminal groups are optional for standalone use. A tab's tooltip lists the names of its panes.
 - Each pane header shows the pane's name first, then its kind and target dimmed. The name is the one you gave, else the agent's name or purpose (`fw-build`, `uart-boot-log`), else the target as before. A pane an agent opened always carries an **A NAME** tag with that agent's full ID, whatever the pane is named; when room runs out the start of a long ID shrinks and its last part stays, so two workers of one role stay apart (hover for the whole ID). A narrow pane puts its header on two rows: number, name, ✎, move and close first, then status, the agent tag, input, Share, Lock and log; the input button separately shows who holds input. To name a pane, press the ✎ button in its header (keyboard: Tab to it, Enter), type, and press Enter. Enter saves what is in the field, so keeping the agent's name and pressing Enter makes it yours. Escape cancels. Saving an empty name clears your name, and the agent's purpose shows again. Your name locks the pane against agent renames and shows in every window after its next refresh. To name a pane as you open it, fill in **name (optional)** in the toolbar.
-- The pane list on the left shows every pane in every tab, grouped by **Kind** (Shell, SSH, UART, CAN, ETH, DOC, with a count each) by default; **Group by** switches to the agent **Group** label (overflow tabs such as `fw · 2` stay in their group) or to **Opened by** (you, then each agent). Each row reads `#ID name`, then its status, who holds input, `read only` or `RX only` for documents and captures, and the tab it is in now. Click a row, or press Enter on it, to go to that tab and pane; the row of the pane you are in is marked, and a **Show** mark means an agent asked you to look (going there answers it; the notice stays until you dismiss it). Click a group to fold it. The **«** button at the top of the list hides it, and the **Panes** button at the far left of the toolbar hides or shows it, and the window remembers that, the grouping and folded groups. Below 900 px wide the list starts hidden and **Panes** opens it over the panes instead; choosing a row, Escape or a click elsewhere closes it. Ctrl+Shift+B goes to the list from anywhere, a terminal included, at the current pane's row (pressed again, back to the pane); Up and Down move, Right and Left open and fold groups, Tab leaves. Opening or hiding the docked list resizes the visible terminals once, like resizing the window.
+- The pane list on the left shows every pane in every tab, grouped by kind (Shell, SSH, UART, CAN, ETH, DOC, with a count each). To look by group label or by who opened a pane, use the finder below. Each row reads `#ID name`, then its status, who holds input, `read only` or `RX only` for documents and captures, and the tab it is in now. Click a row, or press Enter on it, to go to that tab and pane; the row of the pane you are in is marked, and a **Show** mark means an agent asked you to look (going there answers it; the notice stays until you dismiss it). Click a group to fold it, until the page reloads. The **«** button at the top of the list hides it, and the **Panes** button at the far left of the toolbar hides or shows it, and the window remembers that. Below 900 px wide the list starts hidden and **Panes** opens it over the panes instead; choosing a row, Escape or a click elsewhere closes it. Ctrl+Shift+B goes to the list from anywhere, a terminal included, at the current pane's row (pressed again, back to the pane); Up and Down move, Right and Left open and fold groups, Tab leaves. Opening or hiding the docked list resizes the visible terminals once, like resizing the window.
 - **Find** in the toolbar, **Find panes** at the top of the pane list, or Ctrl+Shift+F, opens the pane finder. Type any part of a pane's `#ID`, name, purpose, target, group or tab, and narrow it by kind, group, creator, status and input holder. Each result shows the tab the pane is in now, overflow tabs such as `fw · 2` and panes you moved included, and its place in that tab. Up and Down choose, Enter or a click goes there and highlights the pane, and Escape closes the finder and returns to where you were. A pane closed in the meantime is not jumped to.
-- When an agent runs `loom show ID`, a window that is idle switches to that pane's tab and highlights the pane. A window counts as idle when you hold no pane's input and are not in a shared pane's terminal, no text field, dialog, menu, name editor, pane list opened over the panes or input-method composition is in use, no key or click came in the last 3 s, and it did not switch on its own in the last 5 s. Otherwise you get a notice, *Agent NAME asks you to look at #ID …*, with a **Show** button that stays until you dismiss it, and a badge on the pane's tab, the active tab included, until you visit it or press Show. Each request keeps its own notice, a later one on the same pane too; past four the oldest fold, and their tab badge stays. A reload never replays earlier requests. A notice whose pane has since closed shows "pane closed" and goes nowhere.
+- When an agent runs `loom show ID`, you get a notice, *Agent NAME asks you to look at #ID …*, with a **Show** button that goes to the pane. The window never switches tabs by itself. The notice stays until you dismiss it. The pane's tab, the active one included, has a badge until you visit the pane or press Show. Each request keeps its own notice, a later one on the same pane too; past four the oldest fold, and their tab badge stays. A reload never replays earlier requests. A notice whose pane has since closed shows "pane closed" and goes nowhere.
 - Right-click for the actions of what is under the pointer. An item that cannot run now is dimmed and says why.
   - **A shell, SSH or UART terminal:** Copy selection, Paste, Select all, Scroll to latest, the input command that applies now (Take input, Release input, Take input alone or Take over from NAME), Full log and Clear screen.
   - **A pane's header:** Rename, Swap or move (the panes of this tab, then the other tabs), Full log, Save log, the input command, Share, Lock and Close. The strip of an ended pane has Save log, Reopen and Close.
@@ -158,6 +173,7 @@ Terminal panes bundle [JetBrainsMono Nerd Font Mono](https://github.com/ryanoasi
 `search` finds complete lines in one pane's retained output without taking input. It fixes the end of output when it starts, so output that arrives meanwhile is not searched. Matching and output use plain text, with terminal escape sequences and CR removed, like `read`. `--raw` shows the original line. Results give each line's cursor range in the original output, and report what could not be checked: output already trimmed from retention, a partial line at either end, or a line over 65536 characters.
 
 ```sh
+export LOOM_AGENT=me
 loom search 3 --literal "boot complete" --count
 loom search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json
 loom search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json --resume TOKEN
@@ -170,6 +186,7 @@ The default is a case-sensitive fixed string. `--regex` takes Rust `regex` synta
 Choose **CAN** in the pane picker and leave the target blank for the simulator, or enter a single SocketCAN interface such as `can0`. The simulator works on all supported hosts and uses the synthetic `0x310` status frame from the earlier Loom CAN fixture. Live capture requires Linux, an already configured SocketCAN interface, and `candump` from `can-utils` on the Loom host.
 
 ```sh
+export LOOM_AGENT=me
 loom open can --name can-sim --group bench
 loom open can can0 --name can0-trace --group bench
 loom read 2 --follow
@@ -192,6 +209,7 @@ Live capture reads pcap from `tcpdump` on Linux and macOS, or from Wireshark's `
 Simulated and live panes record every packet to `~/.loom/captures/` as pcapng. Set `LOOM_CAPTURE_DIR` to choose another directory. `list --json` reports the path as `capture`, and the file remains after the pane closes.
 
 ```sh
+export LOOM_AGENT=me
 loom open eth --name eth-sim --group bench
 loom open eth en5 --filter "tcp port 13400" --display "doip" --name doip --group bench
 loom read 3 --cursor end --until "NRC" --timeout 10
@@ -209,6 +227,7 @@ The `eth` commands decode in the CLI process and accept a pane ID or a pcap or p
 An agent that writes a Markdown or HTML report (a build summary, a test result table, a log analysis) opens it as a read-only document pane, and the pane follows the file:
 
 ```sh
+export LOOM_AGENT=builder
 mkdir -p reports
 printf '# fw build\n\n| step | result |\n|---|---|\n| unit test | FAIL (2) |\n' > reports/.fw-report.md.tmp
 mv reports/.fw-report.md.tmp reports/fw-report.md     # write a temporary file, then rename it
@@ -219,7 +238,7 @@ loom list --kind doc --details                        # … doc:ok v1
 
 The file must be `.md`, `.markdown`, `.html` or `.htm` (checked on the real file after links), a regular file and at most 1 MiB. A relative path is resolved from the CLI's directory. Saving the file again, best as a temporary file in the same folder renamed over it, updates the same pane within about a second. A deleted, unreadable or oversized file keeps the last good content, marked stale; a folder or another kind of file in its place clears it. Set `LOOM_DOC_ROOT` on the server to allow documents only from one folder and its subfolders. The pane takes no input. Its output carries one `[loom] doc vN STATE BYTES bytes` line per version, and `GET /api/panes/ID/doc?run=RUN` returns the text. The server never runs or parses the document. Details: [doc.md](.agents/skills/loom/references/doc.md).
 
-In the window a document pane has a `DOC` header marked *read only* (no terminal, no input button, no Reopen) and a strip above the text that scrolling never hides: *문서*, who opened it (*에이전트 NAME*, or *사용자가 연 문서*), the whole path (a narrow pane drops its start and keeps the file name; hover for all of it) and the state with the local time of the shown content, such as *14:03:22 갱신*. A deleted, unreadable or oversized file turns the state into a highlighted warning, for example *파일 없음 — 14:03:22에 읽은 내용*, above the last content; a cleared document says why in the strip and the body. Markdown is drawn by Loom itself (headings, lists, task boxes, quotes, tables with alignment, code blocks, emphasis); raw HTML in it shows as text, an image shows as *[이미지: alt]*, and an `http(s)` link to another host opens in a new tab or, in the desktop app, the default browser, with its address shown beside it (relative, loopback and other links stay text). An HTML report keeps its own CSS and `data:` images in a sandboxed frame that runs no script, loads nothing from the network, submits no form and follows no link. A pane only fetches its document while it is visible: a document in a hidden tab or window catches up when you come back. Closing a document pane asks nothing; the file stays.
+In the window a document pane has a `DOC` header marked *read only* (no terminal, no input button, no Reopen) and a strip above the text that scrolling never hides: *Document*, who opened it (*Agent NAME*, or *Opened by you*), the whole path (a narrow pane drops its start and keeps the file name; hover for all of it) and the state with the local time of the shown content, such as *Updated 14:03:22*. A deleted, unreadable or oversized file turns the state into a highlighted warning, for example *File missing — showing content read at 14:03:22*, above the last content; a cleared document says why in the strip and the body. Markdown is drawn by Loom itself (headings, lists, task boxes, quotes, tables with alignment, code blocks, emphasis); raw HTML in it shows as text, an image shows as *[이미지: alt]*, and an `http(s)` link to another host opens in a new tab or, in the desktop app, the default browser, with its address shown beside it (relative, loopback and other links stay text). An HTML report keeps its own CSS and `data:` images in a sandboxed frame that runs no script, loads nothing from the network, submits no form and follows no link. A pane only fetches its document while it is visible: a document in a hidden tab or window catches up when you come back. Closing a document pane asks nothing; the file stays.
 
 ### Notify an agent when a job finishes
 
@@ -271,7 +290,7 @@ node scripts/loom-team.mjs --config .loom-team.json status
 
 The first assignment for a task and role starts a worker. Follow-ups reuse its original worker when ready. The allocator groups up to two workers from the same task per tab, then opens an additional tab. It uses existing allocator-owned space where possible and preserves the focused tab. `status` reports the returned Herdr locations. A worker reads the task and acknowledges it with the commands in its prompt. An uncertain allocation or delivery stays visible for inspection. After inspecting Herdr, use `cancel ID` to retire an unresolved allocation and free the role for later work.
 
-Each worker starts with the workspace's own `LOOM_SESSION_FILE`, its name as `LOOM_AGENT` (the Herdr worker name) and its task group as `LOOM_PANE_GROUP`. Nothing is issued per worker. The names distinguish watchers, writers and pane creators, while a client without `LOOM_AGENT` remains the legacy agent `agent`. This separation operates at the Loom API between cooperating agents of one account; the socket's file permissions and OS accounts control access. The allocator keeps work queued while the session file names no existing socket.
+Each worker starts with the workspace's own `LOOM_SESSION_FILE`, its name as `LOOM_AGENT` (the Herdr worker name) and its task group as `LOOM_PANE_GROUP`. Nothing is issued per worker. The names distinguish watchers, writers and pane creators. This separation operates at the Loom API between cooperating agents of one account; the socket's file permissions and OS accounts control access. The allocator keeps work queued while the session file names no existing socket.
 
 After handoff and normal worker exits, `node scripts/loom-team.mjs --config .loom-team.json collect` checks allocator-owned tabs and closes those that contain only their original shell panes. Live agents, focused tabs and mixed tabs remain available. Run collection after handing back those tabs, since Herdr's inspect and close commands are separate operations.
 

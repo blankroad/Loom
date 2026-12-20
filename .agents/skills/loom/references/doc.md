@@ -26,16 +26,14 @@ mv reports/.test-report.md.tmp reports/test-report.md
 ID=$(loom open doc reports/test-report.md --name test-report --group fw)
 # 3. Ask the user to look at it.
 loom show $ID
-# 4. At handoff: keep it for the user (write its ID in the handoff) or close it with tidy.
-loom tidy --group fw                  # "candidate ID:RUN doc running idle_doc test-report"
+# 4. At handoff: keep it for the user (write its ID in the handoff), or close it when nobody needs it.
+loom close $ID
 ```
 
-- `loom open doc FILE [--name P --group G] [--json]`. A relative FILE is resolved from the CLI's own directory, so `reports/test-report.md` and its absolute path name the same pane. `--json` prints the pane record.
+- `loom open doc FILE --name P --group G [--json]`. A relative FILE is resolved from the CLI's own directory, so `reports/test-report.md` and its absolute path name the same pane. `--json` prints the pane record.
 - The extension must be `.md`, `.markdown`, `.html` or `.htm` in any case; another one is exit 2 before anything is sent.
-- `--name` and `--group` work as for every other pane: a purpose that names the work (`test-report`, `build-summary`, `log-analysis`). `doc` and `document`, alone or with a number, are refused as generic names (exit 2).
+- `--name` and `--group` work as for every other pane: a purpose that names the work (`test-report`, `build-summary`, `log-analysis`).
 - Reuse: the same agent, group and purpose with the same file (the same real file, whatever path or link leads to it) prints the same pane, `reused pane N` on stderr. Another file under that purpose is `spec_mismatch` (exit 3): use another `--name`.
-- Before it opens a document, the CLI asks the server whether it opens `doc` panes (`kinds` in `GET /api/organization`). An older Loom: exit 1 with "update Loom and restart it", and nothing is opened.
-
 ## Path rules and `LOOM_DOC_ROOT`
 
 The server receives an absolute path and checks, before any pane exists:
@@ -57,7 +55,7 @@ On Windows the CLI checks FILE as typed before it resolves it: a drive-relative 
 
 Reuse compares real files: the real path the pane shows (`path` in `list --json`) reuses it at once; any other path, a link or a relative one, is resolved again, so a link that now leads to another file is `spec_mismatch`. Only the real path is compared on reuse: a pane whose file has since grown past 1 MiB is still reused (it shows `too_large`); the checks above are for a new pane.
 
-`LOOM_DOC_ROOT` is a server setting, read once at start: an absolute path to an existing folder, resolved to its real path (on macOS `/var/…` becomes `/private/var/…`). Anything else stops the server at start. Empty or unset means any folder. `GET /api/organization` reports it as `docRoot` (null when unset). `loom up` passes it to a Loom it starts. Without it, any file the account can read can be shown to everyone who sees this Loom window, so open only reports meant for the user.
+`LOOM_DOC_ROOT` is a server setting, read once at start: an absolute path to an existing folder, resolved to its real path (on macOS `/var/…` becomes `/private/var/…`). Anything else stops the server at start. Empty or unset means any folder. `loom up` passes it to a Loom it starts. Without it, any file the account can read can be shown to everyone who sees this Loom window, so open only reports meant for the user.
 
 ## Updating the file
 
@@ -96,14 +94,14 @@ Fixing the file brings the pane back to `ok` with the new content, in the same p
 ## In the window
 
 - **Header**: `DOC`, the pane's name, ✎ and *read only*. There is no terminal, no input button, no Reopen. `show`, the pane finder (kind filter `doc`), group tabs, moving and renaming work as for every pane.
-- **Source strip**, above the text and outside its scrolling, so neither the document's CSS nor a long title can cover it: *문서* · who opened it (*에이전트 NAME*, or *사용자가 연 문서* for the user's own) · the whole real path (a narrow pane drops the start of the path and keeps the file name; the tooltip has the whole path; control and bidirectional characters show as `⟨U+202E⟩`) · the state, in the user's local time:
+- **Source strip**, above the text and outside its scrolling, so neither the document's CSS nor a long title can cover it: *Document* · who opened it (*Agent NAME*, or *Opened by you* for the user's own) · the whole real path (a narrow pane drops the start of the path and keeps the file name; the tooltip has the whole path; control and bidirectional characters show as `⟨U+202E⟩`) · the state, in the user's local time:
 
   | State | Strip | Body |
   |---|---|---|
-  | `ok` | `HH:MM:SS 갱신` | the file |
-  | `loading` | `읽는 중` | empty |
-  | `missing` / `unreadable` / `too_large` (stale) | highlighted: `파일 없음 — HH:MM:SS에 읽은 내용` / `읽기 실패 — …` / `1 MiB 초과 — …` | the last content, unchanged |
-  | `not_file` / `type` / `denied` | the reason in red (`일반 파일이 아님`, `문서 형식이 아님`, `허용된 폴더(LOOM_DOC_ROOT) 밖`) | cleared, the reason shown |
+  | `ok` | `Updated HH:MM:SS` | the file |
+  | `loading` | `Reading` | empty |
+  | `missing` / `unreadable` / `too_large` (stale) | highlighted: `File missing — showing content read at HH:MM:SS` / `File unreadable — …` / `File over 1 MiB — …` | the last content, unchanged |
+  | `not_file` / `type` / `denied` | the reason in red (`Not a regular file …`, `Not a document …`, `Outside the allowed folder (LOOM_DOC_ROOT) …`) | cleared, the reason shown |
 
 - **Refresh**: a visible pane fetches the snapshot when the pane list (polled every second) reports a new version, so a saved file shows in about 1–3 s. A pane in a hidden tab or a hidden window fetches nothing and catches up once when shown again. A Markdown refresh keeps the reading place at the nearest heading above it; an HTML refresh starts its frame at the top again.
 - **Markdown** is drawn by Loom from a fixed set of tags, never from the document's markup: see [Markdown that renders](#markdown-that-renders). A link to an `http`/`https` address on another host is clickable and shows its real address beside it; clicking opens a new browser tab, or the default browser in the desktop app. Relative links, other schemes (`javascript:`, `data:`, `file:` …), loopback hosts (`localhost`, `127.x`, `[::1]`, `0.0.0.0`) and Loom's own address stay plain text with their address.
@@ -119,8 +117,7 @@ A document nested deeper than 32 levels, or with more than 10,000 elements, rend
 ## Input, tidy and lifetime
 
 - Read-only: `take` is exit 1 (`A document pane is read-only`), `send` and `run` exit 3. `release`, `watch`, `show`, `rename`, `read`, `search` and `close` work as for any pane; `rename` changes only the display name.
-- `tidy --group G` offers a running document pane as `idle_doc`, unless it is kept for the usual reasons (another agent watches it, the user named it …). Keep a report the user should read: leave it out of `--apply` and give its ID in the handoff.
-- A user who wants to keep reading a report while agents tidy can name the pane (✎ in its header): a pane the user named is kept as `name_locked`, and no agent `tidy` closes it. Tell the user so when you hand over a report they will read later.
+- `tidy --group G` keeps a document pane that still watches its file (`running`). Leave a report the user should read open and give its ID in the handoff; `close ID` one nobody needs.
 - The user closes a document pane with its × without a confirmation question (nothing runs in it). A tab's "Close finished agent panes" closes only exited or failed panes, so it leaves a watching document alone.
 - `close ID` or a tidy apply ends the watching only; the file stays. The pane leaves the list at once, and the reply comes once a read in progress has let go of the file (a tidy apply waits only for the panes it closed; a preview waits for nothing). Each document pane counts against your pane limit like any other.
 
@@ -136,7 +133,6 @@ A document nested deeper than 32 levels, or with more than 10,000 elements, rend
 | 1 | `The document is outside LOOM_DOC_ROOT …` (`doc_denied`) | Write the report in that folder |
 | 1 | `Permission to read the document was refused` (`doc_denied`) | Fix the file's permissions |
 | 1 | `Give the document as an absolute path` / `… control characters` / `The document path cannot be opened (file system error)` / Windows path messages (`doc_path`) | Rename the file or fix the path |
-| 1 | `This Loom server does not open doc panes; update Loom and restart it …` | The running Loom is older; nothing was opened |
 | 1 | `A document pane is read-only` (from `take`) | Documents take no input |
 | 2 | `open doc takes a .md, .markdown, .html or .htm file; got "…"` | Fix the file name |
 | 2 | `open doc "…": …` (Windows: drive-relative, rooted, UNC, device, stream or reserved name) | Give the file as `C:\…\name.md` or a plain relative path |
