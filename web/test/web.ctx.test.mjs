@@ -393,12 +393,15 @@ test('swap and move: from the submenu, as the ⇄ select does it; the panes and 
   title(h).rightClick();
   h.item('move').press();
   const choices = h.menus()[0].querySelectorAll('.menu')[1];
-  assert.deepEqual(h.labels(choices), ['Swap with #4 boot', 'Move to lab']);
-  assert.deepEqual(h.pane(3).moveSel.children.slice(1).flatMap(node => (node.children.length ? node.children : [node])).map(node => node.textContent), ['swap with #4 boot', 'move to lab'], 'the same choices');
+  assert.deepEqual(h.labels(choices), ['Swap with #4 boot', 'Move to lab', 'Move to a new tab']);
+  assert.deepEqual(h.pane(3).moveSel.children.slice(1).flatMap(node => (node.children.length ? node.children : [node])).map(node => node.textContent), ['swap with #4 boot', 'move to lab', 'move to a new tab'], 'the same choices');
   choose(h, 'swap:4');
   assert.deepEqual(order(), [...before].reverse());
+  assert.deepEqual(h.moves, [], 'a swap is this window\'s own');
   title(h).rightClick();
   choose(h, 'tab:t1', 'move');
+  await settle();
+  assert.deepEqual(h.moves, [[3, { tab: 't1' }]]);
   assert.equal(h.ws.tabOf(3).key, 't1');
   assert.equal(h.ws.activeKey, 't1', 'it goes along, as from the select');
   assert.ok(h.pane(3) === views[0] && h.pane(4) === views[1], 'the same panes');
@@ -632,15 +635,16 @@ test('tab menu: the count, its words, the confirmed list, and only finished agen
   const h = await windowHarness(t, [pane(), agentPane(5, { group: 'lab', status: 'exited', name: 'old' }), agentPane(6, { group: 'lab' }), pane({ id: 7, run: 'run-7', group: 'lab', status: 'exited' }), agentPane(8, { group: 'lab', status: 'error' })]);
   const main = tabButton(h, 'Main');
   main.rightClick();
-  assert.deepEqual(h.labels(), ['Close finished agent panes (0)']);
-  assert.equal(h.off('closeFinished'), true);
+  assert.deepEqual(h.labels(), ['Close finished agent panes (0)', 'Delete tab']);
+  assert.equal(h.off('closeFinished') && h.off('deleteTab'), true);
   assert.equal(h.item('closeFinished').title, 'No exited or failed agent panes in this tab');
+  assert.match(h.item('deleteTab').textContent, /The main tab stays/);
   assert.equal(h.doc.activeElement, h.menu(), 'the menu itself has the focus');
   h.key('Tab');
   assert.equal(h.doc.activeElement, main);
   const lab = tabButton(h, 'lab');
   lab.rightClick();
-  assert.deepEqual(h.labels(), ['Close finished agent panes (2)']);
+  assert.deepEqual(h.labels(), ['Close finished agent panes (2)', 'Delete tab']);
   assert.equal(h.ws.activeKey, 'main');
   h.confirm = false;
   choose(h, 'closeFinished');
@@ -652,6 +656,7 @@ test('tab menu: the count, its words, the confirmed list, and only finished agen
   choose(h, 'closeFinished');
   await settle();
   assert.deepEqual(h.closes, [5, 8]);
+  assert.deepEqual(h.expected, ['run-5', 'run-8'].map(run => ({ instance: 'loom-1', run, tab: 't1' })), 'only as they were confirmed');
   assert.match(h.notes().at(-1), /Closed 2 finished agent panes\./);
 });
 
@@ -664,7 +669,7 @@ test('tab menu: counts again when pressed, keeps a pane that moved or restarted 
     await close(id);
     // While the first is being closed, one moves away and one starts again.
     const rest = [5, 6, 8].filter(each => each !== id);
-    h.ws.moveToTab(rest[0], 'main');
+    await h.ws.moveToTab(rest[0], 'main');
     h.pane(rest[1]).update({ run: 'again', status: 'running' });
   };
   tabButton(h, 'lab').rightClick();
@@ -857,10 +862,8 @@ test('fix 2: a pane that moved to another tab under its open menu gets no comman
       const h = await windowHarness(t, [pane(), agentPane(5, { group: 'lab' }), agentPane(6, { group: 'lab' })]);
       rowNode(h, 5).rightClick();
       const view = h.pane(5);
-      const { focus } = h.ws;
-      h.ws.focus = () => {}; // moved without taking the focus, which would close the menu
-      h.ws.moveToTab(5, 'main');
-      h.ws.focus = focus;
+      h.tabs.move(5, { tab: 'main' }, 'builder');
+      await h.relist();
       assert.ok(h.ws.tabOf(5).key === 'main' && h.pane(5) === view);
       choose(h, id);
       await settle();

@@ -67,10 +67,24 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
   const pane = id => '/panes/' + encodeURIComponent(String(id));
   const control = (id, body) => request(pane(id) + '/control', { method: 'POST', body }).then(r => r.pane);
   const expected = ({ run, controlRevision }) => ({ ...(run === undefined ? {} : { run }), ...(controlRevision === undefined ? {} : { controlRevision }) });
+  const list = signal => request('/panes', { signal }).then(r => ({ ...r, panes: Array.isArray(r.panes) ? r.panes : [] }));
   return {
-    list: signal => request('/panes', { signal }).then(r => (Array.isArray(r.panes) ? r.panes : [])),
-    /** `spec.name`, when given, is the user's display name for the new pane. */
-    open: spec => request('/panes', { method: 'POST', body: spec }).then(r => r.pane),
+    list: signal => list(signal).then(r => r.panes),
+    /**
+     * The panes and the tabs of one moment: { panes, layout }, layout being { instance, revision,
+     * tabs, lastChange } (src/tabs.mjs); none from a server older than tabs.
+     */
+    snapshot: list,
+    /**
+     * { pane, layout }. `spec.name`, when given, is the user's display name for the new pane;
+     * `spec.placement` ({ instance, tab }) the tab to open it in (404 tab_gone opens nothing).
+     */
+    open: spec => request('/panes', { method: 'POST', body: spec }),
+    /** Move pane run `run` to `to`: { tab: ID }, { newTab: {} } or { draftGroup: GROUP }. { pane, layout }. */
+    move: (id, { instance, run }, to) => request(pane(id) + '/move', { method: 'POST', body: { instance, run, ...to } }),
+    /** Delete a tab as it was shown: its panes (`panes`, IDs) go to tab `to`. { removed, to, moved, layout }. */
+    removeTab: (id, { instance, to, panes }) => request('/tabs/' + encodeURIComponent(id) + '?'
+      + new URLSearchParams({ instance, to, panes: panes.join(',') }), { method: 'DELETE' }),
     /** The user's display name for one pane run; null or '' clears it (the purpose shows again). */
     rename: (id, run, name) => request(pane(id), { method: 'PATCH', body: { run, name } }).then(r => r.pane),
     output: (id, cursor, signal) => request(pane(id) + '/output?cursor=' + encodeURIComponent(String(cursor)), { signal }),
@@ -95,7 +109,8 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
     input: (id, data, generation, run) => request(pane(id) + '/input',
       { method: 'POST', body: { data, generation, ...(run === undefined ? {} : { run }) } }),
     resize: (id, cols, rows) => request(pane(id) + '/resize', { method: 'POST', body: { cols, rows } }),
-    close: id => request(pane(id), { method: 'DELETE' }),
+    /** `expect` ({ instance, run, tab }): close it only if it is still that run, in that tab. */
+    close: (id, expect) => request(pane(id) + (expect ? '?' + new URLSearchParams(expect) : ''), { method: 'DELETE' }),
     /**
      * The current document of a doc pane in run `run`: {run, version, format, state, stale,
      * readAt, text}. 409 (reason run_changed) when the pane is now another run.

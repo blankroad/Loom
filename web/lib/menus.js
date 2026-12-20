@@ -73,8 +73,8 @@ const renameItem = { id: 'rename', label: 'Rename…' };
 
 /**
  * Where a pane can go: [{ value, action, name, peer | tab }], the panes of its tab (`peers`:
- * { id, info }) to swap with, then the other `tabs` ({ key, label, tab? }). The header's ⇄ select
- * and the menus both list these, in this order.
+ * { id, info }) to swap with, then the other `tabs` ({ key, label, tab? }), a new one included.
+ * The header's ⇄ select and the menus both list these, in this order.
  */
 export function moveChoices(id, peers, tabs = []) {
   return [
@@ -178,11 +178,18 @@ export function rowMenu(info, { busy, current, moves }) {
 /** A group's row in the pane list. `on`: collapsed. */
 export const groupMenu = collapsed => [collapsed ? { id: 'expand', label: 'Expand group', on: false } : { id: 'collapse', label: 'Collapse group', on: true }];
 
-/** A workspace tab with `count` finished agent panes to close; `closing`: some more are being closed now. */
-export function tabMenu(count, closing = false) {
+/**
+ * A workspace tab with `count` finished agent panes to close; `closing`: some more are being closed
+ * now. `remove` says what deleting the tab does: { main } for the main tab, which stays, else
+ * { panes, to }, how many panes go to the tab of which name.
+ */
+export function tabMenu(count, closing = false, remove = null) {
   const none = closing ? 'The finished agent panes in this tab are being closed' : 'No exited or failed agent panes in this tab';
-  return [unless(count ? null : none, {
+  return groups([unless(count ? null : none, {
     id: 'closeFinished', label: `Close finished agent panes (${count})`,
     title: count ? 'Exited or failed panes that agents opened in this tab. Running panes and your panes stay.' : none,
-  })];
+  })], remove ? [unless(remove.main ? 'The main tab stays' : null, {
+    id: 'deleteTab', label: 'Delete tab',
+    note: remove.panes ? `${remove.panes} pane${remove.panes === 1 ? '' : 's'} move${remove.panes === 1 ? 's' : ''} to ${remove.to}; nothing is closed` : 'It has no panes',
+  })] : []);
 }

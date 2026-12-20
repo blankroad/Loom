@@ -1,17 +1,16 @@
-// Workspace tabs. Pure helpers: which tab a discovered pane belongs to, persisted tab state
-// (with the legacy single-tree layout), and the per-tab owner/watch summary.
+// Workspace tabs. Pure helpers: tab names, what a window keeps of its own view of the tabs, and
+// the per-tab owner/watch summary.
 //
-// A tab is {key, group, index, tree, focused}. The main tab has group null and holds the
-// user's own shells, SSH and UART panes and anything without a group label. A group tab holds
-// panes whose backend record carries that `group` label; when a group already has `capacity`
-// live agent-created panes in each of its tabs, the next agent pane overflows into a further
-// tab of the same group (index 2, 3, ...). Once placed, a pane stays in its tab: discovery
-// never moves an existing pane.
+// The server decides which tabs there are, in which order, and which panes each holds
+// (src/tabs.mjs). A window's tab is {key, label, group, index, tree, focused}: key is the server's
+// tab ID, and the split tree and the focused pane are this window's own. A tab the user typed a
+// group for (+) and has not used yet is a draft: this window only, key 'draft:GROUP'.
 
 import * as L from './layout.js';
 
 export const MAIN = 'main';
-export const DEFAULT_CAPACITY = 2;
+/** Where "Move to a new tab" goes: no tab ID is ever this. */
+export const NEW = 'new';
 const MAX_GROUP_LENGTH = 64;
 
 /**
@@ -28,53 +27,16 @@ export function normalizeGroup(value) {
   return capped || null;
 }
 
-/**
- * Injective tab key: the decimal index comes first and ends at the first colon, so no group
- * label can imitate another group's overflow tab ('lab' #2 vs a group named 'lab#2').
- */
-export function tabKey(group, index = 1) {
-  if (group == null) return MAIN;
-  return `g:${index}:${group}`;
-}
+export const tabLabel = tab => tab.label;
 
-export function tabLabel(tab) {
-  if (tab.group == null) return 'Main';
-  return tab.index > 1 ? `${tab.group} · ${tab.index}` : tab.group;
-}
-
-/** Agent panes per group tab before overflowing: two by default, more on a large layout. */
-export function capacityFor(width, height) {
-  if (width >= 1700 && height >= 1000) return 4;
-  if (width >= 1700) return 3;
-  return DEFAULT_CAPACITY;
+/** A tab's label, with its ID where another tab has the same one: for lists to choose from. */
+export function tabName(tab, tabs) {
+  return tabs.some(other => other !== tab && other.label === tab.label) ? `${tab.label} (${tab.draft ? 'not used yet' : tab.key})` : tab.label;
 }
 
 const ended = info => info?.status === 'exited' || info?.status === 'error';
 
-/** An agent-created pane that is still interactive counts toward a group tab's capacity. */
-export const agentInteractive = info => info?.createdBy === 'agent' && !ended(info);
-
-/**
- * Pick the tab for a newly discovered pane. Returns {key, group, index, isNew}.
- * `infoOf(id)` gives the backend record of a pane already in a tab.
- */
-export function chooseTab(tabs, info, { capacity = DEFAULT_CAPACITY, infoOf = () => null } = {}) {
-  const group = normalizeGroup(info?.group);
-  if (group == null) return { key: MAIN, group: null, index: 1, isNew: !tabs.some(t => t.key === MAIN) };
-  const same = tabs.filter(t => t.group === group).sort((a, b) => a.index - b.index);
-  if (agentInteractive(info)) {
-    for (const tab of same) {
-      const agents = L.ids(tab.tree).filter(id => agentInteractive(infoOf(id))).length;
-      if (agents < capacity) return { key: tab.key, group, index: tab.index, isNew: false };
-    }
-    const index = same.length ? same[same.length - 1].index + 1 : 1;
-    return { key: tabKey(group, index), group, index, isNew: true };
-  }
-  if (same.length) return { key: same[0].key, group, index: same[0].index, isNew: false };
-  return { key: tabKey(group, 1), group, index: 1, isNew: true };
-}
-
-/** Where a new tab goes: after the last tab of its group, otherwise at the end. */
+/** Where a new draft goes: after the last tab of its group, otherwise at the end. */
 export function insertAt(tabs, group) {
   let at = tabs.length;
   tabs.forEach((tab, i) => { if (tab.group === group) at = i + 1; });
@@ -82,44 +44,28 @@ export function insertAt(tabs, group) {
 }
 
 /**
- * Read persisted tabs. `saved` is the v2 record {tabs:[...], active}; `legacy` is the v1
- * record {tree, focused}, used for the main tab when no v2 record exists. A pane ID appears in
- * at most one tab. The main tab always exists and comes first.
+ * What a window saves of its own: for one server `instance`, the active tab and each tab's split
+ * tree and focused pane. Drafts and empty tabs are left out.
  */
-export function parseTabs(saved, legacy) {
-  const seen = new Set();
-  const tabs = [];
-  const keys = new Set();
-  const focusOf = (value, tree) => (Number.isSafeInteger(value) && L.contains(tree, value) ? value : null);
-  if (saved && Array.isArray(saved.tabs)) {
-    for (const raw of saved.tabs) {
-      if (!raw || typeof raw !== 'object') continue;
-      const group = raw.group == null ? null : normalizeGroup(raw.group);
-      if (raw.group != null && group == null) continue;
-      const index = group == null ? 1 : Number.isSafeInteger(raw.index) && raw.index >= 1 ? raw.index : 1;
-      const key = tabKey(group, index);
-      if (keys.has(key)) continue;
-      const tree = L.parse(raw.tree, seen);
-      keys.add(key);
-      tabs.push({ key, group, index, tree, focused: focusOf(raw.focused, tree) });
-    }
-  } else if (legacy && typeof legacy === 'object') {
-    const tree = L.parse(legacy.tree, seen);
-    tabs.push({ key: MAIN, group: null, index: 1, tree, focused: focusOf(legacy.focused, tree) });
-  }
-  if (!keys.has(MAIN) && !tabs.some(t => t.key === MAIN)) tabs.unshift({ key: MAIN, group: null, index: 1, tree: null, focused: null });
-  const main = tabs.findIndex(t => t.key === MAIN);
-  if (main > 0) tabs.unshift(...tabs.splice(main, 1));
-  const active = typeof saved?.active === 'string' && tabs.some(t => t.key === saved.active) ? saved.active : MAIN;
-  return { tabs, active };
+export function viewOf(instance, tabs, active) {
+  const kept = tabs.filter(tab => !tab.draft && tab.tree);
+  return {
+    instance, active: tabs.some(tab => tab.key === active && !tab.draft) ? active : MAIN,
+    tabs: Object.fromEntries(kept.map(tab => [tab.key, { tree: tab.tree, focused: tab.focused }])),
+  };
 }
 
-/** Persisted form: empty group tabs are not kept. */
-export function serializeTabs(tabs, active) {
-  return {
-    tabs: tabs.filter(t => t.key === MAIN || t.tree).map(t => ({ group: t.group, index: t.index, tree: t.tree, focused: t.focused })),
-    active,
-  };
+/**
+ * A saved view (untrusted text), or null when it is not one: { instance, active, tabs: tab ID →
+ * { tree, focused } }. A pane is in one tree only. Which panes a tab holds is still the server's to say.
+ */
+export function parseView(text) {
+  let saved;
+  try { saved = JSON.parse(text); } catch { return null; }
+  if (typeof saved?.instance !== 'string' || !saved.tabs || typeof saved.tabs !== 'object') return null;
+  const seen = new Set();
+  const tabs = new Map(Object.entries(saved.tabs).map(([key, raw]) => [key, { tree: L.parse(raw?.tree, seen), focused: raw?.focused ?? null }]));
+  return { instance: saved.instance, active: saved.active, tabs };
 }
 
 /** Agent IDs observing a pane. Older servers send only `watched`, shown as 'agent'. */
