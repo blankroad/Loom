@@ -63,7 +63,8 @@ const reasonOf = promise => promise.then(() => null, error => [error.status, err
 
 /** A document folder with one picture, as the pane knows it (its real path). */
 function folder(context) {
-  const top = realpathSync(scratchDir(context, 'loom-img-'));
+  // .native, as the server resolves LOOM_DOC_ROOT: on Windows it also expands 8.3 names like RUNNER~1.
+  const top = realpathSync.native(scratchDir(context, 'loom-img-'));
   const dir = join(top, 'doc');
   mkdirSync(join(dir, 'img'), { recursive: true });
   writeFileSync(join(dir, 'report.md'), '# r\n');

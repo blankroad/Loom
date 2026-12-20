@@ -20,7 +20,7 @@
 // removed. Anything else is left alone and reported as skipped, and then the exit status is 1.
 
 import {
-  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -136,7 +136,12 @@ export const stateFile = home => join(home, '.loom', 'install-state.json');
 /** The recorded state, or null without a file. Anything unreadable throws: it is never guessed at. */
 function readState(file) {
   let text;
-  try { text = readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  try { text = readFileSync(file, 'utf8'); } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // Windows answers ENOENT, not ENOTDIR, when the folder is a file: setup cannot work there either.
+    if (statSync(dirname(file), { throwIfNoEntry: false })?.isDirectory() === false) throw new Error(dirname(file) + ' is not a folder');
+    return null;
+  }
   let state;
   try { state = JSON.parse(text)?.state; } catch { throw new Error('not JSON'); }
   if (!STATES.includes(state)) throw new Error('not a state this Loom knows');

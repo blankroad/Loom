@@ -321,7 +321,9 @@ test('C6 configuration: a total of 1 starts; bad limits fail; empty values mean 
   assert.equal(config({ LOOM_MAX_PANES: '3' }).maxAgentPanes, 3, 'the default is clamped to the total');
   assert.equal(config({ LOOM_MAX_PANES: '20', LOOM_MAX_AGENT_PANES: '20' }).maxAgentPanes, 20);
   for (const value of ['strict', 'compat', 'lenient']) {
-    assert.deepEqual(config({ LOOM_AGENT_POLICY: value, LOOM_BROWSER_TOKEN: 'x'.repeat(32) }), config({ LOOM_BROWSER_TOKEN: 'x'.repeat(32) }), value);
+    // Without agentAddress: on Windows it is a pipe with a new random name each time.
+    const settled = env => ({ ...config({ LOOM_BROWSER_TOKEN: 'x'.repeat(32), ...env }), agentAddress: null });
+    assert.deepEqual(settled({ LOOM_AGENT_POLICY: value }), settled({}), value);
   }
   for (const [value, total] of [['0', undefined], ['65', undefined], ['9', '8'], ['x', undefined], ['1.5', undefined], ['-1', undefined]]) {
     assert.throws(() => config({ LOOM_MAX_AGENT_PANES: value, ...(total ? { LOOM_MAX_PANES: total } : {}) }),

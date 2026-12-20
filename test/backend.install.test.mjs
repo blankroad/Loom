@@ -162,7 +162,8 @@ test('PATH is only read: the hint appears unless the bin folder is already there
   for (const env of [{ Path: 'C:\\Tools;' + mixed }, { PATH: bin + ';' + mixed + ';C:\\Tools' }]) assert.equal(hint('win32', env), null);
 
   assert.match(hint('linux', { PATH: '/usr/bin' }), /add it in your shell profile, e\.g\. export PATH=/);
-  assert.equal(hint('linux', { PATH: '/usr/bin:' + bin + '/' }), null);
+  // A POSIX PATH cannot hold a folder with a colon, such as this test's C:\ folder on Windows.
+  if (!bin.includes(':')) assert.equal(hint('linux', { PATH: '/usr/bin:' + bin + '/' }), null);
 });
 
 test('the Path marker of an earlier version: uninstall explains it and removes only the marker it knows', context => {
