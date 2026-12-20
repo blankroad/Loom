@@ -24,6 +24,26 @@ test('a draft goes after the last tab of its group, else to the end', () => {
   assert.equal(T.insertAt(tabs, 'new'), 3);
 });
 
+test('R7 a tab dropped on a tab goes before it (left half) or after it (right half), by ID; never before main; its own place is no change', () => {
+  const order = ['main', 't1', 't2', 't3'];
+  const drop = (dragged, target, after) => T.tabDrop(order, dragged, target, after);
+  assert.deepEqual(drop('t3', 't1', false), { before: 't1', same: false });
+  assert.deepEqual(drop('t1', 't3', true), { before: null, same: false });
+  assert.deepEqual(drop('t3', 't1', true), { before: 't2', same: false });
+  assert.deepEqual(drop('t3', 'main', true), { before: 't1', same: false }, 'right after main');
+  assert.deepEqual(drop('t1', 't3', false), { before: 't3', same: false });
+  assert.equal(drop('t2', 'main', false), null, 'before main');
+  assert.equal(drop('main', 't2', false), null, 'main itself');
+  assert.equal(drop('t9', 't2', false), null, 'a tab that is gone');
+  assert.equal(drop('t2', 't9', false), null);
+  for (const [dragged, target, after] of [['t2', 't2', false], ['t2', 't2', true], ['t2', 't1', true], ['t2', 't3', false], ['t1', 'main', true], ['t3', 't3', true]]) {
+    assert.equal(drop(dragged, target, after)?.same, true, [dragged, target, after].join(' '));
+  }
+  // The end: + or the space beside it.
+  assert.deepEqual(drop('t1', null, true), { before: null, same: false });
+  assert.equal(drop('t3', null, true).same, true);
+});
+
 test('a window\'s view round-trips for one server; drafts and empty tabs are left out', () => {
   const tabs = [tab('main', 'Main', [1, 2], { focused: 2 }), tab('t1', 'lab', [3], { focused: 3 }), tab('t2', 'empty'), tab('draft:x', 'x', [], { draft: true })];
   tabs[0].tree = L.setRatio(tabs[0].tree, '', 0.3);

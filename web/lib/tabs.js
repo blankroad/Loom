@@ -44,6 +44,21 @@ export function insertAt(tabs, group) {
 }
 
 /**
+ * Where a tab dragged onto `target` goes: before it, or after it (`after`: its right half); a
+ * `target` of null is the end (+ or the space beside it). `order` is the server's tab IDs, main
+ * first. Returns { before, same }: the ID it goes before, or null for the end, and whether it is
+ * there already; null where it cannot go (main itself, before main, a tab not in `order`).
+ */
+export function tabDrop(order, dragged, target, after) {
+  if (dragged === MAIN || !order.includes(dragged) || (target !== null && !order.includes(target)) || (target === MAIN && !after)) return null;
+  const next = order[order.indexOf(dragged) + 1] ?? null;
+  if (target === dragged) return { before: next, same: true };
+  const rest = order.filter(id => id !== dragged);
+  const before = target === null ? null : after ? rest[rest.indexOf(target) + 1] ?? null : target;
+  return { before, same: before === next };
+}
+
+/**
  * What a window saves of its own: for one server `instance`, the active tab and each tab's split
  * tree and focused pane. Drafts and empty tabs are left out.
  */

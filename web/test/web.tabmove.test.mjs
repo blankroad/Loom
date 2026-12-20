@@ -625,3 +625,307 @@ test('tabs with one label are told apart where a pane is moved', async t => {
   h.item('move').press();
   assert.deepEqual(h.labels(h.menus()[0].querySelectorAll('.menu')[1]), ['Move to Bench (t1)', 'Move to Bench (t2)', 'Move to a new tab']);
 });
+
+// ---- renaming and reordering tabs (TAB2: U-H, U-I, R4–R7, R9) ----
+
+/** main [3], t1 lab [5], t2 Bench [6], t3 Rig [7]. */
+const four = t => windowHarness(t, [mine(3), agentPane(5), mine(6), mine(7)], { setup: h => {
+  h.tabs.add('Bench'); h.tabs.move(6, { tab: 't2' }); h.tabs.add('Rig'); h.tabs.move(7, { tab: 't3' });
+} });
+const editor = h => h.doc.querySelector('#tabs').querySelector('.tab-edit');
+/** The strip as drawn: tab keys, 'edit' for the name field. */
+const strip = h => h.doc.querySelector('#tabs').children.map(node => (node.classList.contains('tab-edit') ? 'edit' : h.ws.tabs.find(tab => tab.button === node)?.key));
+const order = h => h.ws.tabs.map(tab => tab.key);
+
+test('Rename tab says why main keeps its name; Move tab left and right say where a tab cannot go', () => {
+  const items = edit => M.tabMenu(0, false, null, edit).filter(item => /Tab$|TabLeft$|TabRight$/.test(item.id ?? ''));
+  const state = edit => items(edit).map(item => [item.id, item.label, item.reason ?? null]);
+  assert.deepEqual(state({}), [['renameTab', 'Rename tab', null], ['moveTabLeft', 'Move tab left', null], ['moveTabRight', 'Move tab right', null]]);
+  assert.equal(items({})[0].hint, 'F2');
+  assert.deepEqual(state({ main: true }).map(([, , why]) => why), ['The main tab keeps its name', 'The main tab stays first', 'The main tab stays first']);
+  assert.deepEqual(state({ first: true, last: true }).map(([, , why]) => why), [null, 'Main stays first', 'It is the last tab']);
+  assert.deepEqual(state({ draft: true }).map(([, , why]) => why), Array(3).fill('Open or move a pane here first'));
+  assert.ok(items({ main: true }).every(item => item.disabled));
+  assert.deepEqual(M.tabMenu(0, false, { panes: 1, to: 'lab' }).map(item => item.id), ['closeFinished', undefined, 'deleteTab'], 'without the place, as before');
+});
+
+test('Rename tab: double-click, F2 or the menu edits the name in place; Enter renames it and the tab has the keyboard', async t => {
+  const ways = {
+    'double-click': h => button(h, 't2').fire('dblclick'),
+    F2: h => { button(h, 't2').focus(); h.key('F2'); },
+    menu: h => { button(h, 't2').rightClick(); choose(h, 'renameTab'); },
+    'Shift+F10': h => { button(h, 't2').focus(); h.key('F10', { shiftKey: true }); choose(h, 'renameTab'); },
+  };
+  for (const [name, go] of Object.entries(ways)) {
+    await t.test(name, async t => {
+      const h = await four(t);
+      const notes = h.notes().length;
+      go(h);
+      const input = editor(h);
+      assert.ok(input, 'a name field');
+      assert.equal(h.doc.activeElement, input);
+      assert.deepEqual([input.value, input.maxLength, input.getAttribute('aria-label')], ['Bench', 64, 'Rename tab Bench']);
+      assert.deepEqual(strip(h), ['main', 't1', 'edit', 't3'], 'in place of the tab');
+      input.value = '  Power   bench ';
+      h.key('Enter');
+      await settle();
+      assert.deepEqual(h.tabEdits, [['rename', 't2', 'Power bench']]);
+      assert.deepEqual([editor(h), strip(h)], [null, ['main', 't1', 't2', 't3']]);
+      assert.equal(h.ws.tabByKey('t2').parts.label.textContent, 'Power bench');
+      assert.equal(h.doc.activeElement, button(h, 't2'), 'the keyboard is back on the tab');
+      assert.equal(h.notes().length, notes, 'nothing to tell');
+      assert.deepEqual(wrote(h), [0, 0, 0, 0, 0]);
+    });
+  }
+});
+
+test('Rename tab: Esc, an empty name and the same name send nothing; leaving the field renames it and the keyboard stays where it went', async t => {
+  const h = await four(t);
+  for (const [value, key] of [['Other', 'Escape'], ['   ', 'Enter'], [' Bench ', 'Enter']]) {
+    button(h, 't2').fire('dblclick');
+    editor(h).value = value;
+    h.key(key);
+    assert.deepEqual([editor(h), h.doc.activeElement], [null, button(h, 't2')], value);
+  }
+  button(h, 't2').fire('dblclick');
+  editor(h).value = '';
+  h.doc.querySelector('#find').focus();
+  assert.equal(editor(h), null);
+  button(h, 't2').fire('dblclick');
+  editor(h).value = 'Rig 2';
+  h.doc.querySelector('#find').focus();
+  await settle();
+  assert.deepEqual(h.tabEdits, [['rename', 't2', 'Rig 2']]);
+  assert.deepEqual([editor(h), h.doc.activeElement], [null, h.doc.querySelector('#find')]);
+  assert.equal(h.ws.tabByKey('t2').label, 'Rig 2');
+});
+
+test('Rename tab: keys typed in the field reach no pane, tab or shortcut; main and a draft have none', async t => {
+  const h = await four(t);
+  h.ws.focus(3, { content: true });
+  button(h, 't2').fire('dblclick');
+  const input = editor(h);
+  for (const [key, init] of [['k'], [' '], ['ArrowLeft'], ['ArrowRight'], ['Home'], ['End'], ['F2'], ['X', { ctrlKey: true, shiftKey: true }], ['}', { ctrlKey: true, shiftKey: true }]]) {
+    h.key(key, init);
+  }
+  await h.tick();
+  assert.deepEqual([h.inputs.length, h.controls.length, h.ws.activeKey, h.doc.activeElement, h.menus().length], [0, 0, 'main', input, 0]);
+  h.key('Escape');
+  for (const go of [() => button(h, 'main').fire('dblclick'), () => { button(h, 'main').focus(); h.key('F2'); }]) {
+    go();
+    assert.equal(editor(h), null, 'main keeps its name');
+  }
+  button(h, 'main').rightClick();
+  assert.ok(h.off('renameTab') && h.off('moveTabLeft') && h.off('moveTabRight'));
+  h.key('Escape');
+  h.doc.querySelector('#new-tab').click();
+  Object.assign(h.doc.querySelector('#new-tab-name'), { value: 'draft' });
+  h.key('Enter');
+  h.ws.tab.button.fire('dblclick');
+  assert.equal(editor(h), null, 'a draft has no name on the server yet');
+  assert.deepEqual(h.tabEdits, []);
+});
+
+test('R5 a change from elsewhere while a name is typed keeps the field, its text and caret; a tab that goes takes it, and nothing is sent', async t => {
+  const h = await four(t);
+  button(h, 't2').fire('dblclick');
+  const input = editor(h);
+  Object.assign(input, { value: 'Power', selectionStart: 3, selectionEnd: 3 });
+  await remote(h, tabs => { tabs.rename('t2', 'Bench B', 'builder'); tabs.rename('t1', 'lab 2', 'builder'); tabs.order('t2', 't1', 'builder'); tabs.add('Extra'); });
+  assert.deepEqual(strip(h), ['main', 'edit', 't1', 't3', 't4']);
+  assert.deepEqual([editor(h), h.doc.activeElement, input.value, input.selectionStart], [input, input, 'Power', 3]);
+  assert.equal(h.ws.tabByKey('t1').parts.label.textContent, 'lab 2');
+  h.key('Enter');
+  await settle();
+  assert.deepEqual(h.tabEdits, [['rename', 't2', 'Power']]);
+  assert.equal(h.ws.tabByKey('t2').label, 'Power');
+
+  button(h, 't3').fire('dblclick');
+  editor(h).value = 'gone';
+  await remote(h, tabs => tabs.remove('t3', 'builder'));
+  assert.deepEqual([editor(h), h.ws.tabByKey('t3')], [null, null]);
+  assert.equal(h.doc.activeElement, h.ws.tab.page, 'the keyboard goes to no pane');
+  await settle();
+  assert.equal(h.tabEdits.length, 1, 'nothing more was sent');
+});
+
+test('R4 a name or an order from elsewhere is shown in the strip, the tooltip, the pane list, the finder and the menus; nothing is told', async t => {
+  const h = await four(t);
+  const notes = h.notes().length;
+  await remote(h, tabs => { tabs.rename('t2', 'Power bench', 'builder'); tabs.order('t3', 't1', 'builder'); });
+  assert.deepEqual(order(h), ['main', 't3', 't1', 't2']);
+  assert.deepEqual(strip(h), order(h));
+  assert.equal(h.ws.tabByKey('t2').parts.label.textContent, 'Power bench');
+  assert.match(button(h, 't2').title, /^Power bench: 1 pane/);
+  assert.match(h.doc.querySelector('#side-tree').querySelectorAll('.side-row').find(node => node.dataset.pane === '6').textContent, /Power bench/);
+  h.pane(3).titleEl.rightClick();
+  h.item('move').press();
+  assert.deepEqual(h.labels(h.menus()[0].querySelectorAll('.menu')[1]), ['Move to Rig', 'Move to lab', 'Move to Power bench', 'Move to a new tab']);
+  h.key('Escape');
+  h.key('Escape');
+  h.ws.openFinder();
+  assert.equal(h.ws.finder.shown.find(row => row.id === 6).tabLabel, 'Power bench');
+  assert.equal(h.notes().length, notes);
+});
+
+test('Move tab left and right from the tab\'s menu, by keys; the tab keeps the keyboard', async t => {
+  const h = await four(t);
+  const menu = key => { button(h, key).focus(); h.key('ContextMenu'); };
+  menu('t2');
+  assert.deepEqual(h.labels().slice(0, 3), ['Rename tab', 'Move tab left', 'Move tab right']);
+  choose(h, 'moveTabLeft');
+  await settle();
+  assert.deepEqual([h.tabEdits.at(-1), order(h), strip(h), h.doc.activeElement], [['order', 't2', 't1'], ['main', 't2', 't1', 't3'], ['main', 't2', 't1', 't3'], button(h, 't2')]);
+  menu('t2');
+  assert.ok(h.off('moveTabLeft'), 'main stays first');
+  choose(h, 'moveTabRight');
+  await settle();
+  assert.deepEqual([h.tabEdits.at(-1), order(h)], [['order', 't2', 't3'], ['main', 't1', 't2', 't3']]);
+  menu('t3');
+  assert.ok(h.off('moveTabRight'), 'the last tab');
+  h.key('Escape');
+  menu('t2');
+  choose(h, 'moveTabRight');
+  await settle();
+  assert.deepEqual([h.tabEdits.at(-1), order(h), h.doc.activeElement], [['order', 't2', null], ['main', 't1', 't3', 't2'], button(h, 't2')]);
+  assert.equal(h.tabEdits.length, 3);
+  assert.deepEqual(wrote(h), [0, 0, 0, 0, 0]);
+});
+
+const tabMarks = h => h.doc.querySelectorAll('[data-tab-drop]').length + h.doc.querySelectorAll('[data-dragging]').length;
+/** Lay the tab buttons out 100 px apart, 80 px wide. */
+const lay = h => h.ws.tabs.forEach((tab, at) => { tab.button.rect = { left: 100 * at, top: 0, width: 80, height: 22 }; });
+const half = (h, key, after) => ({ node: button(h, key), x: h.ws.tabs.findIndex(tab => tab.key === key) * 100 + (after ? 60 : 20) });
+function tabDrag(h, key, { node, x = 0 }) {
+  const start = payload();
+  button(h, key).fire('dragstart', start);
+  const over = node.fire('dragover', { ...payload(), clientX: x });
+  return { start, over, mark: node.dataset.tabDrop, drop: () => { node.fire('drop', { ...payload(), clientX: x }); h.ws.tabByKey(key)?.button.fire('dragend', payload()); } };
+}
+
+test('R7 a tab dragged onto the left or right half of another goes before or after it, onto + or the space beside it to the end; one request by ID', async t => {
+  const h = await four(t);
+  lay(h);
+  const first = tabDrag(h, 't3', half(h, 't1', false));
+  assert.deepEqual([first.start.dataTransfer.data, first.start.dataTransfer.effectAllowed], [{ 'text/x-loom-tab': 't3' }, 'move']);
+  assert.deepEqual([first.over.defaultPrevented, first.mark], [true, 'before']);
+  first.drop();
+  await settle();
+  assert.deepEqual([h.tabEdits, order(h), strip(h), tabMarks(h)], [[['order', 't3', 't1']], ['main', 't3', 't1', 't2'], ['main', 't3', 't1', 't2'], 0]);
+  lay(h);
+  const right = tabDrag(h, 't2', half(h, 't3', true));
+  assert.equal(right.mark, 'after');
+  right.drop();
+  await settle();
+  assert.deepEqual([h.tabEdits.at(-1), order(h)], [['order', 't2', 't1'], ['main', 't3', 't2', 't1']]);
+  for (const [where, key, now] of [['#new-tab', 't3', ['main', 't2', 't1', 't3']], ['#grow', 't2', ['main', 't1', 't3', 't2']]]) {
+    const end = tabDrag(h, key, { node: h.doc.querySelector(where) });
+    assert.ok(end.over.defaultPrevented, where);
+    assert.equal(h.doc.querySelector(where).dataset.tabDrop, 'end');
+    end.drop();
+    await settle();
+    assert.equal(tabMarks(h), 0);
+    assert.deepEqual([h.tabEdits.at(-1), order(h)], [['order', key, null], now], where);
+  }
+  lay(h);
+  const afterMain = tabDrag(h, 't3', half(h, 'main', true));
+  assert.equal(afterMain.mark, 'after');
+  afterMain.drop();
+  await settle();
+  assert.deepEqual([h.tabEdits.at(-1), order(h)], [['order', 't3', 't1'], ['main', 't3', 't1', 't2']]);
+  assert.equal(h.tabEdits.length, 5);
+  assert.deepEqual(wrote(h), [0, 0, 0, 0, 0], 'no pane moved');
+});
+
+test('R7 main, its left half, a tab\'s own place, a pane, Esc and another kind of drag move no tab and leave no mark', async t => {
+  const h = await four(t);
+  lay(h);
+  assert.equal(button(h, 'main').draggable, false);
+  assert.ok(['t1', 't2', 't3'].every(key => button(h, key).draggable === true));
+  const fromMain = payload();
+  button(h, 'main').fire('dragstart', fromMain);
+  assert.deepEqual(fromMain.dataTransfer.data, {});
+  assert.equal(button(h, 't1').fire('dragover', { ...payload(), clientX: 120 }).defaultPrevented, false, 'main is not dragged');
+  button(h, 'main').fire('dragend', payload());
+  for (const [key, place] of [['t2', half(h, 'main', false)], ['t2', half(h, 't2', false)], ['t2', half(h, 't2', true)], ['t2', half(h, 't1', true)],
+    ['t2', half(h, 't3', false)], ['t1', half(h, 'main', true)], ['t3', { node: h.doc.querySelector('#new-tab') }], ['t3', { node: h.doc.querySelector('#grow') }],
+    ['t2', { node: h.pane(3).node, x: 300 }], ['t2', { node: h.doc.querySelector('#tabs'), x: 390 }]]) {
+    const attempt = tabDrag(h, key, place);
+    assert.deepEqual([attempt.over.defaultPrevented, attempt.mark, tabMarks(h)], [false, undefined, 1], key + ' over ' + (place.node.id || place.node.className) + ' at ' + place.x);
+    attempt.drop();
+    assert.equal(tabMarks(h), 0);
+  }
+  const cancelled = tabDrag(h, 't3', half(h, 't1', false));
+  assert.equal(cancelled.mark, 'before');
+  button(h, 't3').fire('dragend', payload()); // Escape, or dropped outside the window
+  assert.equal(tabMarks(h), 0);
+  button(h, 't1').fire('drop', { ...payload(), clientX: 120 });
+  // A pane dragged onto a tab is still a move of the pane, not of the tab.
+  const pane = drag(h, 3, button(h, 't2'));
+  assert.deepEqual([pane.marked, button(h, 't2').dataset.tabDrop], [true, undefined]);
+  pane.drop();
+  await settle();
+  assert.deepEqual([h.moves, h.tabEdits], [[[3, { tab: 't2' }]], []]);
+});
+
+test('R5 R7 a tab dropped after a change from elsewhere goes by the ID it was dropped on', async t => {
+  const h = await four(t);
+  lay(h);
+  const late = tabDrag(h, 't3', half(h, 't2', false));
+  await remote(h, tabs => tabs.order('t1', null, 'builder'));
+  assert.deepEqual(order(h), ['main', 't2', 't3', 't1']);
+  late.drop();
+  await settle();
+  assert.deepEqual(h.tabEdits, [['order', 't3', 't2']]);
+  assert.deepEqual(order(h), ['main', 't3', 't2', 't1']);
+  const gone = tabDrag(h, 't1', half(h, 't2', false));
+  await remote(h, tabs => tabs.remove('t1', 'builder'));
+  assert.equal(tabMarks(h), 0, 'the drag of a tab that went is over');
+  gone.drop();
+  await settle();
+  assert.deepEqual([h.tabEdits.length, tabMarks(h)], [1, 0], 'a tab that is gone is not sent');
+});
+
+test('R9 the strip scrolls sideways: by the wheel, near its ends while something is dragged, and to the tab chosen, made or renamed', async t => {
+  const h = await four(t);
+  const bar = h.doc.querySelector('#tabs');
+  Object.assign(bar, { rect: { left: 200, top: 0, width: 300, height: 26 }, scrollLeft: 100, scrollWidth: 1200, clientWidth: 300 });
+  const wheel = bar.fire('wheel', { deltaY: 60, deltaX: 0 });
+  assert.deepEqual([bar.scrollLeft, wheel.defaultPrevented], [160, true]);
+  assert.equal(bar.fire('wheel', { deltaY: 0, deltaX: 30 }).defaultPrevented, false, 'a sideways wheel scrolls by itself');
+  bar.scrollLeft = 100;
+  const over = (x, node = button(h, 't1')) => node.fire('dragover', { ...payload(), clientX: x });
+  over(495);
+  assert.equal(bar.scrollLeft, 100, 'nothing of ours is dragged');
+  h.pane(3).grip.fire('dragstart', payload());
+  over(495);
+  assert.ok(bar.scrollLeft > 100, 'near the right end');
+  const right = bar.scrollLeft;
+  over(350);
+  assert.equal(bar.scrollLeft, right, 'not in the middle');
+  over(205, bar);
+  assert.ok(bar.scrollLeft < right, 'near the left end');
+  h.pane(3).grip.fire('dragend', payload());
+  button(h, 't1').fire('dragstart', payload());
+  const left = bar.scrollLeft;
+  over(495);
+  assert.ok(bar.scrollLeft > left, 'a tab dragged too');
+  button(h, 't1').fire('dragend', payload());
+  Object.assign(bar, { scrollWidth: 300 });
+  assert.equal(bar.fire('wheel', { deltaY: 60, deltaX: 0 }).defaultPrevented, false, 'nothing to scroll');
+
+  const seen = [];
+  for (const tab of h.ws.tabs) tab.button.scrollIntoView = options => seen.push([tab.key, options]);
+  h.ws.activate('t2');
+  assert.deepEqual(seen, [['t2', { inline: 'nearest', block: 'nearest' }]]);
+  await h.relist();
+  assert.equal(seen.length, 1, 'a listing that changes nothing scrolls nothing');
+  button(h, 't2').fire('dblclick');
+  editor(h).value = 'A much longer name';
+  h.key('Enter');
+  await settle();
+  assert.deepEqual(seen.at(-1), ['t2', { inline: 'nearest', block: 'nearest' }]);
+  const count = seen.length;
+  await remote(h, tabs => tabs.order('t2', 't1', 'builder'));
+  assert.equal(seen.length, count + 1, 'the tab on screen moved');
+});

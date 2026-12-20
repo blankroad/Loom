@@ -5,7 +5,9 @@
 // window and for agents; this window has the active tab, each tab's splits and the focused pane
 // (arrange). Every tab keeps its own page in the DOM; inactive pages are only hidden, so terminals
 // keep their sessions, output polling and scrollback. When someone else moves the pane the user
-// types in, the keyboard goes to the page itself, where keys reach no pane.
+// types in, the keyboard goes to the page itself, where keys reach no pane. The user renames a tab
+// in place (double-click, F2, its menu) and reorders tabs by dragging one or from its menu; main
+// keeps its name and stays first. Only the strip scrolls sideways when the tabs do not fit (R9).
 //
 // Names: every view of a pane (header, menus, notices, pane list, finder, tab tooltip) shows
 // T.displayName: the user's or agent's name, else the purpose, the title, the kind. The pane
@@ -91,6 +93,9 @@ export class Workspace {
     this.layout = null; // the newest layout the server sent: { instance, revision, tabs, lastChange }
     this.placing = []; // pane IDs whose place this window is changing now, one entry per request
     this.dragging = null; // { id, run } of the pane being dragged by its grip
+    this.tabDragging = null; // { key, instance } of the tab being dragged
+    this.editing = null; // { tab, input }: the tab whose name is being typed in place of its button
+    this.revealed = null; // the tab on screen as the strip last scrolled to it (revealActive)
     this.outdated = false; // the server is older than this page: nothing is shown or sent
     this.listed = false;
     this.autoOpened = false;
@@ -157,6 +162,7 @@ export class Workspace {
     const at = this.tabs.indexOf(tab);
     if (tab.key === T.MAIN || at < 0) return;
     this.tabs.splice(at, 1);
+    if (this.editing?.tab === tab) this.dropEditor();
     tab.page.remove();
     tab.button?.remove();
     if (this.menuOwner?.tab === tab) this.closeMenu('gone');
@@ -287,11 +293,97 @@ export class Workspace {
     }
   }
 
+  // ---- naming and ordering tabs (src/tabs.mjs rename, order) ----
+
+  /**
+   * Type a tab's name in place of its button (double-click, F2, its menu). Enter or leaving the
+   * field renames it, Esc or an empty name leaves it as it is. Main keeps its name, and a draft has
+   * none on the server yet. Lists meanwhile keep the field, its text and caret (renderTabs).
+   */
+  startRename(tab) {
+    if (!tab?.button || tab.key === T.MAIN || tab.draft || !this.layout || this.outdated || !this.tabs.includes(tab)) return false;
+    if (this.editing) this.endRename(this.editing, false, false);
+    this.closeMenu();
+    const label = T.tabLabel(tab);
+    const input = el('input', { className: 'tab-edit', value: label, maxLength: 64, autocomplete: 'off', spellcheck: false });
+    input.setAttribute('aria-label', `Rename tab ${label}`);
+    const editing = { tab, input };
+    this.editing = editing;
+    // Its keys are its own: no pane, tab key or menu gesture of the strip hears them.
+    input.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'Enter' || event.key === 'Escape') {
+        event.preventDefault();
+        this.endRename(editing, event.key === 'Enter', true);
+      }
+    });
+    input.addEventListener('blur', () => this.endRename(editing, true, false));
+    this.renderTabs();
+    input.focus();
+    input.select();
+    return true;
+  }
+
+  /** Close the name field; `save` renames the tab if the name is new and not empty; `back` gives the keyboard to the tab. */
+  endRename(editing, save, back) {
+    if (this.editing !== editing) return;
+    const { tab, input } = editing;
+    const name = save ? T.normalizeGroup(input.value) : null;
+    this.dropEditor();
+    const there = this.tabs.includes(tab);
+    if (back && there) tab.button?.focus();
+    if (name && there && name !== tab.label) this.renameTab(tab, name);
+  }
+
+  /** Take the name field away, sending nothing: its tab is drawn again in its place. */
+  dropEditor() {
+    const { input } = this.editing ?? {};
+    this.editing = null;
+    if (!input) return;
+    this.renderTabs();
+    input.remove();
+  }
+
+  async renameTab(tab, name) {
+    const label = T.tabLabel(tab);
+    try {
+      const { layout } = await this.api.renameTab(tab.key, { instance: this.layout.instance, name });
+      this.takeLayout(layout);
+    } catch (error) {
+      this.placeFailed(`Tab ${label} was not renamed`, error);
+    }
+  }
+
+  /** Put tab `key` before tab `before`, or last (null): by ID, whatever changed since it was decided. */
+  async orderTab(key, before) {
+    const label = T.tabLabel(this.tabByKey(key) ?? { label: key });
+    try {
+      const { layout } = await this.api.orderTab(key, { instance: this.layout.instance, before });
+      this.takeLayout(layout);
+    } catch (error) {
+      this.placeFailed(`Tab ${label} was not moved`, error);
+    }
+  }
+
+  /** Where a tab is in the server's order: { main, draft, first, last } (lib/menus.js tabMenu). */
+  tabPlace(tab) {
+    const order = this.layout?.tabs.map(each => each.id) ?? [];
+    const at = tab.draft ? -1 : order.indexOf(tab.key);
+    return { main: tab.key === T.MAIN, draft: at < 0, first: at === 1, last: at === order.length - 1, at, order };
+  }
+
+  /** Move a tab one place left (-1) or right (1) of where it is now, as the server has it. */
+  moveTabBy(tab, step) {
+    const { main, draft, at, order } = this.tabPlace(tab);
+    if (main || draft || (step < 0 && at <= 1) || (step > 0 && at >= order.length - 1)) return;
+    this.orderTab(tab.key, step < 0 ? order[at - 1] : order[at + 2] ?? null);
+  }
+
   placeFailed(what, error) {
     if (error?.status === 401) { this.authFailed(); return; }
     const why = {
       tab_gone: 'that tab is gone', stale_layout: 'its panes or its neighbour changed meanwhile; open its menu again',
-      run_changed: 'it was restarted', instance_changed: 'Loom was restarted',
+      run_changed: 'it was restarted', instance_changed: 'Loom was restarted', main_tab: 'the main tab keeps its name and stays first',
     }[error?.reason] ?? error?.message;
     this.notify(`${what}: ${why}.`, 'warn');
     this.refresh();
@@ -360,6 +452,9 @@ export class Workspace {
     });
     const drafts = this.tabs.filter(tab => tab.draft);
     const gone = this.tabs.filter(tab => !tabs.includes(tab) && !tab.draft);
+    // A name being typed for a tab that is gone goes with it, unsent.
+    const unnamed = gone.includes(this.editing?.tab) ? this.editing.input : null;
+    if (unnamed) this.editing = null;
     this.tabs = tabs;
     for (const draft of drafts) this.tabs.splice(T.insertAt(this.tabs, draft.group), 0, draft);
 
@@ -397,7 +492,7 @@ export class Workspace {
     for (const id of shown) if (!seen.includes(id)) { this.views.get(id).scheduleFit(); this.views.get(id).wake(); }
 
     // The keyboard.
-    const lost = node => gone.some(tab => tab.page === node || tab.button?.contains(node));
+    const lost = node => node === unnamed || gone.some(tab => tab.page === node || tab.button?.contains(node));
     const menuGone = gone.includes(this.menuOwner?.tab);
     if (menuGone) this.closeMenu();
     if (typed && shown.has(typed.id)) {
@@ -412,7 +507,8 @@ export class Workspace {
       tab.page.remove();
       tab.button?.remove();
     }
-    if (this.dragging && !this.dragged()) this.endDrag();
+    unnamed?.remove();
+    if ((this.dragging && !this.dragged()) || (this.tabDragging && !tabs.some(tab => tab.key === this.tabDragging.key))) this.endDrag();
     this.refreshPeers();
     this.renderTabs();
     this.persist();
@@ -719,6 +815,7 @@ export class Workspace {
   startOver() {
     this.closeMenu();
     this.endDrag();
+    this.dropEditor();
     for (const view of this.views.values()) view.dispose();
     for (const tab of this.tabs) {
       tab.page.remove();
@@ -1309,12 +1406,21 @@ export class Workspace {
   /** Tab strip: label, pane count, agents holding input and agents watching, per tab. */
   renderTabs() {
     const focusedTab = document.activeElement?.closest?.('#tabs .tab');
-    const buttons = this.tabs.map(tab => this.renderTab(tab));
+    // A tab whose name is being typed shows the field in place of its button.
+    const field = this.editing?.input;
+    const nodes = this.tabs.map(tab => { const button = this.renderTab(tab); return tab === this.editing?.tab ? field : button; });
     const current = [...this.tabBar.children];
-    if (current.length !== buttons.length || current.some((node, i) => node !== buttons[i])) {
-      this.tabBar.replaceChildren(...buttons);
+    if (current.length !== nodes.length || current.some((node, i) => node !== nodes[i])) {
+      if (field?.parentNode === this.tabBar) {
+        // The others go around the field, which stays put: it keeps its text, caret and the keyboard (R5).
+        const at = nodes.indexOf(field);
+        for (const node of nodes.slice(0, at)) this.tabBar.insertBefore(node, field);
+        for (const node of nodes.slice(at + 1)) this.tabBar.append(node);
+        for (const node of current) if (!nodes.includes(node)) node.remove();
+      } else this.tabBar.replaceChildren(...nodes);
       if (focusedTab?.isConnected && document.activeElement !== focusedTab) focusedTab.focus();
     }
+    this.revealActive();
     // Every change that redraws the tabs (listing, tab switch, placement, names, input, badges)
     // also reaches the pane list and the finder; they skip the work when nothing they show changed.
     this.renderSidebar();
@@ -1337,10 +1443,15 @@ export class Workspace {
       };
       button.append(tab.parts.label, tab.parts.count, tab.parts.owner, tab.parts.watch, tab.parts.show);
       button.addEventListener('click', () => this.activate(tab.key, { content: true }));
+      button.addEventListener('dblclick', () => this.startRename(tab));
+      button.addEventListener('dragstart', event => this.startTabDrag(tab, event));
+      // A dragged tab first: its drop ends the drag a pane's would end too.
+      this.tabDropPlace(button, () => tab.key);
       this.dropPlace(button, () => tab.key);
       tab.button = button;
     }
     const active = tab.key === this.activeKey;
+    tab.button.draggable = tab.key !== T.MAIN && !tab.draft;
     const label = T.tabLabel(tab);
     const summary = T.summarize(this.members(tab).map(view => view.info));
     const { button, parts } = tab;
@@ -1366,9 +1477,22 @@ export class Workspace {
     details.push(...SH.tabNotes(members));
     if (summary.watchers.length) details.push(`watched by ${summary.watchers.join(', ')}`);
     if (asked) details.push(`${asked} show request${asked === 1 ? '' : 's'} from agents`);
-    button.title = details.join(' · ') + '\nRight-click for tab actions';
+    button.title = details.join(' · ') + (tab.key === T.MAIN || tab.draft ? '' : '\nDouble-click or F2 to rename; drag to reorder') + '\nRight-click for tab actions';
     button.setAttribute('aria-label', details.join(', '));
     return button;
+  }
+
+  /**
+   * Keep the tab on screen in view when the strip scrolls (U-J): once it is chosen, moves, is
+   * renamed or tabs come or go, and with `force` (the window resized), not on every listing.
+   */
+  revealActive(force = false) {
+    const tab = this.tab;
+    if (!tab?.button?.isConnected) return;
+    const mark = [tab.key, this.tabs.indexOf(tab), tab.label, this.tabs.length].join('\n');
+    if (!force && mark === this.revealed) return;
+    this.revealed = mark;
+    tab.button.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }
 
   // ---- context menus (lib/menu.js, lib/menus.js) ----
@@ -1466,10 +1590,12 @@ export class Workspace {
     const shown = this.deletion(tab);
     return this.showMenu({ tab }, {
       label: `Tab ${T.tabLabel(tab)} actions`, at, anchor: tab.button, opener: () => tab.button, restoreFocus: back,
-      items: M.tabMenu(views.length, closing, shown.to ? { panes: shown.panes.length, to: shown.label } : { main: tab.key === T.MAIN, panes: 0 }),
+      items: M.tabMenu(views.length, closing, shown.to ? { panes: shown.panes.length, to: shown.label } : { main: tab.key === T.MAIN, panes: 0 }, this.tabPlace(tab)),
       onSelect: ({ id }) => {
         back();
         if (id === 'deleteTab') this.deleteTab(tab, shown);
+        else if (id === 'renameTab') this.startRename(tab);
+        else if (id === 'moveTabLeft' || id === 'moveTabRight') this.moveTabBy(tab, id === 'moveTabLeft' ? -1 : 1);
         else this.closeFinished(tab);
       },
     });
@@ -1793,12 +1919,21 @@ export class Workspace {
     ])));
   }
 
-  /** Tab strip keys (arrows, Home/End move between tabs; Enter enters the pane) and naming a new tab. */
+  /**
+   * Tab strip keys (arrows, Home/End move between tabs; Enter enters the pane; F2 renames), naming
+   * a new tab, and the strip's own sideways scrolling (U-J): a vertical wheel turns into it, and a
+   * pane or tab dragged near either end scrolls it.
+   */
   bindTabs() {
     this.tabBar.addEventListener('keydown', event => {
       const at = this.tabs.findIndex(tab => tab.button === event.target);
       if (at < 0) return;
       let next = null;
+      if (event.key === 'F2' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        event.preventDefault();
+        this.startRename(this.tabs[at]);
+        return;
+      }
       if (event.key === 'ArrowRight') next = (at + 1) % this.tabs.length;
       else if (event.key === 'ArrowLeft') next = (at - 1 + this.tabs.length) % this.tabs.length;
       else if (event.key === 'Home') next = 0;
@@ -1813,6 +1948,22 @@ export class Workspace {
       this.activate(tab.key, { content: false });
       tab.button?.focus();
     });
+    const bar = this.tabBar;
+    const scrolls = () => bar.scrollWidth > bar.clientWidth;
+    bar.addEventListener('wheel', event => {
+      if (!scrolls() || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      event.preventDefault();
+      bar.scrollLeft += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+    }, { passive: false });
+    // Captured: a tab or + under the pointer takes the drag event for itself.
+    bar.addEventListener('dragover', event => {
+      if ((this.dragged() == null && !this.tabDragging) || !scrolls()) return;
+      const r = bar.getBoundingClientRect();
+      const edge = Math.min(40, r.width / 4);
+      if (event.clientX < r.left + edge) bar.scrollLeft -= 12;
+      else if (event.clientX > r.right - edge) bar.scrollLeft += 12;
+    }, true);
+    window.addEventListener('resize', () => this.revealActive(true));
     const add = $('#new-tab');
     const name = $('#new-tab-name');
     const finish = commit => {
@@ -1846,6 +1997,8 @@ export class Workspace {
     window.addEventListener('keydown', event => {
       const action = shortcut(event);
       if (!action) return;
+      // A tab name being typed keeps its keys: no workspace command acts on a pane meanwhile.
+      if (this.editing && event.target === this.editing.input) return;
       // An open menu has the keyboard: no workspace command runs behind it, nor the browser's for the same keys.
       if (this.menu) { event.preventDefault(); event.stopPropagation(); return; }
       // While the finder is open its fields keep their keys; Ctrl+Shift+F returns to its search.
@@ -1946,6 +2099,54 @@ export class Workspace {
     });
   }
 
+  /** A tab's own drag (R7): not main, a draft or a tab whose name is being typed. It carries its own type, never a pane's. */
+  startTabDrag(tab, event) {
+    if (tab.key === T.MAIN || tab.draft || !this.layout || this.editing?.tab === tab || !this.tabs.includes(tab)) { event.preventDefault(); return; }
+    this.endDrag();
+    this.tabDragging = { key: tab.key, instance: this.layout.instance };
+    event.dataTransfer.setData('text/x-loom-tab', tab.key);
+    event.dataTransfer.effectAllowed = 'move';
+    tab.button.dataset.dragging = '';
+  }
+
+  /**
+   * A place a tab dragged in this window can be dropped: a tab (on its left half it goes before
+   * it, on its right half after it) or + and the space beside it (`key()` null: the end). Where it
+   * cannot go, or already is, the drop is not taken. What is sent is the tab it goes before, by ID,
+   * as the server has the tabs at the drop.
+   */
+  tabDropPlace(node, key) {
+    const where = event => {
+      const dragged = this.tabDragging;
+      if (!dragged || dragged.instance !== this.layout?.instance) return null;
+      const target = key();
+      const r = node.getBoundingClientRect();
+      const after = target === null || event.clientX >= r.left + r.width / 2;
+      const drop = T.tabDrop(this.layout.tabs.map(tab => tab.id), dragged.key, target, after);
+      return drop && !drop.same ? { before: drop.before, mark: target === null ? 'end' : after ? 'after' : 'before' } : null;
+    };
+    node.addEventListener('dragover', event => {
+      if (!this.tabDragging) return;
+      const drop = where(event);
+      if (!drop) { delete node.dataset.tabDrop; return; }
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = 'move';
+      node.dataset.tabDrop = drop.mark;
+    });
+    node.addEventListener('dragleave', event => { if (!node.contains(event.relatedTarget)) delete node.dataset.tabDrop; });
+    node.addEventListener('drop', event => {
+      const dragged = this.tabDragging;
+      if (!dragged) return;
+      const drop = where(event);
+      this.endDrag();
+      if (!drop) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.orderTab(dragged.key, drop.before);
+    });
+  }
+
   /** The pane being dragged, while it is still the run its grip was taken on; else null. */
   dragged() {
     return this.dragging && this.views.get(this.dragging.id)?.info.run === this.dragging.run ? this.dragging.id : null;
@@ -1953,8 +2154,10 @@ export class Workspace {
 
   endDrag() {
     this.dragging = null;
-    for (const node of document.querySelectorAll('[data-dragging]')) if (node.classList.contains('pane')) delete node.dataset.dragging;
+    this.tabDragging = null;
+    for (const node of document.querySelectorAll('[data-dragging]')) if (node.classList.contains('pane') || node.classList.contains('tab')) delete node.dataset.dragging;
     for (const node of document.querySelectorAll('#layout [data-drop], .topbar [data-drop]')) delete node.dataset.drop;
+    for (const node of document.querySelectorAll('.topbar [data-tab-drop]')) delete node.dataset.tabDrop;
   }
 
   /**
@@ -1986,9 +2189,11 @@ export class Workspace {
     // On the window: the pane may be in another tab by then. A drag's end that a removed grip never
     // sends is made up for by the next press.
     window.addEventListener('dragend', () => this.endDrag());
-    window.addEventListener('pointerdown', () => { if (this.dragging) this.endDrag(); }, true);
-    this.dropPlace($('#new-tab'), () => T.NEW);
-    this.dropPlace($('#grow'), () => T.NEW);
+    window.addEventListener('pointerdown', () => { if (this.dragging || this.tabDragging) this.endDrag(); }, true);
+    for (const end of ['#new-tab', '#grow']) {
+      this.tabDropPlace($(end), () => null);
+      this.dropPlace($(end), () => T.NEW);
+    }
     this.root.addEventListener('dragover', event => {
       const pane = event.target.closest?.('.pane');
       if (this.dragged() == null || !pane || Number(pane.dataset.pane) === this.dragging.id) { clear(); return; }

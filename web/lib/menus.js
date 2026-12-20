@@ -181,11 +181,19 @@ export const groupMenu = collapsed => [collapsed ? { id: 'expand', label: 'Expan
 /**
  * A workspace tab with `count` finished agent panes to close; `closing`: some more are being closed
  * now. `remove` says what deleting the tab does: { main } for the main tab, which stays, else
- * { panes, to }, how many panes go to the tab of which name.
+ * { panes, to }, how many panes go to the tab of which name. `place` ({ main, draft, first, last })
+ * adds Rename tab and Move tab left and right: main keeps its name and stays first, a draft has no
+ * name on the server yet, the first tab after main goes no further left and the last no further right.
  */
-export function tabMenu(count, closing = false, remove = null) {
+export function tabMenu(count, closing = false, remove = null, place = null) {
   const none = closing ? 'The finished agent panes in this tab are being closed' : 'No exited or failed agent panes in this tab';
-  return groups([unless(count ? null : none, {
+  const fixed = place?.draft ? 'Open or move a pane here first' : null;
+  const stays = place?.main ? 'The main tab stays first' : fixed;
+  return groups(place ? [
+    unless(place.main ? 'The main tab keeps its name' : fixed, { id: 'renameTab', label: 'Rename tab', hint: 'F2' }),
+    unless(stays ?? (place.first ? 'Main stays first' : null), { id: 'moveTabLeft', label: 'Move tab left' }),
+    unless(stays ?? (place.last ? 'It is the last tab' : null), { id: 'moveTabRight', label: 'Move tab right' }),
+  ] : [], [unless(count ? null : none, {
     id: 'closeFinished', label: `Close finished agent panes (${count})`,
     title: count ? 'Exited or failed panes that agents opened in this tab. Running panes and your panes stay.' : none,
   })], remove ? [unless(remove.main ? 'The main tab stays' : null, {

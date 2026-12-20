@@ -76,6 +76,12 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .tab { display: inline-flex; align-items: center; gap: 5px; height: 22px; max-width: 220px; padding: 0 7px; border-color: transparent; background: transparent; color: var(--muted); white-space: nowrap; flex: none; }
 .tab[data-active] { color: var(--text); background: var(--head); border-color: var(--line); box-shadow: inset 0 -2px 0 var(--human); }
 .tab[data-drop], .new-tab[data-drop] { border-color: var(--agent); background: #16263a; }
+/* a tab dragged to another place: a line where it would go */
+.tab[data-dragging] { opacity: .5; }
+.tab[data-tab-drop="before"] { box-shadow: inset 2px 0 0 var(--agent); }
+.tab[data-tab-drop="after"] { box-shadow: inset -2px 0 0 var(--agent); }
+.new-tab[data-tab-drop], .grow[data-tab-drop] { box-shadow: inset 2px 0 0 var(--agent); }
+.tab-edit { flex: none; width: 140px; height: 22px; padding: 0 6px; font-size: 12px; }
 .tlabel { overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
 .tcount { font: 10px var(--mono); color: var(--muted); }
 .towner { font-size: 10px; color: #0b0f14; background: var(--agent); padding: 0 4px; border-radius: 3px; overflow: hidden; text-overflow: ellipsis; max-width: 90px; }

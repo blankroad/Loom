@@ -29,7 +29,7 @@ test('a secondary click opens one menu per place, where the pointer is, and chan
     [() => body(h), 'Pane 3 terminal actions', 'copy'],
     [() => title(h), 'Pane 3 actions', 'rename'],
     [() => h.pane(4).endedText, 'Pane 4 ended actions', 'save'],
-    [() => tabButton(h, 'lab'), 'Tab lab actions', 'closeFinished'],
+    [() => tabButton(h, 'lab'), 'Tab lab actions', 'renameTab'],
     [() => rowNode(h, 5), 'Pane 5 actions', 'go'],
     [() => groupNode(h, 'k:shell').firstElementChild, 'Group Shell actions', 'collapse'],
   ];
@@ -635,8 +635,8 @@ test('tab menu: the count, its words, the confirmed list, and only finished agen
   const h = await windowHarness(t, [pane(), agentPane(5, { group: 'lab', status: 'exited', name: 'old' }), agentPane(6, { group: 'lab' }), pane({ id: 7, run: 'run-7', group: 'lab', status: 'exited' }), agentPane(8, { group: 'lab', status: 'error' })]);
   const main = tabButton(h, 'Main');
   main.rightClick();
-  assert.deepEqual(h.labels(), ['Close finished agent panes (0)', 'Delete tab']);
-  assert.equal(h.off('closeFinished') && h.off('deleteTab'), true);
+  assert.deepEqual(h.labels(), ['Rename tab', 'Move tab left', 'Move tab right', 'Close finished agent panes (0)', 'Delete tab']);
+  assert.equal(['renameTab', 'moveTabLeft', 'moveTabRight', 'closeFinished', 'deleteTab'].every(id => h.off(id)), true);
   assert.equal(h.item('closeFinished').title, 'No exited or failed agent panes in this tab');
   assert.match(h.item('deleteTab').textContent, /The main tab stays/);
   assert.equal(h.doc.activeElement, h.menu(), 'the menu itself has the focus');
@@ -644,7 +644,7 @@ test('tab menu: the count, its words, the confirmed list, and only finished agen
   assert.equal(h.doc.activeElement, main);
   const lab = tabButton(h, 'lab');
   lab.rightClick();
-  assert.deepEqual(h.labels(), ['Close finished agent panes (2)', 'Delete tab']);
+  assert.deepEqual(h.labels(), ['Rename tab', 'Move tab left', 'Move tab right', 'Close finished agent panes (2)', 'Delete tab']);
   assert.equal(h.ws.activeKey, 'main');
   h.confirm = false;
   choose(h, 'closeFinished');

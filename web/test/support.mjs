@@ -488,13 +488,29 @@ function fakeTabs(h, instance) {
       commit('delete', panes, id, to.id, by);
       return { to: to.id, moved: panes };
     },
+    /** Rename a tab; the same name changes nothing. */
+    rename(id, label, by) {
+      const tab = this.get(id);
+      if (tab.label === label) return;
+      tab.label = label;
+      commit('rename', [], null, id, by);
+    },
+    /** Put a tab before another (an ID) or last (null); where it is already changes nothing. */
+    order(id, before, by) {
+      const at = layout.tabs.findIndex(tab => tab.id === id);
+      if (before === id || before === (layout.tabs[at + 1]?.id ?? null)) return;
+      const [tab] = layout.tabs.splice(at, 1);
+      layout.tabs.splice(before === null ? layout.tabs.length : layout.tabs.findIndex(each => each.id === before), 0, tab);
+      commit('order', [], null, id, by);
+    },
   };
 }
 
 /**
  * The whole window: a real Workspace, started on `infos`, on a fake page. Control requests wait in
  * `controls`, input in `inputs`; `closes` (and what each expected, `expected`), `opens`, `moves`,
- * `removed` (tabs) and `renames` record the others. `relist` answers a listing; `confirm` is the
+ * `removed` (tabs), `renames` and `tabEdits` (['rename', ID, name] and ['order', ID, before]) record
+ * the others. `relist` answers a listing; `confirm` is the
  * answer to questions, all of them kept in `asked`. `clipboard` holds the text and what was
  * written; its reads can be held back. `h.tabs` are the server's tabs (fakeTabs): `setup` changes
  * them before the window starts, and `h.old` set there makes it a server without tabs. `restart` is
@@ -502,7 +518,7 @@ function fakeTabs(h, instance) {
  */
 export async function windowHarness(t, infos, { wide = true, instance = 'loom-1', setup = null, session = emptyStore(), local = emptyStore() } = {}) {
   const { doc, view: win } = fakePage();
-  const h = { doc, win, controls: [], inputs: [], closes: [], expected: [], opens: [], moves: [], removed: [], renames: [], asked: [], confirm: true, records: infos.map(info => ({ ...info })) };
+  const h = { doc, win, controls: [], inputs: [], closes: [], expected: [], opens: [], moves: [], removed: [], renames: [], tabEdits: [], asked: [], confirm: true, records: infos.map(info => ({ ...info })) };
   h.session = session;
   h.local = local;
   h.tabs = fakeTabs(h, instance);
@@ -558,6 +574,22 @@ export async function windowHarness(t, infos, { wide = true, instance = 'loom-1'
       const { panes } = h.tabs.get(id) ?? (() => { throw refusal(404, 'tab_gone'); })();
       if (String([...panes].sort()) !== String([...shown.panes].sort())) throw refusal(409, 'stale_layout');
       return { removed: id, ...h.tabs.remove(id), layout: h.tabs.copy() };
+    },
+    renameTab: async (id, { instance: given, name }) => {
+      h.tabEdits.push(['rename', id, name]);
+      sameInstance(given);
+      if (!h.tabs.get(id)) throw refusal(404, 'tab_gone');
+      if (id === 'main') throw refusal(409, 'main_tab');
+      h.tabs.rename(id, name);
+      return { tab: structuredClone(h.tabs.get(id)), layout: h.tabs.copy() };
+    },
+    orderTab: async (id, { instance: given, before }) => {
+      h.tabEdits.push(['order', id, before]);
+      sameInstance(given);
+      if (!h.tabs.get(id) || (before !== null && !h.tabs.get(before))) throw refusal(404, 'tab_gone');
+      if (id === 'main' || before === 'main') throw refusal(409, 'main_tab');
+      h.tabs.order(id, before);
+      return { tab: structuredClone(h.tabs.get(id)), layout: h.tabs.copy() };
     },
     output: () => new Promise(() => {}), doc: () => new Promise(() => {}), resize: async () => {},
     input: (id, data, generation, run) => new Promise((resolve, reject) => h.inputs.push({ id, data, generation, run, resolve, reject })),

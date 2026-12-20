@@ -116,6 +116,10 @@ export function createApi({ token, fetchImpl = globalThis.fetch.bind(globalThis)
     /** Delete a tab as it was shown: its panes (`panes`, IDs) go to tab `to`. { removed, to, moved, layout }. */
     removeTab: (id, { instance, to, panes }) => request('/tabs/' + encodeURIComponent(id) + '?'
       + new URLSearchParams({ instance, to, panes: panes.join(',') }), { method: 'DELETE' }),
+    /** Rename a tab other than main ({ instance, name }). { tab, layout }. */
+    renameTab: (id, { instance, name }) => request('/tabs/' + encodeURIComponent(id) + '/rename', { method: 'POST', body: { instance, name } }),
+    /** Put a tab other than main before tab `before`, or last (null). { tab, layout }. */
+    orderTab: (id, { instance, before }) => request('/tabs/' + encodeURIComponent(id) + '/order', { method: 'POST', body: { instance, before } }),
     /** The user's display name for one pane run; null or '' clears it (the purpose shows again). */
     rename: (id, run, name) => request(pane(id), { method: 'PATCH', body: { run, name } }).then(r => r.pane),
     output: (id, cursor, signal) => request(pane(id) + '/output?cursor=' + encodeURIComponent(String(cursor)), { signal }),
