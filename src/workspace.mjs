@@ -15,6 +15,12 @@
 // Input control (src/ownership.mjs has the rules): take and release, and force, share and guard.
 // Views add shared, sharedBy, sharedAt, shareEpoch, controlRevision, guarded, reclaimed and
 // inputEvents on every pane; on read-only panes they keep their initial values.
+//
+// Placement (src/tabs.mjs): which tab a pane is in, the same for every window and agent. The user
+// and any agent move any pane and make or delete any tab; that never touches a pane's session,
+// group, input or watches. Every such request names the server `instance` it was decided on. A move
+// applies whatever else changed as long as its target is there; deleting a tab also names where its
+// panes go and which they are, and is refused if that is no longer so.
 
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -22,6 +28,7 @@ import { join } from 'node:path';
 import { DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES, PURPOSE, PURPOSE_RULE } from './config.mjs';
 import { OutputBuffer } from './output.mjs';
 import { Ownership, permit } from './ownership.mjs';
+import { MAIN, MAX_EMPTY_TABS, Tabs } from './tabs.mjs';
 import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs';
 import { checkSerialDevice, openUart, validateUart } from './transports/uart.mjs';
 import { openCan, validateCan } from './transports/can.mjs';
@@ -104,6 +111,22 @@ export function normalizeGroup(value) {
   return text;
 }
 
+// A tab's name follows the group label rules and is never empty.
+function tabName(value) {
+  let name = null;
+  try { name = normalizeGroup(value); } catch (error) { throw refused(400, error.message.replace('group', 'A tab name'), 'invalid_name'); }
+  if (name === null) throw refused(400, 'Give the tab a name', 'invalid_name');
+  return name;
+}
+
+// A request object with only these fields, or 400.
+function only(value, fields, what) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw httpError(400, what + ' must be an object');
+  for (const field of Object.keys(value)) {
+    if (!fields.includes(field)) throw httpError(400, what + ' takes only ' + fields.join(', '));
+  }
+}
+
 export function httpError(status, message) {
   return Object.assign(new Error(message), { status });
 }
@@ -126,6 +149,7 @@ export class Workspace {
   #shown = new Map(); // agent ID -> time of its last show request
   #closing = new Map(); // pane ID -> its close, while its transport has not finished
   #revealSeq = 0;
+  #tabs = new Tabs();
   // Pane IDs are never reused within one server, so this instance prefix plus the ID names one
   // pane run: a restarted server that hands out the same number gets a different run.
   #instance = randomBytes(8).toString('hex');
@@ -162,6 +186,83 @@ export class Workspace {
     return [...this.#panes.values()].map(pane => this.view(pane));
   }
 
+  /** { instance, revision, tabs, lastChange }: the tabs as of this moment (src/tabs.mjs). */
+  layout() {
+    return { instance: this.#instance, ...this.#tabs.snapshot() };
+  }
+
+  // The server a placement request was decided on: 400 without one, 409 for another run of Loom.
+  #sameInstance(instance) {
+    if (typeof instance !== 'string' || !instance) throw httpError(400, 'instance must name the server instance (layout.instance from GET /api/panes)');
+    if (instance !== this.#instance) throw refused(409, 'Loom was restarted since this was decided; list the panes again', 'instance_changed');
+  }
+
+  #tab(id) {
+    if (typeof id !== 'string' || !id) throw httpError(400, 'tab must be a tab ID');
+    const tab = this.#tabs.get(id);
+    if (!tab) throw refused(404, 'No tab ' + quoted(id) + '; list the tabs again', 'tab_gone');
+    return tab;
+  }
+
+  /** A new empty tab ({ instance, name }). Returns its record. */
+  createTab(principal, request) {
+    only(request, ['instance', 'name'], 'A new tab');
+    const label = tabName(request.name);
+    this.#sameInstance(request.instance);
+    if (this.#tabs.empty >= MAX_EMPTY_TABS) {
+      throw refused(429, 'At most ' + MAX_EMPTY_TABS + ' empty tabs can wait; use or delete one first', 'tab_limit');
+    }
+    const id = this.#tabs.create(label, principal);
+    return this.layout().tabs.find(tab => tab.id === id);
+  }
+
+  /**
+   * Move a pane to another tab: { instance, run } and one of `tab` (its ID), `newTab` ({ name? };
+   * without a name it is called Tab N) or, from a window only, `draftGroup` (the first tab of that
+   * group, made if there is none). To the tab it is in changes nothing.
+   */
+  move(id, principal, request) {
+    only(request, ['instance', 'run', 'tab', 'newTab', 'draftGroup'], 'A move');
+    const targets = ['tab', 'newTab', 'draftGroup'].filter(field => request[field] !== undefined);
+    if (targets.length !== 1) throw httpError(400, 'A move takes exactly one of tab, newTab and draftGroup');
+    const [kind] = targets;
+    const to = {};
+    if (kind === 'newTab') {
+      only(request.newTab, ['name'], 'newTab');
+      to.label = request.newTab.name === undefined ? null : tabName(request.newTab.name);
+    } else if (kind === 'draftGroup') {
+      if (principal !== 'human') throw httpError(400, 'Only a window moves a pane to a drafted group tab');
+      to.group = normalizeGroup(request.draftGroup);
+      if (to.group === null) throw httpError(400, 'draftGroup must not be empty');
+    }
+    this.#sameInstance(request.instance);
+    const pane = this.#current(id, request.run);
+    if (kind === 'tab') to.tab = this.#tab(request.tab).id;
+    this.#tabs.move(pane.id, principal, to);
+    return pane;
+  }
+
+  /**
+   * Delete a tab. Its panes, ended ones too, go to the end of the tab on its left and stay as they
+   * are. `to` and `panes` (IDs) are what the caller was shown: 409 stale_layout if either is no
+   * longer right. Returns { removed, to, moved }.
+   */
+  removeTab(id, principal, { instance, to, panes }) {
+    this.#sameInstance(instance);
+    if (id === MAIN) throw refused(409, 'The main tab cannot be deleted', 'main_tab');
+    const tab = this.#tab(id);
+    if (typeof to !== 'string' || !to || !Array.isArray(panes) || !panes.every(Number.isSafeInteger)) {
+      throw httpError(400, 'to must be the tab the panes go to, panes their IDs');
+    }
+    const left = this.#tabs.leftOf(id).id;
+    const shown = new Set(panes);
+    if (to !== left || shown.size !== tab.panes.length || !tab.panes.every(pane => shown.has(pane))) {
+      throw refused(409, 'Tab ' + id + ' changed since this was decided (it now holds ' + (tab.panes.map(pane => '#' + pane).join(', ') || 'no panes')
+        + ', which would go to ' + left + '); nothing was changed', 'stale_layout');
+    }
+    return { removed: id, ...this.#tabs.remove(id, principal) };
+  }
+
   watchers(id) {
     return [...this.#watching].filter(([, ids]) => ids.has(id)).map(([agent]) => agent).sort();
   }
@@ -173,7 +274,7 @@ export class Workspace {
   view(pane) {
     const watchingAgents = this.watchers(pane.id);
     return {
-      id: pane.id, run: pane.run, kind: pane.kind, title: pane.title, group: pane.group,
+      id: pane.id, run: pane.run, kind: pane.kind, title: pane.title, group: pane.group, tab: this.#tabs.tabOf(pane.id)?.id ?? null,
       owner: pane.ownership.owner, ownerAgent: pane.ownership.ownerAgent,
       generation: pane.ownership.generation, dirty: pane.ownership.dirty, inputRevision: pane.ownership.inputRevision,
       ...pane.ownership.view(),
@@ -221,11 +322,20 @@ export class Workspace {
    * looked up (a reuse changes nothing), then the limits apply, and only a new pane checks
    * its device and starts its transport. All of it is synchronous, so two requests for one
    * key cannot both create a pane.
+   *
+   * `placement` ({ instance, tab }), from a window only, names the tab to open in; without it the
+   * group decides. If that tab is gone nothing is opened.
    */
-  acquire({ kind, target, baudRate, cols, rows, group, filter, display, decodeAs, name } = {}, createdBy) {
+  acquire({ kind, target, baudRate, cols, rows, group, filter, display, decodeAs, name, placement } = {}, createdBy) {
     if (!KINDS.includes(kind)) throw httpError(400, 'kind must be shell, ssh, uart, can, eth or doc');
     group = normalizeGroup(group);
     const agent = createdBy !== 'human';
+    if (placement !== undefined) {
+      if (agent) throw httpError(400, 'An agent\'s pane opens in the tab of its group; move it afterwards (loom move)');
+      only(placement, ['instance', 'tab'], 'placement');
+      this.#sameInstance(placement.instance);
+      this.#tab(placement.tab);
+    }
     const named = name !== undefined && name !== null;
     let purpose = null;
     let displayName = null;
@@ -346,6 +456,10 @@ export class Workspace {
     };
     this.#panes.set(pane.id, pane);
     if (key !== null) this.#keys.set(key, pane);
+    this.#tabs.join(pane.id, createdBy, {
+      to: placement?.tab, group, agent,
+      isLive: id => { const other = this.#panes.get(id); return other.createdBy !== 'human' && !ended(other); },
+    });
     const live = () => this.#panes.get(pane.id) === pane;
     const events = {
       onData: text => { if (live()) pane.output.append(text); },
@@ -684,8 +798,14 @@ export class Workspace {
   // other principal holds its input and it is not shared; the check and the close happen in one step. The pane leaves
   // the list, its key and every watch list at once; the returned promise resolves when its
   // transport has finished closing (a document pane: the read in progress let go of its file).
-  close(id, principal = 'human') {
-    const pane = this.get(id);
+  // `expected` ({ instance, run, tab }, each optional) is what the caller was shown: a pane that
+  // started again or moved meanwhile is not closed.
+  close(id, principal = 'human', { instance, run, tab } = {}) {
+    if (instance !== undefined) this.#sameInstance(instance);
+    const pane = run === undefined ? this.get(id) : this.#current(id, run);
+    if (tab !== undefined && this.#tabs.tabOf(id).id !== tab) {
+      throw refused(409, 'Pane ' + id + ' moved to another tab since this was decided; it was not closed', 'stale_layout');
+    }
     if (principal !== 'human') {
       if (pane.createdBy !== principal) throw httpError(403, 'An agent closes only panes it opened');
       const holder = pane.ownership.holder;
@@ -699,6 +819,7 @@ export class Workspace {
       }
     }
     this.#panes.delete(id);
+    this.#tabs.leave(id, principal);
     if (pane.key !== null && this.#keys.get(pane.key) === pane) this.#keys.delete(pane.key);
     for (const ids of this.#watching.values()) ids.delete(id);
     pane.output.wakeAll();
