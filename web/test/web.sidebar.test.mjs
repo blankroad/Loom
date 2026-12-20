@@ -248,7 +248,7 @@ test('fix 1.1: agents named "free" and "you" hold the input as agents; only the 
     human(32, { kind: 'shell', name: 'c', owner: 'human' }),
     human(33, { kind: 'shell', name: 'd' }),
     agent(34, { kind: 'shell', name: 'e', owner: 'agent', ownerAgent: 'side-check' }),
-  ], [tab(null, 1, [30, 31, 32, 33, 34])]);
+  ], [tab('main', 'Main', null, 1, [30, 31, 32, 33, 34])]);
   const text = Object.fromEntries(held.map(row => [row.id, S.rowText(row)]));
   assert.equal(text[30].detail, 'running · agent free · Main');
   assert.match(text[30].label, /input held by agent free/);
