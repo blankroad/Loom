@@ -218,6 +218,35 @@ export class Workspace {
   }
 
   /**
+   * Rename a tab ({ instance, name }); main keeps its name. A group tab keeps its group and index.
+   * The same name again changes nothing. Returns its record.
+   */
+  renameTab(id, principal, request) {
+    only(request, ['instance', 'name'], 'A rename');
+    const label = tabName(request.name);
+    this.#sameInstance(request.instance);
+    if (id === MAIN) throw refused(409, 'The main tab keeps its name', 'main_tab');
+    this.#tabs.rename(this.#tab(id).id, label, principal);
+    return this.layout().tabs.find(tab => tab.id === id);
+  }
+
+  /**
+   * Put a tab before another ({ instance, before: ID }) or last (before: null). Main stays first
+   * and nothing goes before it. A tab already there changes nothing. Returns its record.
+   */
+  orderTab(id, principal, request) {
+    only(request, ['instance', 'before'], 'An order');
+    const { before } = request;
+    if (before !== null && (typeof before !== 'string' || !before)) throw httpError(400, 'before must be a tab ID, or null for the end');
+    this.#sameInstance(request.instance);
+    if (id === MAIN || before === MAIN) throw refused(409, 'The main tab stays first', 'main_tab');
+    this.#tab(id);
+    if (before !== null) this.#tab(before);
+    this.#tabs.order(id, before, principal);
+    return this.layout().tabs.find(tab => tab.id === id);
+  }
+
+  /**
    * Move a pane to another tab: { instance, run } and one of `tab` (its ID), `newTab` ({ name? };
    * without a name it is called Tab N) or, from a window only, `draftGroup` (the first tab of that
    * group, made if there is none). To the tab it is in changes nothing.

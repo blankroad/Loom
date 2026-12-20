@@ -26,9 +26,11 @@
 //
 // Tabs, for the user and every agent alike: GET /api/panes adds `layout` ({ instance, revision,
 // tabs, lastChange }) and each pane's `tab`. POST /api/tabs { instance, name } makes a tab, POST
-// /api/panes/ID/move { instance, run, and tab, newTab or draftGroup } moves a pane, and DELETE
-// /api/tabs/ID?instance=I&to=TAB&panes=1,2 deletes a tab. Their replies, and an open's, carry the
-// new layout. DELETE /api/panes/ID?instance=I&run=R&tab=TAB closes the pane only as it was shown.
+// /api/panes/ID/move { instance, run, and tab, newTab or draftGroup } moves a pane, POST
+// /api/tabs/ID/rename { instance, name } renames a tab, POST /api/tabs/ID/order { instance, before:
+// ID or null } puts it before another or last, and DELETE /api/tabs/ID?instance=I&to=TAB&panes=1,2
+// deletes a tab. Main keeps its name and stays first (409 main_tab). Their replies, and an open's,
+// carry the new layout. DELETE /api/panes/ID?instance=I&run=R&tab=TAB closes the pane only as it was shown.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
@@ -189,6 +191,12 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       const panes = given('panes')?.split(',').filter((id, at, all) => id || all.length > 1).map(id => (/^[1-9][0-9]{0,15}$/.test(id) ? Number(id) : NaN));
       const result = workspace.removeTab(parts[1], who, { instance: given('instance'), to: given('to'), panes });
       return send(res, 200, { ...result, layout: workspace.layout() });
+    }
+    if (parts[0] === 'tabs' && parts.length === 3 && (parts[2] === 'rename' || parts[2] === 'order')) {
+      if (method !== 'POST') throw httpError(405, 'Use POST');
+      const request = await body(req);
+      const tab = parts[2] === 'rename' ? workspace.renameTab(parts[1], who, request) : workspace.orderTab(parts[1], who, request);
+      return send(res, 200, { tab, layout: workspace.layout() });
     }
     if (parts.length === 1 && parts[0] === 'tidy') {
       if (method !== 'POST') throw httpError(405, 'Use POST');

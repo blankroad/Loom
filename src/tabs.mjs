@@ -5,8 +5,9 @@
 // A tab is { id, label, group, index, panes }. `main` is always first and never goes away; every
 // other ID is `tN`, never used twice by one server. A group tab takes the panes opened with that
 // group and counts its overflow in `index`; a tab someone made has group null. `panes` are IDs in
-// the order they joined. A tab that held panes goes with its last one; a tab made empty stays until
-// it is used or deleted.
+// the order they joined. A tab that held panes goes with its last one, and its name with it; a tab
+// made empty stays until it is used or deleted. Any tab but main can be renamed or put elsewhere
+// after main; a group tab keeps its group and index, and is found by them wherever it stands.
 //
 // Each method is one change and raises `revision` by one; one that changes nothing raises nothing.
 
@@ -47,11 +48,17 @@ export class Tabs {
     return made;
   }
 
-  // The group's tab `index`, made if there is none: after the group's lower ones, else before its
-  // higher ones, else last.
+  // The group's tabs by index, wherever they stand in the row.
+  #group(group) {
+    return this.#tabs.filter(tab => tab.group === group).sort((a, b) => a.index - b.index);
+  }
+
+  // The group's tab `index` wherever it stands, made if there is none: before the group's first
+  // higher one, else after its last one, else last.
   #groupTab(group, index) {
-    const at = this.#tabs.findIndex(tab => tab.group === group && tab.index >= index);
-    if (at >= 0 && this.#tabs[at].index === index) return this.#tabs[at];
+    const found = this.#tabs.find(tab => tab.group === group && tab.index === index);
+    if (found) return found;
+    const at = this.#tabs.findIndex(tab => tab.group === group && tab.index > index);
     const last = this.#tabs.findLastIndex(tab => tab.group === group);
     return this.#add({ label: index > 1 ? group + ' · ' + index : group, group, index }, at >= 0 ? at : last >= 0 ? last + 1 : undefined);
   }
@@ -66,13 +73,13 @@ export class Tabs {
 
   /**
    * A new pane joins the tab `to`, else one of its group, else main. An agent's pane (`agent`) goes
-   * to the group's first tab with room for another live one (`isLive(id)`), the user's to its tab 1,
-   * made again if only later ones are left.
+   * to the group's lowest index with room for another live one (`isLive(id)`), else a new index
+   * after its highest; the user's to its tab 1, made again if only later ones are left.
    */
   join(pane, by, { to = null, group = null, agent = false, isLive = () => false } = {}) {
     let tab = this.get(to ?? MAIN);
     if (to == null && group !== null) {
-      const same = agent ? this.#tabs.filter(each => each.group === group) : [];
+      const same = agent ? this.#group(group) : [];
       tab = same.find(each => each.panes.filter(isLive).length < GROUP_CAPACITY)
         ?? this.#groupTab(group, same.length ? same.at(-1).index + 1 : 1);
     }
@@ -98,6 +105,26 @@ export class Tabs {
     const { id } = this.#add({ label, group: null });
     this.#commit(by, 'new', [], null, id);
     return id;
+  }
+
+  /** Rename a tab other than main; its group and index stay. Returns whether anything changed. */
+  rename(id, label, by) {
+    const tab = this.get(id);
+    if (tab.label === label) return false;
+    tab.label = label;
+    this.#commit(by, 'rename', [], null, id);
+    return true;
+  }
+
+  /** Put a tab other than main before another (an ID) or last (null). Returns whether anything changed. */
+  order(id, before, by) {
+    const from = this.#tabs.findIndex(tab => tab.id === id);
+    const next = this.#tabs[from + 1]?.id ?? null;
+    if (before === id || before === next) return false;
+    const [tab] = this.#tabs.splice(from, 1);
+    this.#tabs.splice(before === null ? this.#tabs.length : this.#tabs.findIndex(each => each.id === before), 0, tab);
+    this.#commit(by, 'order', [], null, id);
+    return true;
   }
 
   /** Delete a tab; its panes go, in order, to the end of the tab on its left. Returns { to, moved }. */

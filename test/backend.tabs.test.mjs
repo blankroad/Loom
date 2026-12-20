@@ -65,6 +65,11 @@ async function serve(context, options = {}) {
       const query = new URLSearchParams({ instance: instance ?? layout.instance, to: to ?? layout.tabs[at - 1]?.id ?? '', panes: (panes ?? layout.tabs[at]?.panes ?? []).join(',') });
       return api('/tabs/' + id + '?' + query, { method: 'DELETE', role, status });
     },
+    rename: async (id, name, { role = 'human', status = 200, ...change } = {}) => api('/tabs/' + id + '/rename',
+      { method: 'POST', role, status, body: { instance: (await t.layout()).instance, name, ...change } }),
+    /** Put a tab before another (an ID) or last (null). */
+    order: async (id, before, { role = 'human', status = 200, ...change } = {}) => api('/tabs/' + id + '/order',
+      { method: 'POST', role, status, body: { instance: (await t.layout()).instance, before, ...change } }),
     exit: pane => workspace.get(pane.id).session.events.onExit(0),
   };
   return t;
@@ -303,6 +308,133 @@ test('an agent opens in a group whose first tab is gone: the one left takes it, 
   assert.equal((await t.tabs()).length, 2);
 });
 
+// ---- TAB2: renaming and reordering tabs ----
+
+test('R1 R4 a window and an agent (by the socket) rename any tab and put it anywhere after main; each is one change', async context => {
+  for (const role of ['human', 'alice']) {
+    const t = await serve(context);
+    const by = role;
+    const a = await t.agent('a', 'fw', 'bob');
+    const { tab: bench } = await t.create('bench');
+    const { tab: spare } = await t.create('spare');
+    let { revision } = await t.layout();
+
+    const renamed = await t.rename(a.tab, '  firm   ware ', { role });
+    assert.deepEqual([renamed.tab.id, renamed.tab.label, renamed.tab.group, renamed.tab.index, renamed.tab.panes], [a.tab, 'firm ware', 'fw', 1, [a.id]]);
+    assert.deepEqual(renamed.layout.lastChange, { revision: ++revision, by, kind: 'rename', panes: [], from: null, to: a.tab });
+    assert.equal(renamed.layout.revision, revision);
+    assert.equal((await t.rename(bench.id, 'firm ware', { role })).tab.label, 'firm ware', 'two tabs may share a name');
+    revision += 1;
+    // A human's tab and an agent's tab alike (U-B).
+    assert.equal((await t.rename(bench.id, 'bench 2', { role: role === 'human' ? 'carol' : 'human' })).tab.label, 'bench 2');
+    revision += 1;
+
+    const ordered = await t.order(spare.id, a.tab, { role });
+    assert.deepEqual(ordered.layout.tabs.map(tab => tab.id), ['main', spare.id, a.tab, bench.id]);
+    assert.deepEqual(ordered.layout.lastChange, { revision: ++revision, by, kind: 'order', panes: [], from: null, to: spare.id });
+    assert.equal(ordered.tab.id, spare.id);
+    const last = await t.order(a.tab, null, { role });
+    assert.deepEqual(last.layout.tabs.map(tab => tab.id), ['main', spare.id, bench.id, a.tab]);
+    assert.equal(last.layout.revision, ++revision);
+    assert.deepEqual((await t.order(a.tab, spare.id, { role })).layout.tabs.map(tab => tab.id), ['main', a.tab, spare.id, bench.id]);
+    revision += 1;
+    const layout = await consistent(t);
+    assert.equal(layout.revision, revision);
+    assert.deepEqual(layout.tabs.find(tab => tab.id === a.tab).panes, [a.id], 'panes stay where they are');
+  }
+});
+
+test('R1 R4 a rename or order that changes nothing is accepted and raises nothing', async context => {
+  const t = await serve(context);
+  const { tab: one } = await t.create('one');
+  const { tab: two } = await t.create('two');
+  const before = await t.layout();
+  const unchanged = [
+    await t.rename(one.id, ' one '),
+    await t.order(one.id, two.id, { role: 'alice' }),
+    await t.order(one.id, one.id),
+    await t.order(two.id, null, { role: 'alice' }),
+    await t.order(two.id, two.id),
+  ];
+  for (const reply of unchanged) assert.deepEqual(reply.layout, before);
+  assert.deepEqual(unchanged[0].tab, before.tabs[1]);
+});
+
+test('R1 main keeps its name and its place; a tab that is gone, another run and a bad request change nothing', async context => {
+  const t = await serve(context);
+  const { tab: one } = await t.create('one');
+  const before = await t.layout();
+  for (const role of ['human', 'alice']) {
+    assert.equal((await t.rename('main', 'Home', { role, status: 409 })).reason, 'main_tab');
+    assert.equal((await t.order('main', null, { role, status: 409 })).reason, 'main_tab');
+    const first = await t.order(one.id, 'main', { role, status: 409 });
+    assert.deepEqual([first.reason, first.error], ['main_tab', 'The main tab stays first']);
+    assert.equal((await t.rename('t99', 'x', { role, status: 404 })).reason, 'tab_gone');
+    assert.equal((await t.order('t99', null, { role, status: 404 })).reason, 'tab_gone');
+    assert.equal((await t.order(one.id, 't99', { role, status: 404 })).reason, 'tab_gone');
+    assert.equal((await t.rename(one.id, 'x', { role, instance: 'older', status: 409 })).reason, 'instance_changed');
+    assert.equal((await t.order(one.id, null, { role, instance: 'older', status: 409 })).reason, 'instance_changed');
+  }
+  for (const name of ['', '  ', undefined, null, 7, 'x'.repeat(65), 'a\u0007b']) assert.equal((await t.rename(one.id, name, { status: 400 })).reason, 'invalid_name', String(name));
+  assert.equal((await t.rename(one.id, 'x'.repeat(64))).tab.label.length, 64);
+  const named = await t.layout();
+  for (const body of [{ name: 'x', instance: undefined }, { name: 'x', at: 1 }]) {
+    await t.api('/tabs/' + one.id + '/rename', { method: 'POST', status: 400, body: { instance: named.instance, ...body } });
+  }
+  for (const body of [{}, { before: 7 }, { before: '' }, { before: null, instance: undefined }, { before: null, revision: 1 }]) {
+    await t.api('/tabs/' + one.id + '/order', { method: 'POST', status: 400, body: { instance: named.instance, ...body } });
+  }
+  for (const body of [null, [], 'x']) await t.api('/tabs/' + one.id + '/order', { method: 'POST', status: 400, body });
+  await t.api('/tabs/' + one.id + '/rename', { status: 405 });
+  await t.api('/tabs/' + one.id + '/order', { method: 'DELETE', status: 405 });
+  await t.api('/tabs/' + one.id + '/colour', { method: 'POST', body: {}, status: 404 });
+  const after = await t.layout();
+  assert.deepEqual([after.revision, after.tabs.map(tab => [tab.id, tab.label])], [before.revision + 1, [['main', 'Main'], [one.id, 'x'.repeat(64)]]]);
+});
+
+test('R2 a group tab is found by its index wherever it stands: no second tab of one index for an agent, the user or a drafted group', async context => {
+  for (const role of ['human', 'alice']) {
+    const t = await serve(context, { maxAgentPanes: 32 });
+    const panes = [];
+    for (const name of ['a', 'b', 'c', 'd', 'e', 'f']) panes.push(await t.agent(name));
+    assert.deepEqual(panes.map(pane => pane.tab), ['t1', 't1', 't1', 't1', 't1', 't2']);
+    await t.order('t2', 't1', { role });
+    assert.deepEqual((await t.tabs()).map(([id, label]) => [id, label]), [['main', 'Main'], ['t2', 'fw · 2'], ['t1', 'fw']]);
+
+    assert.equal((await t.human_({ group: 'fw' })).tab, 't1', 'the user joins tab 1 of the group');
+    const loose = await t.human_();
+    assert.equal((await t.move(loose, { draftGroup: 'fw' })).pane.tab, 't1', 'a drafted group finds tab 1');
+    t.exit(panes[0]);
+    assert.equal((await t.agent('g')).tab, 't1', 'an agent takes the lowest index with room, not the first in the row');
+    for (const name of ['h', 'i', 'j', 'k']) assert.equal((await t.agent(name)).tab, 't2');
+    const full = await t.agent('l');
+    const layout = await consistent(t);
+    assert.deepEqual(layout.tabs.map(tab => [tab.id, tab.label, tab.group, tab.index]),
+      [['main', 'Main', null, 1], ['t2', 'fw · 2', 'fw', 2], ['t1', 'fw', 'fw', 1], [full.tab, 'fw · 3', 'fw', 3]], role);
+    const keys = layout.tabs.filter(tab => tab.group).map(tab => tab.group + ' ' + tab.index);
+    assert.equal(new Set(keys).size, keys.length, 'one tab for each group and index');
+  }
+});
+
+test('R3 a renamed group tab keeps its group and index; an overflow tab is named from the group; a tab that goes takes its name', async context => {
+  const t = await serve(context);
+  const panes = [];
+  for (const name of ['a', 'b', 'c', 'd', 'e']) panes.push(await t.agent(name));
+  await t.rename('t1', 'firmware', { role: 'bob' });
+  assert.deepEqual((await t.layout()).tabs[1], { id: 't1', label: 'firmware', group: 'fw', index: 1, panes: panes.map(pane => pane.id) });
+  t.exit(panes[0]);
+  assert.equal((await t.agent('f')).tab, 't1', 'an agent of the group still joins it');
+  assert.equal((await t.human_({ group: 'fw' })).tab, 't1', 'and so does the user');
+  const g = await t.agent('g');
+  assert.deepEqual((await t.tabs()).at(-1), ['t2', 'fw · 2', [g.id]]);
+  await t.rename('t2', 'spare');
+  await t.api('/panes/' + g.id, { method: 'DELETE', role: 'alice' });
+  assert.deepEqual((await t.tabs()).map(([id]) => id), ['main', 't1']);
+  assert.deepEqual((await t.tabs()).at(-1).slice(0, 2), ['t1', 'firmware']);
+  const h = await t.agent('h');
+  assert.deepEqual((await t.tabs()).at(-1), ['t3', 'fw · 2', [h.id]], 'its name went with it');
+});
+
 // ---- opening in a tab ----
 
 test('a window opens in the tab it shows, or not at all; agents cannot choose', async context => {
@@ -374,7 +506,7 @@ test('AC5 an agent moves any pane; what it may close, take or type in stays the 
 test('AC6 the new routes keep the guards of the others', async context => {
   const t = await serve(context);
   const pane = await t.human_();
-  const routes = [['POST', '/tabs'], ['DELETE', '/tabs/t1'], ['POST', '/panes/' + pane.id + '/move']];
+  const routes = [['POST', '/tabs'], ['DELETE', '/tabs/t1'], ['POST', '/panes/' + pane.id + '/move'], ['POST', '/tabs/t1/rename'], ['POST', '/tabs/t1/order']];
   for (const [method, path] of routes) {
     const body = method === 'POST' ? '{}' : undefined;
     const headers = { Host: '127.0.0.1:' + t.port, 'Content-Type': 'application/json' };
