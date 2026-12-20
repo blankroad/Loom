@@ -58,8 +58,8 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .topbar { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; flex: none; border-bottom: 1px solid var(--line); }
 .topbar h1 { font-size: 13px; margin: 0; font-weight: 650; }
 .brand { color: var(--human); font: 700 13px var(--mono); }
-/* The space after the tabs; a pane dropped here goes to a new tab, so it has a height and never closes up. */
-.grow { flex: 1; align-self: stretch; min-width: 16px; overflow: hidden; border-radius: 4px; font-size: 11px; line-height: 28px; text-align: center; white-space: nowrap; color: var(--agent); }
+/* The space after the tabs; a pane dropped here goes to a new tab, so it has a height. A full bar leaves it no width, and + takes the drop. */
+.grow { flex: 1; align-self: stretch; min-width: 0; overflow: hidden; border-radius: 4px; font-size: 11px; line-height: 28px; text-align: center; white-space: nowrap; color: var(--agent); }
 .grow[data-drop] { background: #16263a; }
 .grow[data-drop]::after { content: "New tab"; }
 .newpane { display: flex; align-items: center; gap: 4px; }
@@ -273,6 +273,7 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 
 @media (max-width: 720px) {
   .newpane input { width: 120px; }
+  .grow[data-drop]::after { content: none; }
   .tab .towner, .tab .twatch { display: none; }
 }
 
