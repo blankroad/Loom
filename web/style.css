@@ -57,10 +57,14 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 /* top bar: one short row */
 .topbar { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; flex: none; border-bottom: 1px solid var(--line); }
 .topbar h1 { font-size: 13px; margin: 0; font-weight: 650; }
-/* One row however many tabs there are (U-J): the tools keep their size and never wrap; only the
-   tab strip gives way, scrolling sideways inside what is left (and keeping room for a tab). */
+/* One row however many tabs there are (U-J): every tool stays on screen and never wraps; the tab
+   strip scrolls sideways inside what is left. The strip starts from room for about one tab and
+   takes the free space up to all its tabs (then .grow has the rest); when the tools of a kind need
+   more than is left, the new pane's text fields narrow first, never under a few characters. */
 .topbar > * { flex: none; }
-.topbar > .tabs { flex: 0 1 auto; min-width: 88px; }
+.topbar > .tabs { flex: 1000 0 56px; min-width: 0; max-width: max-content; }
+.topbar > .newpane { flex: 0 1 auto; min-width: 0; }
+.newpane > input { flex: 0 1 auto; min-width: 40px; }
 .topbar button { white-space: nowrap; }
 .brand { color: var(--human); font: 700 13px var(--mono); }
 /* The space after the tabs; a pane dropped here goes to a new tab, so it has a height. A full bar leaves it no width, and + takes the drop. */
@@ -291,8 +295,12 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
   .newpane .pane-name { width: 88px !important; }
 }
 @media (max-width: 560px) {
-  .topbar { gap: 6px; }
+  /* Tighter spacing, so a kind with three fields (ETH) still shows every tool and a tab. */
+  .topbar { gap: 4px; padding: 0 4px; }
+  .newpane { gap: 2px; }
+  .topbar button:not(.tab), .topbar select { padding: 1px 4px; }
   .newpane .pane-name { width: 56px !important; }
+  .newpane > input { min-width: 32px; padding: 1px 4px; }
 }
 
 /* pane names: the name first, kind and target dimmed; inline name editor */
