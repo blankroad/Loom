@@ -301,6 +301,7 @@ test('fix 1 on the tab on screen the share counts from the splits as drawn, not 
   h.ws.render(main);
   laidOut(splitOf(main), 604);
   laidOut(splitOf(main, 'a'), 460);
+  h.ws.clampAll(); // laid out: the window draws the splits within the pixel limits
   const drawnRoot = 1 - 140 / 600;
   await ask(h, 3, 1, { width: 50 });
   close(main.tree.a.ratio, 0.5 / drawnRoot, 'pane 3 is half of the tab as drawn');
@@ -322,6 +323,7 @@ test('fix 1 heights count from the splits as drawn too; a hidden tab counts from
   h.ws.render(main);
   Object.assign(splitOf(main), { clientWidth: 1004, clientHeight: 604 });
   Object.assign(splitOf(main, 'a'), { clientWidth: 1004, clientHeight: 536 });
+  h.ws.clampAll();
   const drawnRoot = 1 - 64 / 600;
   await ask(h, 3, 1, { height: 40 });
   close(drawnRoot * main.tree.a.ratio, 0.4, 'pane 3 height on screen');
@@ -375,4 +377,75 @@ test('fix 2 a press that ends elsewhere while the divider is still there ends th
   bar.fire('lostpointercapture', { pointerId: 1 });
   assert.equal(h.doc.querySelector('#layout').dataset.resizing, undefined);
   assert.deepEqual(sizeNotes(h), ['Agent builder resized #3 zsh (width 70%).']);
+});
+
+// ---- fix 2 (2nd round): the splits as they are really drawn; each split's own divider ----
+
+/** A split's own divider: the one between its two sides, not one inside them. */
+const ownBar = box => box.children[1];
+const five = () => [record({ id: 1, run: 'run-1' }), record({ id: 2, run: 'run-2' }), record(), record({ id: 6, run: 'run-6' }), record({ id: 7, run: 'run-7' })];
+/** [[[2 | 3] | 6] | [1 / 7]] at 0.85, 0.83 and 0.5, laid out 1000 px across. */
+async function nested(t) {
+  const h = await windowHarness(t, five());
+  const main = h.ws.tab;
+  main.tree = { dir: 'right', ratio: 0.85, a: { dir: 'right', ratio: 0.83, a: across(2, 3), b: L.leaf(6) }, b: { dir: 'down', ratio: 0.5, a: L.leaf(1), b: L.leaf(7) } };
+  h.ws.render(main);
+  laidOut(splitOf(main), 1004);
+  laidOut(splitOf(main, 'a'), 850);
+  laidOut(splitOf(main, 'aa'), 702);
+  laidOut(splitOf(main, 'b'), 150);
+  h.ws.clampAll();
+  return { h, main };
+}
+
+test('fix 2 (2nd) after the outer divider moved, the middle split counts as drawn, not as its pixel limits would redraw it', async t => {
+  const { h, main } = await nested(t);
+  const root = splitOf(main);
+  ownBar(root).focus();
+  h.key('Enter'); // the outer split to 0.5; the middle one is still drawn at 0.83
+  assert.equal(main.tree.ratio, 0.5);
+  laidOut(splitOf(main, 'a'), 500);
+  laidOut(splitOf(main, 'aa'), 416);
+  close(drawn(splitOf(main, 'a')) / 100, 0.83, 'the middle split as drawn');
+  await ask(h, 2, 1, { width: 23 });
+  close(main.tree.a.a.ratio, 0.23 / (0.5 * 0.83), 'pane 2 is 23% of the tab as drawn');
+  close(0.5 * 0.83 * main.tree.a.a.ratio, 0.23, 'its share on screen');
+  assert.deepEqual([main.tree.ratio, main.tree.a.ratio], [0.5, 0.83], 'the splits above keep what was saved');
+  assert.deepEqual([root, splitOf(main, 'a'), splitOf(main, 'aa')].map(box => ownBar(box).getAttribute('aria-valuenow')), ['50', '83', '55']);
+});
+
+test('fix 2 (2nd) where the browser lays a split out other than its style, the layout counts', async t => {
+  const { h, main } = await nested(t);
+  splitOf(main).children[0].rect = { width: 600, height: 600 }; // 600 of the 1000 px across
+  await ask(h, 2, 1, { width: 23 });
+  close(main.tree.a.a.ratio, 0.23 / (0.6 * 0.83), 'from the outer split as laid out');
+  await ask(h, 6, 2, { width: 20 }, 'other');
+  close(0.6 * (1 - main.tree.a.ratio), 0.2, 'pane 6 on the b side of the middle split');
+  assert.equal(main.tree.ratio, 0.85);
+});
+
+test('fix 2 (2nd) a pane request numbers the split it changed, not one inside it', async t => {
+  const h = await windowHarness(t, [record(), record({ id: 4, run: 'run-4' }), record({ id: 5, run: 'run-5' })]);
+  const main = h.ws.tab;
+  main.tree = { dir: 'right', ratio: 0.5, a: across(3, 4), b: L.leaf(5) };
+  h.ws.render(main);
+  laidOut(splitOf(main), 1004);
+  laidOut(splitOf(main, 'a'), 500);
+  h.ws.clampAll();
+  await ask(h, 5, 1, { width: 30 });
+  close(main.tree.ratio, 0.7, 'the outer split');
+  assert.deepEqual([ownBar(splitOf(main)).getAttribute('aria-valuenow'), ownBar(splitOf(main, 'a')).getAttribute('aria-valuenow')], ['70', '50']);
+});
+
+test('fix 2 (2nd) an even request numbers every split by its own ratio', async t => {
+  const { h, main } = await nested(t);
+  laidOut(splitOf(main, 'a'), 754);
+  laidOut(splitOf(main, 'aa'), 500);
+  laidOut(splitOf(main, 'b'), 250);
+  h.tabs.layout.tabs[0].even = { seq: 3, by: 'builder', at: 1 };
+  await h.relist();
+  close(main.tree.ratio, 0.75, 'three across on the left of one');
+  close(main.tree.a.ratio, 2 / 3, 'two across on the left of one');
+  assert.deepEqual(['', 'a', 'aa', 'b'].map(path => ownBar(splitOf(main, path)).getAttribute('aria-valuenow')), ['75', '67', '50', '50']);
+  assert.deepEqual(['', 'a', 'aa', 'b'].map(path => Math.round(drawn(splitOf(main, path)))), [75, 67, 50, 50]);
 });

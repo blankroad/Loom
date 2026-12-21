@@ -712,8 +712,9 @@ export class Workspace {
   }
 
   /**
-   * A tab's tree with the ratios its splits are drawn at: on the tab on screen, each held within
-   * the pixel limits as clampAll draws it; a hidden tab is drawn at the ratios saved.
+   * A tab's tree with the ratios its splits are drawn at now: on the tab on screen, as laid out
+   * (drawnRatio), which a divider moved since may have left outside the pixel limits; a hidden tab
+   * is drawn at the ratios saved.
    */
   drawnTree(tab) {
     if (tab.key !== this.activeKey) return tab.tree;
@@ -721,9 +722,22 @@ export class Workspace {
     for (const box of tab.page.querySelectorAll('.split')) {
       const node = L.nodeAt(tree, box.dataset.path);
       if (!node || Object.hasOwn(node, 'pane')) continue;
-      tree = L.setRatio(tree, box.dataset.path, this.limitRatio(box, node.dir === 'right', node.ratio));
+      tree = L.setRatio(tree, box.dataset.path, this.drawnRatio(box, node.dir === 'right', node.ratio));
     }
     return tree;
+  }
+
+  /**
+   * The share of a split its first side has on screen: by the layout when there is one, else by
+   * the size applyRatio gave it, else the saved ratio within the pixel limits.
+   */
+  drawnRatio(box, across, saved) {
+    const first = box.children[0];
+    const span = (across ? box.clientWidth : box.clientHeight) - DIVIDER_PX;
+    const laid = first ? first.getBoundingClientRect()[across ? 'width' : 'height'] : 0;
+    if (span > 0 && laid > 0) return laid / span;
+    const styled = Number(/calc\(([\d.]+)%/.exec(first?.style.flex ?? '')?.[1]);
+    return Number.isFinite(styled) ? styled / 100 : this.limitRatio(box, across, saved);
   }
 
   /**
@@ -740,7 +754,8 @@ export class Workspace {
     }
     if (!box) return;
     applyRatio(box, ratio);
-    box.querySelector('.divider')?.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    // Its own divider, between its two sides; a split inside one side has its own.
+    box.children[1]?.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
   }
 
   /**
