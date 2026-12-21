@@ -175,11 +175,25 @@ Commands
                                       Move any pane to a tab by ID, or to a new one, and print the
                                       pane and tab IDs. Only its place changes: who holds its input,
                                       its group and its program do not. A tab goes with its last pane.
+  resize <id> [--width N%] [--height N%]
+                                      Ask every window that shows the pane to make it N% of its
+                                      tab's width or height (whole N from 10 to 90, "%" optional;
+                                      both in one request), and print
+                                      "pane N: size request SEQ recorded". Each window moves the
+                                      nearest divider beside the pane on that side in its own
+                                      split; a pane alone across its tab stays as it is. The
+                                      latest request counts.
+  resize <id> --even | resize --even --tab TAB
+                                      Ask every window to share out the splits of the pane's tab,
+                                      or of tab TAB, evenly ("tab TAB: even request SEQ recorded").
+                                      A recorded request does not mean a window has applied it.
+                                      At most one size request per 1 s per agent (exit 1).
+                                      Never moves focus or switches tabs; the user still drags.
 
 Every command that talks to the server needs LOOM_AGENT (exit 2 without it) and first checks the
 server's version: another one is exit 1 with "update Loom and restart it", and nothing is changed.
 --help, install, uninstall, eth on a file and up work without a name.
-open, list, rename, show, tidy, take, share, tab, move and search take only their own options. An option
+open, list, rename, show, tidy, take, share, tab, move, resize and search take only their own options. An option
 value that starts with "-" goes in the --option=VALUE form (--group=-x); except in search, a
 separate word starting with "-" is never taken as a value there (exit 2).
 
@@ -207,7 +221,7 @@ Environment
                        subfolders (doc_denied otherwise). Unset: any folder.
 
 Exit status: 0 success, 1 error (also another server version, a full agent, pane or empty tab
-limit, a pane or tab that is not there, a refused rename, show or tidy, a document the server
+limit, a pane or tab that is not there, a refused rename, show, resize or tidy, a document the server
 refuses, take on a read-only pane), 2 usage (also no LOOM_AGENT, an open without --name or a
 group, a bad tab name or ID, and a FILE without a document extension), 3 the main tab, a tab or
 pane that changed meanwhile, input owned by the user or another agent, a pane the user locked or took back (locked), sharing someone else turned on
@@ -253,6 +267,7 @@ const COMMAND_OPTIONS = {
   share: { valued: [], switches: ['off', 'help'], once: true },
   tab: { valued: ['before'], switches: ['json', 'end', 'help'], once: true },
   move: { valued: ['tab', 'new-tab'], switches: ['help'], once: true },
+  resize: { valued: ['width', 'height', 'tab'], switches: ['even', 'help'], once: true },
 };
 
 // Every other command: the next word is always the value, an unknown option is a switch, the last
@@ -386,6 +401,15 @@ export function agentRequest(socket, path, { method = 'GET', body, signal, agent
 function id(text) {
   if (!/^[1-9][0-9]*$/.test(text ?? '')) throw new CliError('Give a pane ID', 2);
   return Number(text);
+}
+
+const RESIZE_USAGE = 'resize <id> [--width N%] [--height N%] | resize <id> --even | resize --even --tab TAB';
+
+// A share of the tab for resize: a whole percent from 10 to 90, with or without "%".
+function percent(text, name) {
+  const match = /^([1-9][0-9])%?$/.exec(text ?? '');
+  if (!match || Number(match[1]) > 90) throw new CliError(name + ' must be a whole percent from 10 to 90 (70 or 70%)', 2);
+  return Number(match[1]);
 }
 
 function tabId(text) {
@@ -929,6 +953,40 @@ export async function main(argv, {
     }
   }
 
+  // loom resize ID [--width N%] [--height N%] | resize ID --even | resize --even --tab TAB
+  // The server records the request; each window applies it to its own split when it next lists the
+  // panes. Whether and when a window did is not known here.
+  async function resize() {
+    const usage = () => new CliError(RESIZE_USAGE, 2);
+    const given = ['width', 'height'].filter(axis => flags[axis] !== undefined);
+    if (flags.even) {
+      if (given.length || rest.length !== (flags.tab === undefined ? 1 : 0)) throw usage();
+      let tab;
+      let instance;
+      if (flags.tab === undefined) {
+        const pane = id(rest[0]);
+        const { panes, layout } = await placed();
+        const record = panes.find(entry => entry.id === pane);
+        if (!record) throw new CliError('No pane ' + pane);
+        tab = record.tab;
+        if (!/^(?:main|t[1-9][0-9]*)$/.test(tab ?? '')) throw new CliError('Unexpected reply from ' + where + ': pane ' + pane + ' has no tab ID');
+        ({ instance } = layout);
+      } else {
+        tab = tabId(flags.tab);
+        ({ instance } = (await placed()).layout);
+      }
+      const { tab: evened } = await call('/tabs/' + tab + '/even', { method: 'POST', body: { instance } });
+      stdout.write('tab ' + evened.id + ': even request ' + evened.even?.seq + ' recorded\n');
+      return 0;
+    }
+    if (flags.tab !== undefined || rest.length !== 1 || !given.length) throw usage();
+    const pane = id(rest[0]);
+    const share = Object.fromEntries(given.map(axis => [axis, percent(flags[axis], '--' + axis)]));
+    const { pane: view } = await call('/panes/' + pane + '/size', { method: 'POST', body: { run: await runOf(pane), ...share } });
+    stdout.write('pane ' + view.id + ': size request ' + view.size?.seq + ' recorded\n');
+    return 0;
+  }
+
   // loom move ID --tab TAB | --new-tab NAME
   async function move() {
     if (rest.length !== 1 || (flags.tab === undefined) === (flags['new-tab'] === undefined)) {
@@ -1113,6 +1171,8 @@ export async function main(argv, {
       return tab(rest);
     case 'move':
       return move();
+    case 'resize':
+      return resize();
     case 'eth':
       return eth(rest, flags, async pane => {
         const record = await find(pane);
