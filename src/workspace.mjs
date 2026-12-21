@@ -10,7 +10,7 @@
 // connection spec returns the same pane, which is never restarted or resized. The purpose is
 // fixed; `name` is the display name the agent or the user can change, and a name the user set
 // locks it against agents. Views add purpose, name, nameBy, and reveal (the latest show request)
-// once one was made.
+// and size (the latest size request) once one was made.
 //
 // Input control (src/ownership.mjs has the rules): take and release, and force, share and guard.
 // Views add shared, sharedBy, sharedAt, shareEpoch, controlRevision, guarded, reclaimed and
@@ -48,6 +48,11 @@ function refuseCaptureInput(pane) {
 export { DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES };
 export const GROUP_MAX = 64;
 export const SHOW_INTERVAL_MS = 2000;
+// One size request (a pane's share or a tab's even split, together) per agent in this time.
+export const SIZE_INTERVAL_MS = 1000;
+// A pane's share of its tab's width or height, in whole percent.
+export const SHARE_MIN = 10;
+export const SHARE_MAX = 90;
 
 /**
  * The key a forced take sends, meant to clear what the user was typing: Escape in a local shell of a
@@ -138,6 +143,11 @@ function size(value, fallback, name) {
   return value;
 }
 
+// Size requests come from agents only; the user drags a divider.
+function refuseHumanSize(principal) {
+  if (principal === 'human') throw httpError(403, 'Size requests come from agents; the user drags a divider in the window');
+}
+
 function notice(text) {
   return '\r\n\x1b[2m[loom] ' + text + '\x1b[0m\r\n';
 }
@@ -150,6 +160,8 @@ export class Workspace {
   #shown = new Map(); // agent ID -> time of its last show request
   #closing = new Map(); // pane ID -> its close, while its transport has not finished
   #revealSeq = 0;
+  #sized = new Map(); // agent ID -> time of its last size request, pane or tab
+  #sizeSeq = 0;
   #tabs = new Tabs();
   // Pane IDs are never reused within one server, so this instance prefix plus the ID names one
   // pane run: a restarted server that hands out the same number gets a different run.
@@ -312,6 +324,7 @@ export class Workspace {
       watched: watchingAgents.length > 0, watchingAgents, status: pane.status, exitCode: pane.exitCode,
       purpose: pane.purpose, name: pane.name, nameBy: pane.nameBy,
       ...(pane.reveal ? { reveal: { ...pane.reveal } } : {}),
+      ...(pane.size ? { size: { ...pane.size } } : {}),
       ...(CAPTURE_KINDS.includes(pane.kind) ? { target: pane.target } : {}),
       ...(pane.filter ? { filter: pane.filter } : {}),
       ...(pane.eth ? {
@@ -503,7 +516,7 @@ export class Workspace {
     const pane = {
       id: this.#nextId, run: this.#instance + '-' + this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
       output: new OutputBuffer(this.retain), ownership: new Ownership({ now: () => this.now() }), session: null, cols, rows,
-      purpose, name: displayName, nameBy: displayName === null ? null : createdBy, reveal: null, spec, key,
+      purpose, name: displayName, nameBy: displayName === null ? null : createdBy, reveal: null, size: null, spec, key,
     };
     this.#panes.set(pane.id, pane);
     if (key !== null) this.#keys.set(key, pane);
@@ -620,6 +633,59 @@ export class Workspace {
     this.#shown.set(principal, now);
     pane.reveal = { seq: ++this.#revealSeq, by: principal, at: now };
     return pane;
+  }
+
+  // At most one size request per agent, pane and tab requests together, every SIZE_INTERVAL_MS.
+  // Records this one and returns its seq and time.
+  #sizeStamp(principal) {
+    const now = this.now();
+    for (const [agent, at] of this.#sized) if (now - at >= SIZE_INTERVAL_MS) this.#sized.delete(agent);
+    const last = this.#sized.get(principal);
+    if (last !== undefined) {
+      throw refused(429, 'Agent ' + principal + ' asked for a size ' + (now - last) + ' ms ago; one size request per '
+        + SIZE_INTERVAL_MS / 1000 + ' s', 'rate_limited');
+    }
+    this.#sized.set(principal, now);
+    return { seq: ++this.#sizeSeq, by: principal, at: now };
+  }
+
+  /**
+   * A named agent asks every window to give a pane a share of its tab's width, height or both
+   * ({ run, width?, height? }, whole percent from SHARE_MIN to SHARE_MAX). Only the pane's `size`
+   * record changes: { seq, by, at, width?, height? }, the latest request replacing the one before.
+   * seq rises across the server, shared with tab even requests, so a window applies them in order.
+   * The tabs' revision stays: their make-up does not change. Each window applies it to its own split.
+   */
+  size(id, principal, request = {}) {
+    only(request, ['run', 'width', 'height'], 'A size request');
+    refuseHumanSize(principal);
+    const share = {};
+    for (const axis of ['width', 'height']) {
+      const value = request[axis];
+      if (value === undefined) continue;
+      if (!Number.isInteger(value) || value < SHARE_MIN || value > SHARE_MAX) {
+        throw httpError(400, axis + ' must be a whole percent from ' + SHARE_MIN + ' to ' + SHARE_MAX);
+      }
+      share[axis] = value;
+    }
+    if (!Object.keys(share).length) throw httpError(400, 'A size request takes width, height or both');
+    const pane = this.#current(id, request.run);
+    pane.size = { ...this.#sizeStamp(principal), ...share };
+    return pane;
+  }
+
+  /**
+   * A named agent asks every window to even out the splits of a tab ({ instance }). Only the tab's
+   * `even` record changes ({ seq, by, at }, the latest replacing the one before; it goes with the
+   * tab). Same seq, limit and refusals as a pane's size request. Returns the tab's record.
+   */
+  even(id, principal, request) {
+    only(request, ['instance'], 'An even request');
+    refuseHumanSize(principal);
+    this.#sameInstance(request.instance);
+    this.#tab(id);
+    this.#tabs.even(id, this.#sizeStamp(principal));
+    return this.layout().tabs.find(tab => tab.id === id);
   }
 
   // Why an agent's pane may not be closed by tidy now; [] when it may: it has exited or failed.

@@ -10,6 +10,8 @@
 // after main; a group tab keeps its group and index, and is found by them wherever it stands.
 //
 // Each method is one change and raises `revision` by one; one that changes nothing raises nothing.
+// The exception is `even`, a request to the windows (src/workspace.mjs) that changes no tab's make-up:
+// a tab then carries `even` ({ seq, by, at }, the latest request), and only then.
 
 export const MAIN = 'main';
 export const GROUP_CAPACITY = 5; // live agent panes in a group tab before the next one opens
@@ -25,7 +27,7 @@ export class Tabs {
   snapshot() {
     return {
       revision: this.#revision,
-      tabs: this.#tabs.map(tab => ({ ...tab, panes: [...tab.panes] })),
+      tabs: this.#tabs.map(tab => ({ ...tab, panes: [...tab.panes], ...(tab.even ? { even: { ...tab.even } } : {}) })),
       lastChange: this.#lastChange && { ...this.#lastChange, panes: [...this.#lastChange.panes] },
     };
   }
@@ -125,6 +127,11 @@ export class Tabs {
     this.#tabs.splice(before === null ? this.#tabs.length : this.#tabs.findIndex(each => each.id === before), 0, tab);
     this.#commit(by, 'order', [], null, id);
     return true;
+  }
+
+  /** Record a request to even out a tab's splits, replacing the one before. Raises no revision. */
+  even(id, record) {
+    this.get(id).even = record;
   }
 
   /** Delete a tab; its panes go, in order, to the end of the tab on its left. Returns { to, moved }. */

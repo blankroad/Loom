@@ -18,7 +18,8 @@ export const PURPOSE_RULE = '1 to 32 characters of a-z 0-9 . _ -, starting with 
 export const NAMING_REASONS = Object.freeze(['agent_name_required', 'purpose_required', 'group_required', 'invalid_name']);
 // GET /api/whoami reports this version. The CLI sends nothing else to a server with another one, so
 // raise it with any change the other side must know. Servers before it reported no version.
-export const API_VERSION = 4;
+// 5: size requests (POST /api/panes/ID/size, POST /api/tabs/ID/even).
+export const API_VERSION = 5;
 export const HOST = '127.0.0.1';
 /** The longest output long poll the server holds (?wait=MS is capped to it); the CLI's deadlines follow it. */
 export const MAX_WAIT_MS = 30_000;

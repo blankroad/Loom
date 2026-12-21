@@ -31,6 +31,12 @@
 // ID or null } puts it before another or last, and DELETE /api/tabs/ID?instance=I&to=TAB&panes=1,2
 // deletes a tab. Main keeps its name and stays first (409 main_tab). Their replies, and an open's,
 // carry the new layout. DELETE /api/panes/ID?instance=I&run=R&tab=TAB closes the pane only as it was shown.
+//
+// Size requests, from agents only (403 for the user): POST /api/panes/ID/size { run, width?, height? }
+// asks every window to give the pane that share of its tab (whole percent, 10 to 90), POST
+// /api/tabs/ID/even { instance } to even out the tab's splits. The server records the latest of
+// each (the pane's `size`, the tab's `even`) and each window applies it to its own split. Not to be
+// confused with POST /api/panes/ID/resize { cols, rows }, the terminal size the user's window sets.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
@@ -192,10 +198,11 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       const result = workspace.removeTab(parts[1], who, { instance: given('instance'), to: given('to'), panes });
       return send(res, 200, { ...result, layout: workspace.layout() });
     }
-    if (parts[0] === 'tabs' && parts.length === 3 && (parts[2] === 'rename' || parts[2] === 'order')) {
+    if (parts[0] === 'tabs' && parts.length === 3 && ['rename', 'order', 'even'].includes(parts[2])) {
       if (method !== 'POST') throw httpError(405, 'Use POST');
       const request = await body(req);
-      const tab = parts[2] === 'rename' ? workspace.renameTab(parts[1], who, request) : workspace.orderTab(parts[1], who, request);
+      const change = { rename: 'renameTab', order: 'orderTab', even: 'even' }[parts[2]];
+      const tab = workspace[change](parts[1], who, request);
       return send(res, 200, { tab, layout: workspace.layout() });
     }
     if (parts.length === 1 && parts[0] === 'tidy') {
@@ -282,6 +289,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       return send(res, 200, { ok: true });
     }
     if (action === 'reveal') return send(res, 200, { pane: workspace.view(workspace.reveal(id, who, request)) });
+    if (action === 'size') return send(res, 200, { pane: workspace.view(workspace.size(id, who, request)) });
     throw httpError(404, 'Not found');
   }
 
