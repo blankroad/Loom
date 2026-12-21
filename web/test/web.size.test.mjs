@@ -290,3 +290,89 @@ test('S6 requests already there when the page opened are not applied; a restarte
   await h.relist();
   assert.deepEqual(sizeNotes(h), [], 'the new server\'s first list is a baseline too');
 });
+
+// ---- fix 1: a split above, held on screen by the pixel limits ----
+
+test('fix 1 on the tab on screen the share counts from the splits as drawn, not as saved; the saved ones stay', async t => {
+  const h = await windowHarness(t, [record(), record({ id: 4, run: 'run-4' }), record({ id: 5, run: 'run-5' })]);
+  const main = h.ws.tab;
+  // [[3 | 4] | 5] saved at 0.9: 600 px across draws it at 1 - 140/600, and the inner split has 456 px.
+  main.tree = { dir: 'right', ratio: 0.9, a: across(3, 4), b: L.leaf(5) };
+  h.ws.render(main);
+  laidOut(splitOf(main), 604);
+  laidOut(splitOf(main, 'a'), 460);
+  const drawnRoot = 1 - 140 / 600;
+  await ask(h, 3, 1, { width: 50 });
+  close(main.tree.a.ratio, 0.5 / drawnRoot, 'pane 3 is half of the tab as drawn');
+  close(drawnRoot * main.tree.a.ratio, 0.5, 'its share on screen');
+  assert.equal(main.tree.ratio, 0.9, 'the split above keeps what was saved');
+  assert.equal(splitOf(main, 'a').querySelector('.divider').getAttribute('aria-valuenow'), String(Math.round(50 / drawnRoot)));
+  await ask(h, 4, 2, { width: 30 });
+  close(drawnRoot * (1 - main.tree.a.ratio), 0.3, 'the b side');
+  await ask(h, 3, 3, { width: 85 });
+  close(main.tree.a.ratio, 1 - 140 / 456, 'still held at the pixel limit of its own split');
+  assert.equal(main.tree.ratio, 0.9);
+  assert.deepEqual(sizeNotes(h), ['Agent builder resized #3 zsh (width 85%).']);
+});
+
+test('fix 1 heights count from the splits as drawn too; a hidden tab counts from the saved ones', async t => {
+  const h = await windowHarness(t, [record(), record({ id: 4, run: 'run-4' }), record({ id: 5, run: 'run-5' }), lab(6), lab(7), lab(8)]);
+  const main = h.ws.tab;
+  main.tree = { dir: 'down', ratio: 0.95, a: { dir: 'down', ratio: 0.5, a: L.leaf(3), b: L.leaf(4) }, b: L.leaf(5) };
+  h.ws.render(main);
+  Object.assign(splitOf(main), { clientWidth: 1004, clientHeight: 604 });
+  Object.assign(splitOf(main, 'a'), { clientWidth: 1004, clientHeight: 536 });
+  const drawnRoot = 1 - 64 / 600;
+  await ask(h, 3, 1, { height: 40 });
+  close(drawnRoot * main.tree.a.ratio, 0.4, 'pane 3 height on screen');
+  assert.equal(main.tree.ratio, 0.95);
+  const hidden = h.ws.tabOf(6);
+  hidden.tree = { dir: 'right', ratio: 0.9, a: across(6, 7), b: L.leaf(8) };
+  h.ws.render(hidden);
+  await ask(h, 6, 2, { width: 50 });
+  close(hidden.tree.a.ratio, 0.5 / 0.9, 'the hidden tab: by the saved ratio, as it will be drawn once its window allows it');
+  assert.equal(hidden.tree.ratio, 0.9);
+});
+
+// ---- fix 2: the divider held is drawn again ----
+
+for (const [name, release] of [
+  ['the press ends (pointerup elsewhere)', h => h.doc.body.fire('pointerup', { pointerId: 1 })],
+  ['the browser ends the capture on the document', h => h.doc.body.fire('lostpointercapture', { pointerId: 1 })],
+  ['the press is cancelled', h => h.doc.body.fire('pointercancel', { pointerId: 1 })],
+]) {
+  test(`fix 2 a divider drawn again during the drag no longer holds the requests once ${name}`, async t => {
+    const h = await windowHarness(t, [record(), record({ id: 4, run: 'run-4' })]);
+    const tab = h.ws.tab;
+    const bar = laidOut(splitOf(tab)).querySelector('.divider');
+    bar.fire('pointerdown', { button: 0, pointerId: 1 });
+    await ask(h, 3, 1, { width: 70 });
+    assert.deepEqual(sizeNotes(h), [], 'held while the divider is pressed');
+    await h.relist(records => [...records, record({ id: 5, run: 'run-5' })]);
+    assert.equal(bar.isConnected, false, 'the tab was drawn again: the pressed divider is gone');
+    assert.deepEqual(sizeNotes(h), [], 'still held: the button is still down');
+    release(h);
+    assert.equal(h.doc.querySelector('#layout').dataset.resizing, undefined, 'the drag is over');
+    assert.deepEqual(sizeNotes(h), ['Agent builder resized #3 zsh (width 70%).']);
+    const path = L.pathOf(tab.tree, 3);
+    const split = L.nodeAt(tab.tree, path.slice(0, -1));
+    assert.equal(split.dir, 'right');
+    assert.equal(saved(h).tabs.main.tree.ratio, tab.tree.ratio, 'saved');
+    await ask(h, 4, 2, { width: 60 });
+    assert.equal(sizeNotes(h).length, 1, 'the next one applies at once');
+    assert.match(sizeNotes(h)[0], /#4 zsh \(width 60%\)/);
+  });
+}
+
+test('fix 2 a press that ends elsewhere while the divider is still there ends the drag only once', async t => {
+  const h = await windowHarness(t, [record(), record({ id: 4, run: 'run-4' })]);
+  const bar = laidOut(splitOf(h.ws.tab)).querySelector('.divider');
+  bar.fire('pointerdown', { button: 0, pointerId: 1 });
+  await ask(h, 3, 1, { width: 70 });
+  h.doc.body.fire('pointerup', { pointerId: 1 });
+  assert.equal(h.doc.querySelector('#layout').dataset.resizing, 'x', 'the divider still has the pointer until it loses the capture');
+  assert.deepEqual(sizeNotes(h), []);
+  bar.fire('lostpointercapture', { pointerId: 1 });
+  assert.equal(h.doc.querySelector('#layout').dataset.resizing, undefined);
+  assert.deepEqual(sizeNotes(h), ['Agent builder resized #3 zsh (width 70%).']);
+});

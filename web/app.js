@@ -120,6 +120,7 @@ export class Workspace {
     this.sizeSeen = new Map();
     this.sizeWaiting = [];
     this.sizeNotices = new Map();
+    this.heldDivider = null; // the divider being dragged, whose release lets them apply
     this.composing = false; // an input method composes: menu gestures are the browser's (bindMenus)
     this.finder = null;
     // The open context menu (lib/menu.js), what it belongs to ({ id } or { tab }), and how the last
@@ -698,14 +699,31 @@ export class Workspace {
     const missed = [];
     for (const axis of Z.AXES) {
       if (request[axis] === undefined) continue;
-      const { tree, path } = L.sizeTo(tab.tree, request.id, axis === 'width' ? 'right' : 'down', request[axis] / 100);
+      // The split beside the pane is solved against the splits above it as they are drawn; only
+      // that one changes, and the others keep what was saved.
+      const { path, ratio } = L.sizeTo(this.drawnTree(tab), request.id, axis === 'width' ? 'right' : 'down', request[axis] / 100);
       if (path === null) { missed.push(axis); continue; }
-      tab.tree = tree;
+      tab.tree = L.setRatio(tab.tree, path, ratio);
       this.sizeSplit(tab, path);
       applied.push(axis);
     }
     const where = tab.key === this.activeKey ? null : T.tabLabel(tab);
     this.sizeNotice(request.by, Z.sizeText(request, { name: T.displayName(view.info), applied, missed, where }));
+  }
+
+  /**
+   * A tab's tree with the ratios its splits are drawn at: on the tab on screen, each held within
+   * the pixel limits as clampAll draws it; a hidden tab is drawn at the ratios saved.
+   */
+  drawnTree(tab) {
+    if (tab.key !== this.activeKey) return tab.tree;
+    let tree = tab.tree;
+    for (const box of tab.page.querySelectorAll('.split')) {
+      const node = L.nodeAt(tree, box.dataset.path);
+      if (!node || Object.hasOwn(node, 'pane')) continue;
+      tree = L.setRatio(tree, box.dataset.path, this.limitRatio(box, node.dir === 'right', node.ratio));
+    }
+    return tree;
   }
 
   /**
@@ -1471,6 +1489,7 @@ export class Workspace {
       bar.setPointerCapture(event.pointerId);
       bar.dataset.dragging = '';
       this.root.dataset.resizing = across ? 'x' : 'y';
+      this.heldDivider = bar;
     });
     bar.addEventListener('pointermove', event => {
       if (!bar.hasPointerCapture(event.pointerId)) return;
@@ -1480,9 +1499,7 @@ export class Workspace {
     });
     bar.addEventListener('lostpointercapture', () => {
       delete bar.dataset.dragging;
-      delete this.root.dataset.resizing;
-      this.persist();
-      this.applySizes(); // the agents' size requests that came during the drag
+      this.endResize();
     });
     bar.addEventListener('dblclick', () => { apply(0.5); this.persist(); });
     bar.addEventListener('keydown', event => {
@@ -1503,6 +1520,17 @@ export class Workspace {
       this.persist();
     });
     return bar;
+  }
+
+  /**
+   * A divider drag is over: the split is saved and the agents' size requests that came during it
+   * apply now, to the split as it is now.
+   */
+  endResize() {
+    this.heldDivider = null;
+    delete this.root.dataset.resizing;
+    this.persist();
+    this.applySizes();
   }
 
   /** Keep both sides of a split at least a usable size in pixels. */
@@ -2164,6 +2192,13 @@ export class Workspace {
   bindActivity() {
     window.addEventListener('compositionstart', () => { this.composing = true; }, true);
     window.addEventListener('compositionend', () => { this.composing = false; }, true);
+    // A divider drawn again while it is dragged (the tab changed) loses the pointer without an
+    // event of its own: the browser tells the document. The drag is over when the press ends.
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      document.addEventListener(type, () => {
+        if (this.heldDivider && !this.heldDivider.isConnected) this.endResize();
+      }, true);
+    }
     // A window hidden: its documents cancel their requests. Shown again: the visible ones ask
     // once for the newest now rather than on the next list.
     document.addEventListener('visibilitychange', () => {
