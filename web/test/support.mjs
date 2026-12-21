@@ -342,7 +342,7 @@ export async function appHarness(t, info) {
   const control = name => (id, ...args) => new Promise((resolve, reject) => controls.push({ name, id, args, resolve, reject }));
   const h = await harness(t, info, async ({ api, notify }) => {
     const Workspace = await loadWorkspace();
-    const quiet = Object.fromEntries(['renderTabs', 'refreshPeers', 'reactToReveals', 'setOnline', 'refresh', 'goTo', 'focus', 'authFailed'].map(name => [name, () => {}]));
+    const quiet = Object.fromEntries(['renderTabs', 'refreshPeers', 'reactToReveals', 'reactToSizes', 'setOnline', 'refresh', 'goTo', 'focus', 'authFailed'].map(name => [name, () => {}]));
     return Object.assign(Object.create(Workspace.prototype), quiet, {
       api: { ...api, take: control('take'), share: control('share'), guard: control('guard'), release: control('release'),
         list, snapshot: () => list().then(panes => ({ panes, layout })) },

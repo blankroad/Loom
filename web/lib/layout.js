@@ -169,6 +169,55 @@ export function nudge(tree, id, direction, delta = 0.05) {
   return { tree, path: null };
 }
 
+// The share of the tab along `dir` ('right': width, 'down': height) that the splits on `path`
+// from depth `from` to `to` give: each split of that axis passes on its ratio, or the rest of it
+// to its b side; a split of the other axis passes on everything.
+function share(tree, path, dir, from, to) {
+  let result = 1;
+  for (let depth = from; depth < to; depth++) {
+    const node = nodeAt(tree, path.slice(0, depth));
+    if (node.dir === dir) result *= path[depth] === 'a' ? node.ratio : 1 - node.ratio;
+  }
+  return result;
+}
+
+/**
+ * Give a pane `target` (0 to 1) of the tab's width (dir 'right') or height ('down') by the
+ * nearest split of that axis above it. The pane's share is p·r·q, or p·(1 − r)·q on the b side:
+ * p is what the splits above give that split, q what those below give the pane; r is solved
+ * for, within the ratio range. Returns { tree, path, ratio } with the split changed, or the same
+ * tree and path null when no split of that axis holds the pane (it already spans the tab).
+ */
+export function sizeTo(tree, id, dir, target) {
+  const path = pathOf(tree, id);
+  if (path === null) return { tree, path: null };
+  for (let depth = path.length - 1; depth >= 0; depth--) {
+    const at = path.slice(0, depth);
+    if (nodeAt(tree, at).dir !== dir) continue;
+    const side = target / (share(tree, path, dir, 0, depth) * share(tree, path, dir, depth + 1, path.length));
+    const ratio = clampRatio(path[depth] === 'a' ? side : 1 - side);
+    return { tree: setRatio(tree, at, ratio), path: at, ratio };
+  }
+  return { tree, path: null };
+}
+
+// How many panes stand in a line along `dir` in a node: a pane is one, a split of that axis adds
+// its sides, a split of the other axis has its longer side.
+function across(node, dir) {
+  if (isLeaf(node)) return 1;
+  const a = across(node.a, dir);
+  const b = across(node.b, dir);
+  return node.dir === dir ? a + b : Math.max(a, b);
+}
+
+/** Even out every split: each side gets its share of the panes in a line along its axis. */
+export function even(tree) {
+  if (!tree || isLeaf(tree)) return tree;
+  const a = across(tree.a, tree.dir);
+  const b = across(tree.b, tree.dir);
+  return { ...tree, ratio: clampRatio(a / (a + b)), a: even(tree.a), b: even(tree.b) };
+}
+
 /**
  * Largest pane by unit area, with the axis that best halves it. `exclude` (the active pane)
  * is chosen only when it is the only pane.

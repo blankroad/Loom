@@ -15,7 +15,9 @@
 // layout, or over it in a narrow window, and a row goes to the pane. The finder (Find button, the
 // list's Find panes, Ctrl+Shift+F) searches every tab and goes to where a pane is in this window
 // now. An agent's show request (`loom show ID`) leaves a notice that stays and a badge on the tab
-// and the pane's row (lib/reveal.js); only the user's own click goes to the pane.
+// and the pane's row (lib/reveal.js); only the user's own click goes to the pane. An agent's size
+// request (`loom resize`) changes only ratios of this window's split, after any divider drag, and
+// leaves a short notice (lib/size.js).
 //
 // Input: the user and one agent can share a pane's input, a named agent can take it from the user,
 // and the user can lock a pane against both (pane header: ⌨, Share, Lock). An agent turning
@@ -39,6 +41,7 @@ import { closeQuestion, PaneView } from './lib/pane.js';
 import * as R from './lib/reveal.js';
 import * as SH from './lib/share.js';
 import * as S from './lib/sidebar.js';
+import * as Z from './lib/size.js';
 import * as T from './lib/tabs.js';
 import { loadTerminalFont } from './lib/termview.js';
 
@@ -52,6 +55,7 @@ const MIN_PANE_W = 140;
 const MIN_PANE_H = 64;
 const MAX_NOTICES = 4;
 const MAX_SHOW_NOTICES = 4;
+const SIZE_NOTICE_MS = 6000;
 
 const $ = selector => document.querySelector(selector);
 // The browser's store, or null where reading it throws (blocked storage): the list then keeps its
@@ -111,6 +115,11 @@ export class Workspace {
     // (key → { notice, item, button, now }), oldest first.
     this.inputSeen = new Map();
     this.inputNotices = new Map();
+    // Size requests (lib/size.js): what this window has seen, those waiting for the user to let go
+    // of a divider, oldest first, and each agent's short notice (agent → { item, text, timer }).
+    this.sizeSeen = new Map();
+    this.sizeWaiting = [];
+    this.sizeNotices = new Map();
     this.composing = false; // an input method composes: menu gestures are the browser's (bindMenus)
     this.finder = null;
     // The open context menu (lib/menu.js), what it belongs to ({ id } or { tab }), and how the last
@@ -647,6 +656,99 @@ export class Workspace {
     } else if (renamed) this.refreshPeers();
     this.reactToReveals(live, firstList, new Set(fresh.map(info => info.id)));
     this.inputChanged({ baseline: firstList });
+    this.reactToSizes(live, layout, firstList);
+  }
+
+  // ---- size requests (loom resize) ----
+
+  /** The requests new to this window, applied in seq order once no divider is held (lib/size.js). */
+  reactToSizes(live, layout, baseline) {
+    const { requests, seen } = Z.planSizes(live, layout.tabs, { seen: this.sizeSeen, baseline });
+    this.sizeSeen = seen;
+    this.sizeWaiting.push(...requests);
+    this.applySizes();
+  }
+
+  /** Apply the waiting requests, unless the user is dragging a divider: then when they let go. */
+  applySizes() {
+    if (this.root.dataset.resizing !== undefined || !this.sizeWaiting.length) return;
+    const waiting = this.sizeWaiting;
+    this.sizeWaiting = [];
+    for (const request of waiting) this.applySize(request);
+    this.persist();
+  }
+
+  /**
+   * One request, to this window's split of the tab named or holding the pane, whether it is on
+   * screen or not. Only ratios change: no tab switch, focus move or new terminal.
+   */
+  applySize(request) {
+    if (request.kind === 'tab') {
+      const tab = this.tabByKey(request.tab);
+      if (!tab) return;
+      tab.tree = L.even(tab.tree);
+      for (const box of tab.page.querySelectorAll('.split')) this.sizeSplit(tab, box.dataset.path, box);
+      this.sizeNotice(request.by, Z.sizeText(request, { label: T.tabLabel(tab) }));
+      return;
+    }
+    const tab = this.tabOf(request.id);
+    const view = this.views.get(request.id);
+    if (!tab || !view || view.info.run !== request.run) return;
+    const applied = [];
+    const missed = [];
+    for (const axis of Z.AXES) {
+      if (request[axis] === undefined) continue;
+      const { tree, path } = L.sizeTo(tab.tree, request.id, axis === 'width' ? 'right' : 'down', request[axis] / 100);
+      if (path === null) { missed.push(axis); continue; }
+      tab.tree = tree;
+      this.sizeSplit(tab, path);
+      applied.push(axis);
+    }
+    const where = tab.key === this.activeKey ? null : T.tabLabel(tab);
+    this.sizeNotice(request.by, Z.sizeText(request, { name: T.displayName(view.info), applied, missed, where }));
+  }
+
+  /**
+   * Draw one split of a tab at its new ratio, as a divider does: held within the pixel limits on
+   * the tab on screen (and kept so in the tree); a hidden tab keeps the ratio itself (clampAll).
+   */
+  sizeSplit(tab, path, box = [...tab.page.querySelectorAll('.split')].find(node => node.dataset.path === path)) {
+    const node = L.nodeAt(tab.tree, path);
+    if (!node || Object.hasOwn(node, 'pane')) return;
+    let { ratio } = node;
+    if (box && tab.key === this.activeKey) {
+      ratio = this.limitRatio(box, node.dir === 'right', ratio);
+      tab.tree = L.setRatio(tab.tree, path, ratio);
+    }
+    if (!box) return;
+    applyRatio(box, ratio);
+    box.querySelector('.divider')?.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+  }
+
+  /**
+   * An agent's short notice: it goes by itself after SIZE_NOTICE_MS or with its ×. The agent's
+   * next one writes over it while it is there, and lasts from then.
+   */
+  sizeNotice(by, text) {
+    let entry = this.sizeNotices.get(by);
+    if (entry?.item.isConnected) {
+      clearTimeout(entry.timer);
+      entry.text.textContent = text;
+    } else {
+      const item = el('div', { className: 'notice info size' });
+      entry = { item, text: el('span', { textContent: text }), timer: 0 };
+      const dismiss = el('button', { type: 'button', textContent: '×', className: 'dismiss' });
+      dismiss.setAttribute('aria-label', 'Dismiss');
+      dismiss.addEventListener('click', () => item.remove());
+      item.append(entry.text, dismiss);
+      this.sizeNotices.set(by, entry);
+      this.addNotice(item);
+    }
+    const shown = entry;
+    shown.timer = setTimeout(() => {
+      shown.item.remove();
+      if (this.sizeNotices.get(by) === shown) this.sizeNotices.delete(by);
+    }, SIZE_NOTICE_MS);
   }
 
   // ---- input changes by agents ----
@@ -841,8 +943,9 @@ export class Workspace {
     }
     for (const key of [...this.showNotices.keys()]) this.removeNoticeItem(key);
     for (const key of [...this.inputNotices.keys()]) this.removeInputNotice(key);
-    for (const kept of [this.views, this.closed, this.specs, this.revealSeen, this.showBadges, this.inputSeen, this.menuRuns]) kept.clear();
+    for (const kept of [this.views, this.closed, this.specs, this.revealSeen, this.showBadges, this.inputSeen, this.menuRuns, this.sizeSeen]) kept.clear();
     this.showList = [];
+    this.sizeWaiting = [];
     this.tabs = [];
     this.layout = null;
     this.listed = false;
@@ -1379,6 +1482,7 @@ export class Workspace {
       delete bar.dataset.dragging;
       delete this.root.dataset.resizing;
       this.persist();
+      this.applySizes(); // the agents' size requests that came during the drag
     });
     bar.addEventListener('dblclick', () => { apply(0.5); this.persist(); });
     bar.addEventListener('keydown', event => {
