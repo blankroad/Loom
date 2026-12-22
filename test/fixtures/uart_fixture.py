@@ -7,6 +7,8 @@ Writes DIR/tty (slave path for `loom uart open`), DIR/pid, and appends every byt
 Loom to DIR/rx.log (proof that UI keystrokes / CLI sends reached the device). Behaves like a tiny
 shell: echoes input, answers each line with `ack:<line>` then a `fx> ` prompt; a periodic
 `tick <n>` line (default every 2 s) shows RX streaming continuously (daemon persistence checks).
+When DIR/send appears (rename it into place) its bytes go out unchanged and the file is removed;
+`--banner-every 0` keeps the ticks out of them.
 Stops on SIGTERM/SIGINT or when DIR/stop exists. Never touches any other device.
 """
 import argparse, os, pty, select, signal, sys, time, tty
@@ -48,6 +50,13 @@ while running and not os.path.exists(os.path.join(a.state, "stop")):
                     line = line[:-1]; os.write(master, b"\b \b")
                 else:
                     line += c; os.write(master, c)
+    raw = os.path.join(a.state, "send")
+    if os.path.exists(raw):
+        with open(raw, "rb") as f:
+            payload = f.read()
+        os.remove(raw)
+        while payload:
+            payload = payload[os.write(master, payload[:1024]):]
     if a.banner_every > 0 and time.monotonic() >= nxt:
         n += 1; nxt = time.monotonic() + a.banner_every
         os.write(master, b"\r\ntick %d\r\nfx> " % n + line)

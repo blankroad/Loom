@@ -149,13 +149,13 @@ test('S1 a server of another version gets nothing but the version question', asy
   }
 });
 
-test('S1 the help names resize, says what it does not know, and the version is 5', async () => {
+test('S1 the help names resize, says what it does not know, and the version is 6', async () => {
   const { code, out } = await cli(['--help'], {});
   assert.equal(code, 0);
   for (const line of ['resize <id> [--width N%] [--height N%]', 'resize <id> --even', 'resize --even --tab TAB', 'size request SEQ recorded']) {
     assert.ok(out.includes(line), line);
   }
   assert.match(out, /does not mean a window has\s+applied it/);
-  // 5: size requests (SIZE).
-  assert.equal(API_VERSION, 5);
+  // 5: size requests (SIZE). 6: raw bytes of UART panes (BYTES).
+  assert.equal(API_VERSION, 6);
 });

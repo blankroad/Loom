@@ -232,5 +232,6 @@ test('the help names the commands and the version is the one this CLI was made f
   for (const line of ['tab list [--json]', 'tab new NAME', 'tab rm TAB', 'tab rename TAB NAME', 'tab move TAB (--before TAB | --end)',
     'move <id> --tab TAB | --new-tab NAME']) assert.ok(out.includes(line), line);
   // 4: tab rename and tab move (TAB2). 5: size requests (SIZE), which this CLI also sends.
-  assert.equal(API_VERSION, 5);
+  // 6: raw bytes of UART panes (BYTES).
+  assert.equal(API_VERSION, 6);
 });

@@ -84,6 +84,16 @@ Commands
                                       Print output until TEXT appears (default timeout 30 s; exit 4
                                       on timeout or if the pane ends first). Use --cursor end to
                                       wait only for new output, e.g. a DoIP response row.
+  read <id> --bytes [--cursor N|end] [--wait MS] [--follow] [--json]
+                                      Print the raw bytes a UART pane received, as base64: one line
+                                      per reply (at most 1 MiB of bytes; empty when there is nothing
+                                      new), each decodable by itself. N counts bytes: never use a
+                                      cursor of the text read here, or this one there. stderr says
+                                      where the serial port reconnected. --json prints each reply:
+                                      cursor, reset (older bytes were dropped), gaps (byte positions
+                                      where a reconnected port began), data, run, done. To keep
+                                      reading, run one --bytes --follow --json. Another kind of
+                                      pane: exit 1. With --until, --timeout or --raw: exit 2.
   search <id> (--literal TEXT | --regex RE) [-i|--ignore-case] [--from N] [--context N]
          [--limit N] [--count] [--raw] [--json] [--resume TOKEN]
                                       Search complete lines of retained output up to the end at
@@ -836,6 +846,11 @@ export async function main(argv, {
   if (command === 'eth' && rest[1] !== undefined && !/^[1-9][0-9]*$/.test(rest[1])) {
     return eth(rest, flags, null, { stdout, stderr }); // a file: no server needed
   }
+  if (command === 'read' && flags.bytes) {
+    // Before the session is looked at: a usage error whether or not Loom runs.
+    const textOnly = ['until', 'timeout', 'raw'].find(name => flags[name] !== undefined);
+    if (textOnly) throw new CliError('--bytes prints raw bytes as base64; it does not go with --' + textOnly, 2);
+  }
   const { socket, agent, file } = connection(env);
   const where = socketLabel(socket, file);
 
@@ -1182,6 +1197,7 @@ export async function main(argv, {
     case 'read': {
       const pane = id(rest[0]);
       let cursor = flags.cursor === 'end' ? 'end' : integer(flags.cursor, '--cursor') ?? 0;
+      const bytes = Boolean(flags.bytes);
       if (flags.until !== undefined) {
         if (flags.until === '' || flags.follow) throw new CliError('--until needs TEXT and replaces --follow', 2);
         const deadline = Date.now() + (integer(flags.timeout, '--timeout') ?? 30) * 1000;
@@ -1207,11 +1223,15 @@ export async function main(argv, {
       }
       const wait = integer(flags.wait, '--wait') ?? 0;
       for (let first = true; first || flags.follow; first = false) {
-        const reply = await call('/panes/' + pane + '/output?cursor=' + cursor + '&wait=' + (flags.follow ? 25_000 : wait));
+        const reply = await call('/panes/' + pane + (bytes ? '/bytes' : '/output') + '?cursor=' + cursor + '&wait=' + (flags.follow ? 25_000 : wait));
         if (flags.json) stdout.write(JSON.stringify(reply) + '\n');
         else {
           if (reply.reset && cursor !== 0 && cursor !== 'end') stderr.write('loom: output before cursor ' + cursor + ' is no longer retained\n');
-          show(reply.data);
+          if (bytes) {
+            for (const at of reply.gaps) stderr.write('loom: the serial port reconnected at byte ' + at + '; bytes sent in between were lost\n');
+            // Base64 of one reply per line; a single read always prints its line, empty or not.
+            if (reply.data || !flags.follow) stdout.write(reply.data + '\n');
+          } else show(reply.data);
         }
         cursor = reply.cursor;
         if (reply.done) break;

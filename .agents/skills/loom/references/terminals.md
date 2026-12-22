@@ -69,6 +69,16 @@ The user's lock (`guarded` in `list`) refuses `take --force` and turning sharing
 - `read ID` returns retained output and prints the next cursor on stderr. Pass that cursor next time to get only new output. `--cursor end` skips history. Old output beyond the retention limit (`LOOM_RETAIN`) is dropped, and `read` warns if your cursor fell behind.
 - `read ID --until TEXT --cursor end` is the way to wait for a prompt, a log line or a frame. Exit 4 means it timed out or the pane ended. Treat that as unconfirmed.
 
+### Raw UART bytes
+
+The text of a pane replaces bytes that are not valid UTF-8, so binary frames (DLT and the like) can't be rebuilt from it. `read ID --bytes` gives the bytes a UART pane received, as base64, without the `[loom] …` notices. No `take` is needed.
+
+- Its cursor counts bytes, the cursor of `read` and `search` counts text. They are **different numbers**: keep them apart.
+- `gaps` (a stderr line without `--json`) are the byte positions where the serial port reconnected: bytes from N on came over the new connection, and what the device sent in between is lost. Reading on from the last cursor reports each one once. Drop a partly assembled frame there.
+- `reset: true` means older bytes were dropped (`LOOM_RETAIN`, in bytes, default 1 MiB) or the cursor was not valid, and the reply starts at the oldest retained byte. A reconnect alone never sets it.
+- To keep reading, start one `read ID --bytes --follow --json` and parse its lines; one with empty `data` (nothing arrived for 25 s) is normal. Don't run the command in a loop.
+- Bytes lost in the serial driver or the OS (an overrun) never reach Loom, so nothing reports them.
+
 ## Reconnects
 
 | Transport | Behavior | What you do |

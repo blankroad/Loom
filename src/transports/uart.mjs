@@ -18,6 +18,9 @@
 // Each opened port is a connection with its own queue and pump. Every enqueue, dequeue
 // and completion is scoped to its connection, so a late callback from a port that was
 // lost can neither reject nor stall traffic queued on the port that replaced it.
+//
+// Received bytes go out twice: decoded as text (onData) and as they came (onBytes). onReopen
+// marks a replaced connection before any data of the new port is handled.
 
 import { realpathSync, statSync } from 'node:fs';
 
@@ -74,7 +77,7 @@ function sameDevice(expected, found) {
 }
 
 export function openUart({ target, baudRate }, events, options = {}) {
-  const { onData, onStatus, onNotice, onInvalidate, current } = events;
+  const { onData, onBytes, onReopen, onStatus, onNotice, onInvalidate, current } = events;
   const windowMs = options.reconnectWindowMs ?? RECONNECT_WINDOW_MS;
   const pollMs = options.reconnectPollMs ?? RECONNECT_POLL_MS;
   const queueMax = options.txQueueMax ?? TX_QUEUE_MAX;
@@ -109,7 +112,12 @@ export function openUart({ target, baudRate }, events, options = {}) {
         }
         const connection = { port: candidate, epoch: ++epochs, queue: [], queued: 0, pumping: false, inflight: null };
         conn = connection;
-        candidate.on('data', bytes => { if (conn === connection) onData(decoder.write(bytes)); });
+        if (connection.epoch > 1) onReopen(); // here, not after attach(): data can come before that resolves
+        candidate.on('data', bytes => {
+          if (conn !== connection) return;
+          onData(decoder.write(bytes));
+          onBytes(bytes);
+        });
         candidate.on('error', () => lost(connection));
         candidate.on('close', () => lost(connection));
         resolve();

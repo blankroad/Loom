@@ -190,6 +190,26 @@ loom search 3 --regex 'panic|timeout' -i --context 2 --limit 20 --json --resume 
 
 The default is a case-sensitive fixed string. `--regex` takes Rust `regex` syntax and runs in linear time. `--json` returns the scanned ranges, `gaps`, the `unscanned` rest and a `next` token. A page stops after the match limit, 15 s of scanning, or 4 MiB of output. A `--regex` check that runs over 1 s on one line is stopped, and that line is reported as a `regex_timeout` gap. Repeat the same pattern and options with `--resume TOKEN` to continue up to the same end. A token is valid only for the same pane run. After a server restart, or for a closed pane, it is refused. Exit 0 means the search ran. Check `count` and `complete`.
 
+### Read the raw bytes of a UART pane
+
+The text of a pane is decoded as UTF-8, so a byte that is not valid UTF-8 becomes `U+FFFD` and cannot be recovered from it. For binary protocols such as DLT, a UART pane also keeps the bytes as they arrived, up to `LOOM_RETAIN` bytes (default 1 MiB). Reading them needs no input and changes nothing on the pane. Loom's own `[loom] …` notices are not among them.
+
+```sh
+export LOOM_AGENT=me
+loom read 2 --bytes | base64 -d > dump.bin    # what is retained, up to 1 MiB per call
+loom read 2 --bytes --cursor end --follow --json
+```
+
+Without `--json`, each reply is one line of standard base64 that decodes by itself (an empty line when a single read finds nothing new), and stderr gets `cursor: N` and any reconnects. With `--json`, each line is one reply:
+
+- `data`: the bytes in base64. With `--follow` it is empty when nothing arrived for 25 s; skip that line.
+- `cursor`: where the next read starts, counted in bytes since the pane started. It is **not** the cursor of `read` or `search`, which counts text; never use one in place of the other.
+- `gaps`: byte positions in this reply where the serial port reconnected. The bytes before N came from the old connection and those from N on from the new one; what the device sent in between is lost. If you follow the cursor, each reconnect is reported once, with the first byte after it. Drop a partly assembled frame there.
+- `reset`: `true` when your cursor is no longer retained (or was never valid) and the reply starts at the oldest retained byte instead. A reconnect alone never sets it.
+- `run`: which pane run the cursor belongs to. `done`: the pane has ended and everything was read.
+
+A program that keeps reading should start one `loom read ID --bytes --follow --json` and read its lines, rather than run the command again and again. Loom reports only what the serial driver delivered: bytes lost in the driver or the operating system before that, for example in an overrun, leave no trace here. Other kinds of panes keep no raw bytes (exit 1).
+
 ### Observe CAN traffic
 
 Choose **CAN** in the pane picker and leave the target blank for the simulator, or enter a single SocketCAN interface such as `can0`. The simulator works on all supported hosts and uses the synthetic `0x310` status frame from the earlier Loom CAN fixture. Live capture requires Linux, an already configured SocketCAN interface, and `candump` from `can-utils` on the Loom host.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { get, request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -112,6 +112,7 @@ async function loom(context, extraEnv = {}) {
     }).on('error', reject);
   });
   assert.ok(foreignHost >= 400, 'Loom must reject a foreign Host with a valid token');
+  api.sessionFile = sessionFile; // where the CLI finds this server
   return api;
 }
 
@@ -223,6 +224,54 @@ test('UART reads and writes through a real external PTY device', { skip: !serial
   await write(api, id, marker + '\r');
   await until(() => readFileSync(transcript, 'utf8').includes(marker + '\r'), 'UART transmit');
   await until(async () => (await outputOf(api, id)).includes('ack:' + marker), 'UART receive');
+});
+
+test('loom read --bytes returns the exact bytes of a real external PTY device', { skip: !serialFixture, timeout: 60_000 }, async context => {
+  const directory = mkdtempSync(join(tmpdir(), 'loom-uart-'));
+  processOutput(context, 'python3', ['-I', 'test/fixtures/uart_fixture.py', '--state', directory, '--banner-every', '0']);
+  context.after(() => rmSync(directory, { recursive: true, force: true }));
+  await until(() => existsSync(join(directory, 'rx.log')), 'serial fixture');
+  const api = await loom(context);
+  const id = await open(api, { kind: 'uart', target: readFileSync(join(directory, 'tty'), 'utf8').trim(), baudRate: 115200 });
+  await until(async () => (await paneState(api, id)).status === 'running', 'serial backend');
+  await take(api, id, 'human'); // reading needs no input
+
+  const env = { ...process.env, LOOM_SESSION_FILE: api.sessionFile, LOOM_AGENT: 'tester' };
+  const cli = (...args) => {
+    const child = spawn(process.execPath, ['src/cli.mjs', 'read', String(id), '--bytes', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const run = { child, out: '', err: '' };
+    child.stdout.on('data', chunk => { run.out += chunk; });
+    child.stderr.on('data', chunk => { run.err += chunk; });
+    run.ended = new Promise(resolve => child.once('close', resolve));
+    context.after(() => { child.kill('SIGKILL'); });
+    return run;
+  };
+  const followed = cli('--follow', '--json');
+  // Every byte value, a cut UTF-8 character, 0xFF in a row, then random bytes.
+  const sent = Buffer.concat([Buffer.from(Array.from({ length: 256 }, (_, value) => value)), Buffer.from([0xe2, 0x9c]),
+    Buffer.alloc(64, 0xff), randomBytes(40_000)]);
+  writeFileSync(join(directory, 'send.part'), sent);
+  renameSync(join(directory, 'send.part'), join(directory, 'send'));
+
+  // The device printed its banner first, so look for the block in everything received.
+  let once;
+  await until(async () => {
+    once = cli();
+    assert.equal(await once.ended, 0, once.err);
+    return Buffer.from(once.out, 'base64').includes(sent);
+  }, 'the bytes in loom read --bytes');
+  const all = Buffer.from(once.out, 'base64');
+  assert.ok(all.subarray(-sent.length).equals(sent), 'nothing after them');
+  assert.equal(once.err, 'cursor: ' + all.length + '\n');
+
+  const replies = () => followed.out.split('\n').slice(0, -1).map(line => JSON.parse(line));
+  const bytes = () => Buffer.concat(replies().map(reply => Buffer.from(reply.data, 'base64')));
+  await until(() => bytes().length >= all.length, 'the bytes in loom read --bytes --follow --json');
+  assert.ok(bytes().equals(all));
+  assert.equal(replies().at(-1).cursor, all.length);
+  assert.ok(replies().every(reply => !reply.reset && reply.gaps.length === 0));
+  assert.equal(followed.err, '');
+  assert.equal((await paneState(api, id)).owner, 'human');
 });
 
 test('real OpenSSH shell survives agent input release', { skip: !linuxFixtures }, async context => {

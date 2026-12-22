@@ -26,7 +26,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
 import { DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES, PURPOSE, PURPOSE_RULE } from './config.mjs';
-import { OutputBuffer } from './output.mjs';
+import { ByteBuffer, OutputBuffer } from './output.mjs';
 import { Ownership, permit } from './ownership.mjs';
 import { MAIN, MAX_EMPTY_TABS, Tabs } from './tabs.mjs';
 import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs';
@@ -150,6 +150,12 @@ function refuseHumanSize(principal) {
 
 function notice(text) {
   return '\r\n\x1b[2m[loom] ' + text + '\x1b[0m\r\n';
+}
+
+// The pane ended, failed or closed: no wait on it can still be answered by output.
+function wakeReaders(pane) {
+  pane.output.wakeAll();
+  pane.bytes?.wakeAll();
 }
 
 export class Workspace {
@@ -515,7 +521,8 @@ export class Workspace {
     }
     const pane = {
       id: this.#nextId, run: this.#instance + '-' + this.#nextId++, kind, target, filter, eth, title, group, createdBy, status: 'starting', exitCode: null,
-      output: new OutputBuffer(this.retain), ownership: new Ownership({ now: () => this.now() }), session: null, cols, rows,
+      output: new OutputBuffer(this.retain), bytes: kind === 'uart' ? new ByteBuffer(this.retain) : null,
+      ownership: new Ownership({ now: () => this.now() }), session: null, cols, rows,
       purpose, name: displayName, nameBy: displayName === null ? null : createdBy, reveal: null, size: null, spec, key,
     };
     this.#panes.set(pane.id, pane);
@@ -527,11 +534,14 @@ export class Workspace {
     const live = () => this.#panes.get(pane.id) === pane;
     const events = {
       onData: text => { if (live()) pane.output.append(text); },
+      // UART only: the bytes as received (no notices), and where a reconnect replaced the port.
+      onBytes: bytes => { if (live()) pane.bytes.append(bytes); },
+      onReopen: () => { if (live()) pane.bytes.gap(); },
       onNotice: text => { if (live()) pane.output.append(notice(text)); },
       onStatus: status => {
         if (!live() || pane.status === 'exited') return;
         pane.status = status;
-        if (status === 'error') pane.output.wakeAll();
+        if (status === 'error') wakeReaders(pane);
       },
       onInvalidate: () => {
         if (!live()) return;
@@ -544,7 +554,7 @@ export class Workspace {
         pane.status = 'exited';
         pane.exitCode = code ?? null;
         pane.ownership.invalidate();
-        pane.output.wakeAll();
+        wakeReaders(pane);
       },
     };
     try {
@@ -939,7 +949,7 @@ export class Workspace {
     this.#tabs.leave(id, principal);
     if (pane.key !== null && this.#keys.get(pane.key) === pane) this.#keys.delete(pane.key);
     for (const ids of this.#watching.values()) ids.delete(id);
-    pane.output.wakeAll();
+    wakeReaders(pane);
     const closing = Promise.resolve(pane.session?.close()).then(() => {}, () => {});
     this.#closing.set(id, closing);
     closing.then(() => { if (this.#closing.get(id) === closing) this.#closing.delete(id); });

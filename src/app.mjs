@@ -17,6 +17,12 @@
 // document come only from GET /api/panes/ID/image?run=RUN&version=N&path=REL, to the user only
 // (src/transports/doc-image.mjs); If-None-Match gives 304 while the file is the same.
 //
+// Output, for the user and every agent: GET /api/panes/ID/output?cursor=N|end&wait=MS gives the
+// decoded text ({ cursor, reset, data, run, done? }), and GET /api/panes/ID/bytes, with the same
+// query, the bytes a UART pane received ({ cursor, reset, gaps, data, run, done? }): data is base64,
+// the cursor counts bytes (never mix it with the text cursor), and gaps lists the byte positions in
+// this reply where a reconnected port began. Any other pane is 404 no_bytes.
+//
 // Input control is POST /api/panes/ID/control with { action }: take { run?, controlRevision? },
 // release { generation, ready?, inputRevision?, run? }, force { run, controlRevision? } (named
 // agents), share { on, run, controlRevision? } (the user and named agents) and guard { on, run,
@@ -234,25 +240,30 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       await workspace.close(id, who, { instance: given('instance'), run: given('run'), tab: given('tab') }); // listed no more at once; the reply waits for the transport to finish
       return send(res, 200, { ok: true });
     }
-    if (action === 'output') {
+    if (action === 'output' || action === 'bytes') {
       if (method !== 'GET') throw httpError(405, 'Use GET');
       const pane = workspace.get(id);
+      const buffer = action === 'output' ? pane.output : pane.bytes;
+      if (!buffer) {
+        throw Object.assign(httpError(404, 'Pane ' + id + ' is a pane of kind ' + pane.kind + '; only UART panes keep raw bytes'), { reason: 'no_bytes' });
+      }
       const given = url.searchParams.get('cursor');
       // "end" positions a new reader after everything already retained.
-      const cursor = given === 'end' ? pane.output.end : given === null ? 0 : Number(given);
+      const cursor = given === 'end' ? buffer.end : given === null ? 0 : Number(given);
       const wait = Math.min(MAX_WAIT_MS, Math.max(0, Number(url.searchParams.get('wait')) || 0));
       const ended = () => pane.status === 'exited' || pane.status === 'error';
       if (wait && !ended()) {
         const abort = new AbortController();
         res.once('close', () => abort.abort());
-        await pane.output.wait(cursor, wait, abort.signal);
+        await buffer.wait(cursor, wait, abort.signal);
         if (abort.signal.aborted) return;
         workspace.get(id); // closed meanwhile: 404
       }
-      const output = pane.output.read(cursor, MAX_READ);
-      output.run = pane.run; // which pane run the cursor belongs to (loom search checks every page)
-      if (ended() && output.cursor === pane.output.end) output.done = true;
-      return send(res, 200, output);
+      const reply = buffer.read(cursor, MAX_READ);
+      if (action === 'bytes') reply.data = reply.data.toString('base64');
+      reply.run = pane.run; // which pane run the cursor belongs to (loom search checks every page)
+      if (ended() && reply.cursor === buffer.end) reply.done = true;
+      return send(res, 200, reply);
     }
     if (action === 'doc') {
       // A document pane's current text (JSON, no-store, nosniff). The query names the pane run only;
