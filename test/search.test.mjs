@@ -600,13 +600,13 @@ test('review 4-1: a line the deadline cuts off before its line cap stays unscann
   const text = 'a'.repeat(12000) + 'x\n';
   // The page reply takes all but 250 ms of the budget (the clock jumps ahead when it arrives).
   // The line then starts in the worker and needs about 500 ms: the deadline cuts it off well
-  // before the 1 s line cap.
+  // before the line cap, which is high enough here for a slow machine to finish the resume.
   let skew = 0;
   const slowReply = (cursor, signal) => {
     skew = TIME_BUDGET_MS - 250;
     return pages(bufferOf(text))(cursor, signal);
   };
-  const judge = regexJudge({ pattern: '[a-z]{1,2700}x' });
+  const judge = regexJudge({ pattern: '[a-z]{1,2700}x', lineCapMs: 10_000 });
   try {
     const cut = await searchOutput({ readPage: slowReply, from: 0, end: text.length, judge,
       now: () => Date.now() + skew });

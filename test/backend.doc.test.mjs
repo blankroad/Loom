@@ -831,7 +831,8 @@ test('fix1 #2 the open check compares size and kind; a read whose handle or fina
     ['path ctime', () => { control.readDone = false; control.afterRead = stats => ({ ctimeMs: stats.ctimeMs + 1 }); }],
   ];
   for (const [what, arm] of cases) {
-    const text = 'content for ' + what + '\n';
+    // A length of its own: two writes within one tick of a coarse file clock (Windows) have the same times.
+    const text = 'content for ' + what + '.'.repeat(version) + '\n';
     writeFileSync(file, text);
     await tick(pane); // the change is seen
     const discarded = pane.session.stats().discarded;
