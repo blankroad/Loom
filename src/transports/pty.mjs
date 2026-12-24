@@ -41,7 +41,11 @@ function pty() {
 // The server's agent pane settings stay with the server too, so a Loom started from a pane (a
 // test, say) gets its own defaults.
 const SERVER_ONLY = ['LOOM_AGENT', 'LOOM_AGENT_POLICY', 'LOOM_MAX_AGENT_PANES'];
-const withheld = name => { const upper = name.toUpperCase(); return upper.startsWith('LOOM_') && (upper.includes('TOKEN') || SERVER_ONLY.includes(upper)); };
+// Which Herdr pane started Loom: a Loom pane is not that pane, so a program in it that reports to
+// Herdr, or asks to be woken there, would name someone else's agent.
+const HERDR_PLACE = ['HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID', 'HERDR_SESSION', 'HERDR_SOCKET_PATH'];
+const withheld = name => { const upper = name.toUpperCase(); return HERDR_PLACE.includes(upper)
+  || (upper.startsWith('LOOM_') && (upper.includes('TOKEN') || SERVER_ONLY.includes(upper))); };
 
 // Windows environment names are case-insensitive, so these are dropped whatever their spelling.
 export function childEnvironment(extra = {}, base = process.env) {

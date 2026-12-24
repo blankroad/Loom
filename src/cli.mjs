@@ -17,6 +17,7 @@ import { AGENT_ID_RULE, validAgentId } from './agent-id.mjs';
 import { API_VERSION, DEFAULT_PORT, HOST, MAX_WAIT_MS, NAMING_REASONS, PURPOSE, PURPOSE_RULE, readSession, sessionFile } from './config.mjs';
 import { install, packedInfo, uninstall } from './install.mjs';
 import { docArgumentProblem } from './transports/doc.mjs';
+import * as wakes from './wake.mjs';
 
 const HELP = `Usage: loom <command> [arguments]
 
@@ -139,11 +140,17 @@ Commands
   send <id> <text> | --key <name>     Write literal text with no Enter. "-" reads stdin.
                                       Uses the pane's current lease and fails if it changed.
                                       Keys: enter tab esc backspace up down left right ctrl-c ctrl-d ctrl-z ctrl-u ctrl-l
-  run <id> <command> [--expect TEXT] [--timeout S] [--raw]
+  run <id> <command> [--expect TEXT [--notify]] [--timeout S] [--raw]
                                       Submit one line (text plus Enter, once). With --expect,
                                       wait for TEXT in output after the submission and print it.
                                       Pick TEXT the command prints but whose echo does not contain,
                                       for example: run 3 "printf 'DONE_%s\\n' 42" --expect DONE_42
+                                      Without --expect it returns at once, and nothing tells you
+                                      when the command ends. --notify also returns at once, and
+                                      later wakes the agent of the Herdr pane this runs in, with
+                                      one line, when TEXT appears, after S seconds (default 3600)
+                                      or when the pane ends: end your turn instead of waiting.
+                                      Outside Herdr: exit 2, nothing submitted.
   close <id>                          Close a pane this agent opened, unless the user or another
                                       agent holds its input or it is shared (exit 3)
   rename <id> <name>                  Change the display name of a pane this agent opened (same
@@ -1299,11 +1306,37 @@ export async function main(argv, {
       if (rest.length < 2) throw new CliError('run <id> <command>', 2);
       const line = rest.slice(1).join(' ');
       if (/[\r\n]/.test(line)) throw new CliError('run submits one line; use send for multi-line text', 2);
+      // Who to wake is settled before anything is typed: a refusal submits nothing.
+      let wake = null;
+      if (flags.notify) {
+        if (!flags.expect) throw new CliError('--notify needs --expect TEXT: a text the command prints when it ends', 2);
+        const target = wakes.herdrPane(env);
+        if (!target) {
+          throw new CliError('--notify wakes the agent of a Herdr pane, and this is not one. Without --notify, run this same command'
+            + ' as your own background command: it ends when TEXT appears', 2);
+        }
+        const to = await wakes.bindAgent(target, env);
+        if (to.error) throw new CliError('Cannot find the agent to wake in Herdr pane ' + target.pane + ' of session ' + target.session + ': ' + to.error);
+        const timeout = flags.timeout === undefined ? wakes.NOTIFY_TIMEOUT_S : Number(flags.timeout);
+        if (!(timeout > 0)) throw new CliError('--timeout must be a number of seconds', 2);
+        wake = { to, timeout };
+      }
       // cursor=end returns the head position with no data, so only output produced
       // after the submission can match.
       const start = flags.expect ? (await call('/panes/' + pane + '/output?cursor=end')).cursor : 0;
       await input(pane, line + '\r');
-      if (!flags.expect) return 0;
+      if (!flags.expect) {
+        stderr.write('loom: submitted; nothing tells you when it ends. To wait for the end, run it with --expect TEXT'
+          + (wakes.herdrPane(env) ? '; to be woken at the end, add --notify' : '') + '\n');
+        return 0;
+      }
+      if (wake) {
+        const pid = wakes.startWatcher({ socket, agent, pane, cursor: start, expect: flags.expect, timeout: wake.timeout, to: wake.to }, env);
+        if (!pid) throw new CliError('Submitted, but the watcher did not start; wait with loom read ' + pane + ' --cursor ' + start + ' --until TEXT');
+        stdout.write('pane ' + pane + ': submitted; you are woken in Herdr pane ' + wake.to.pane + ' when ' + JSON.stringify(flags.expect)
+          + ' appears, or after ' + wake.timeout + ' s. End your turn, do not wait\n');
+        return 0;
+      }
       const deadline = Date.now() + 1000 * (Number(flags.timeout) || 30);
       let cursor = start;
       let seen = '';
@@ -1323,7 +1356,8 @@ export async function main(argv, {
         if (!reply.data) await pause(50);
       }
       show(seen);
-      throw new CliError('Timed out waiting for ' + JSON.stringify(flags.expect), 4);
+      throw new CliError('Timed out waiting for ' + JSON.stringify(flags.expect) + '; the command may still be running. Wait again: loom read '
+        + pane + ' --cursor ' + cursor + ' --until TEXT --timeout S', 4);
     }
     case 'close':
       await call('/panes/' + id(rest[0]), { method: 'DELETE' });

@@ -269,9 +269,19 @@ The file must be `.md`, `.markdown`, `.html` or `.htm` (checked on the real file
 
 In the window a document pane has a `DOC` header marked *read only* (no terminal, no input button, no Reopen) and a strip above the text that scrolling never hides: *Document*, who opened it (*Agent NAME*, or *Opened by you*), the whole path (a narrow pane drops its start and keeps the file name; hover for all of it) and the state with the local time of the shown content, such as *Updated 14:03:22*. A deleted, unreadable or oversized file turns the state into a highlighted warning, for example *File missing — showing content read at 14:03:22*, above the last content; a cleared document says why in the strip and the body. Markdown is drawn by Loom itself (headings, lists, task boxes, quotes, tables with alignment, code blocks, emphasis); raw HTML in it shows as text, code blocks in the usual firmware and scripting languages have colours, PNG, JPEG, GIF, WebP and SVG files in the document's folder show as pictures (a place without one says why, such as *[image not found: alt]*), Mermaid code blocks show as diagrams drawn offline in a separate sandboxed frame (one that cannot be drawn stays code with the reason above it), a *Contents* button lists the headings, and an `http(s)` link to another host opens in a new tab or, in the desktop app, the default browser, with its address shown beside it (a link to a heading moves there; relative, loopback and other links stay text). An HTML report keeps its own CSS and `data:` images in a sandboxed frame that runs no script, loads nothing from the network, submits no form and follows no link. A pane only fetches its document while it is visible: a document in a hidden tab or window catches up when you come back. Closing a document pane asks nothing; the file stays.
 
+### Wake the agent that started a command
+
+An agent in a Herdr pane can submit a command and end its turn. `--notify` sends one line to that Herdr pane when the marker appears, when the time is up or when the pane ends.
+
+```sh
+loom run 3 'make -j8; printf "BUILD_%s\n" "rc$?"' --expect BUILD_rc --notify --timeout 1800
+```
+
+It needs `herdr` on the agent's PATH and nothing else. A small watcher process waits in the background; it ends with the notice, or with the agent's terminal. Shells in Loom panes do not inherit the Herdr pane that Loom was started from, so `--notify` works from the agent's own shell, not from inside a Loom pane.
+
 ### Notify an agent when a job finishes
 
-Use Herdr to name the agent that should receive the result. In one local terminal, run the dispatcher from the project root. It stays in the foreground until you stop it with Ctrl+C. Omit `--watch` to check the queue once.
+For a recorded job with its real exit status and an acknowledgement, use the job runner. Use Herdr to name the agent that should receive the result. In one local terminal, run the dispatcher from the project root. It stays in the foreground until you stop it with Ctrl+C. Omit `--watch` to check the queue once.
 
 ```sh
 node scripts/loom-job.mjs dispatch --watch
