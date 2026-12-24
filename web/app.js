@@ -15,7 +15,7 @@
 // layout, or over it in a narrow window, and a row goes to the pane. The finder (Find button, the
 // list's Find panes, Ctrl+Shift+F) searches every tab and goes to where a pane is in this window
 // now. An agent's show request (`loom show ID`) leaves a notice that stays and a badge on the tab
-// and the pane's row (lib/reveal.js); only the user's own click goes to the pane. An agent's size
+// and the pane's row (lib/reveal.js), and so does its signal (`loom signal`); only the user's own click goes to the pane. An agent's size
 // request (`loom resize`) changes only ratios of this window's split, after any divider drag, and
 // leaves a short notice (lib/size.js).
 //
@@ -37,6 +37,7 @@ import * as L from './lib/layout.js';
 import { contextKey, shortcut, SHORTCUT_HELP } from './lib/keys.js';
 import { hasMenu, openMenu } from './lib/menu.js';
 import * as M from './lib/menus.js';
+import { Alerts } from './lib/alerts.js';
 import { closeQuestion, PaneView } from './lib/pane.js';
 import * as R from './lib/reveal.js';
 import * as SH from './lib/share.js';
@@ -110,7 +111,9 @@ export class Workspace {
     this.revealSeen = new Map();
     this.showNotices = new Map(); // notice key (pane:run:seq) → its DOM
     this.showList = []; // open show requests, oldest first
-    this.showBadges = new Map(); // pane:run → { id, run } asked and not yet answered (lib/reveal.js pollShows)
+    this.signalSeen = 0; // the seq of the last signal this window saw
+    this.alerts = new Alerts(window, sideStore()); // signals while Loom is not in front (lib/alerts.js)
+    this.showBadges = new Map(); // pane:run → { id, run, state? } asked and not yet answered (lib/reveal.js pollShows)
     // Input events: the last one this window knows per pane ({ run, seq }) and the open notices
     // (key → { notice, item, button, now }), oldest first.
     this.inputSeen = new Map();
@@ -600,8 +603,9 @@ export class Workspace {
   async list() {
     let panes;
     let layout;
+    let signals;
     try {
-      ({ panes, layout } = await this.api.snapshot());
+      ({ panes, layout, signals } = await this.api.snapshot());
       this.setOnline(true);
     } catch (error) {
       if (error?.status === 401) return this.authFailed();
@@ -655,7 +659,7 @@ export class Workspace {
         });
       }
     } else if (renamed) this.refreshPeers();
-    this.reactToReveals(live, firstList, new Set(fresh.map(info => info.id)));
+    this.reactToReveals(live, signals, firstList, new Set(fresh.map(info => info.id)));
     this.inputChanged({ baseline: firstList });
     this.reactToSizes(live, layout, firstList);
   }
@@ -860,28 +864,51 @@ export class Workspace {
     else this.syncInputNotice(entry, this.currentInfos());
   }
 
-  // ---- show requests ----
+  // ---- show requests and signals ----
 
   newReveal(info) {
     return Number.isSafeInteger(info.reveal?.seq) && this.revealSeen.get(info.id) !== `${info.run}:${info.reveal.seq}`;
   }
 
   /** Notices and badges for the new requests, and for panes that closed or restarted since (lib/reveal.js). */
-  reactToReveals(live, baseline, freshIds) {
+  reactToReveals(live, signals, baseline, freshIds) {
     const { requests, seen } = R.planReveals(live, { seen: this.revealSeen, baseline });
     this.revealSeen = seen;
-    const known = requests.filter(request => this.views.has(request.id));
+    const told = R.planSignals(signals, { after: this.signalSeen, baseline });
+    this.signalSeen = told.after;
+    const front = !document.hidden && (document.hasFocus?.() ?? true);
+    // A signal about the pane the user is in, with Loom in front, says nothing new.
+    const known = [...requests.filter(request => this.views.has(request.id)),
+      ...told.requests.filter(request => !(front && request.id !== null && request.id === this.focusedId))].sort((a, b) => a.seq - b.seq);
+    if (!front) for (const request of told.requests) this.alertSignal(request);
     const opened = id => freshIds.has(id) ? ' (just opened)' : '';
     const result = R.pollShows({ list: this.showList, badges: this.showBadges }, known, this.currentInfos(), MAX_SHOW_NOTICES);
     this.showList = result.list;
     this.showBadges = result.badges;
     for (const request of result.dropped) this.removeNoticeItem(R.noticeKey(request));
     for (const request of result.added) {
+      if (request.state) { this.showNotice(request, R.signalLine(request, this.placeOf(request))); continue; }
       const tab = this.tabOf(request.id);
       this.showNotice(request, `Agent ${request.by} asks you to look at #${request.id} ${T.displayName(this.views.get(request.id).info)}${opened(request.id)}`
         + (tab && tab.key !== this.activeKey ? ` in tab ${T.tabLabel(tab)}.` : '.'));
     }
     for (const request of result.closed) this.markClosed(R.noticeKey(request));
+  }
+
+  /** Where a signal is about: "#3 fw-build", with its tab when that is not the one on screen; '' for no pane. */
+  placeOf(request) {
+    if (request.id === null) return '';
+    const view = this.views.get(request.id);
+    if (view?.info.run !== request.run) return `#${request.id}`;
+    const tab = this.tabOf(request.id);
+    return `#${request.id} ${T.displayName(view.info)}${tab && tab.key !== this.activeKey ? ` in tab ${T.tabLabel(tab)}` : ''}`;
+  }
+
+  alertSignal(request) {
+    this.alerts.send({
+      title: 'Loom', body: R.signalLine(request, this.placeOf(request)), tag: `loom-${this.layout.instance}-${request.seq}`,
+      onClick: () => { if (request.id !== null && R.showState(this.currentInfos(), request) === 'ok') this.goTo(request.id); },
+    });
   }
 
   /** Go to a pane: its tab in this window, focus and a brief highlight. The finder does not stay over it. */
@@ -901,10 +928,11 @@ export class Workspace {
   showNotice(request, text) {
     const key = R.noticeKey(request);
     const item = el('div', { className: 'notice show' });
+    if (request.state) item.dataset.signal = request.state;
     const button = el('button', { type: 'button', textContent: 'Show' });
     const dismiss = el('button', { type: 'button', textContent: '×', className: 'dismiss' });
     dismiss.setAttribute('aria-label', 'Dismiss');
-    item.append(el('span', { textContent: text }), button, dismiss);
+    item.append(el('span', { textContent: text }), ...(request.id === null ? [] : [button]), dismiss);
     this.showNotices.set(key, { item, button, request });
     button.addEventListener('click', () => {
       if (R.showState(this.currentInfos(), request) !== 'ok') { this.markClosed(key); return; }
@@ -978,6 +1006,7 @@ export class Workspace {
     for (const key of [...this.inputNotices.keys()]) this.removeInputNotice(key);
     for (const kept of [this.views, this.closed, this.specs, this.revealSeen, this.showBadges, this.inputSeen, this.menuRuns, this.sizeSeen]) kept.clear();
     this.showList = [];
+    this.signalSeen = 0;
     this.sizeWaiting = [];
     this.tabs = [];
     this.layout = null;
@@ -1639,10 +1668,11 @@ export class Workspace {
     parts.owner.hidden = !summary.owners.length;
     parts.watch.textContent = summary.watchers.length ? '◉ ' + summary.watchers.join(' ') : '';
     parts.watch.hidden = !summary.watchers.length;
-    // Panes of this tab with an unanswered show request; a badge follows its pane to another tab.
-    const asked = new Set([...this.showBadges.values()].map(entry => entry.id).filter(id => L.contains(tab.tree, id))).size;
-    parts.show.textContent = asked ? '● ' + asked : '';
-    parts.show.hidden = !asked;
+    // Panes of this tab with an unanswered show request or signal; a badge follows its pane to another tab.
+    const asked = R.badgeMarks([...this.showBadges.values()].filter(entry => L.contains(tab.tree, entry.id)));
+    parts.show.textContent = asked.text;
+    parts.show.hidden = !asked.state;
+    parts.show.dataset.signal = asked.state ?? '';
     const members = this.members(tab).map(view => view.info);
     const details = [`${label}: ${summary.count} pane${summary.count === 1 ? '' : 's'}`];
     if (members.length) details.push(T.paneNamesText(members));
@@ -1650,7 +1680,7 @@ export class Workspace {
     if (summary.owners.length) details.push(`input held by ${summary.owners.join(', ')}`);
     details.push(...SH.tabNotes(members));
     if (summary.watchers.length) details.push(`watched by ${summary.watchers.join(', ')}`);
-    if (asked) details.push(`${asked} show request${asked === 1 ? '' : 's'} from agents`);
+    details.push(...asked.details);
     button.title = details.join(' · ') + (tab.key === T.MAIN || tab.draft ? '' : '\nDouble-click or F2 to rename; drag to reorder') + '\nRight-click for tab actions';
     button.setAttribute('aria-label', details.join(', '));
     return button;
@@ -2084,6 +2114,13 @@ export class Workspace {
       });
     }
     $('#find').addEventListener('click', () => this.openFinder());
+    this.syncAlerts();
+    $('#alerts').addEventListener('click', async () => {
+      if (await this.alerts.toggle() === 'denied') {
+        this.notify('The browser does not allow notifications from Loom; allow them for this address in its site settings, then press the button again.', 'warn');
+      }
+      this.syncAlerts();
+    });
     const help = $('#help');
     help.title = SHORTCUT_HELP.map(([keys, what]) => `${keys}: ${what}`).join('\n');
     help.addEventListener('click', () => {
@@ -2094,6 +2131,16 @@ export class Workspace {
     $('#help-panel').replaceChildren(el('dl', {}, ...SHORTCUT_HELP.flatMap(([keys, what]) => [
       el('dt', { textContent: keys }), el('dd', { textContent: what }),
     ])));
+  }
+
+  /** The alerts button: shown where alerts can work, pressed while they are on. */
+  syncAlerts() {
+    const button = $('#alerts');
+    const { on, mode } = this.alerts;
+    button.hidden = !mode;
+    button.textContent = on ? '🔔' : '🔕';
+    button.setAttribute('aria-pressed', String(on));
+    button.title = `Alerts ${on ? 'on' : 'off'}: a system notification when an agent is done, failed or needs you while Loom is not in front`;
   }
 
   /**
@@ -2795,7 +2842,7 @@ export class Workspace {
     const rows = F.rowsFor([...this.views.values()].map(view => view.info), this.tabs);
     const groups = S.groupsFor(rows);
     const items = S.visibleItems(groups, collapsed);
-    const badged = new Set([...this.showBadges.keys()]);
+    const badged = new Map([...this.showBadges].map(([key, entry]) => [key, entry.state ?? 'show']));
     const current = this.focusedId;
     const signature = JSON.stringify([groups.map(group => [group.key, group.label, group.rows]), [...collapsed],
       this.activeKey, current, [...badged], this.listed]);
@@ -2836,7 +2883,7 @@ export class Workspace {
     head.title = `${group.label}: ${group.count} pane${group.count === 1 ? '' : 's'} · click or Enter to ${collapsed ? 'open' : 'close'}`;
     const list = el('ul', { hidden: collapsed });
     list.setAttribute('role', 'group');
-    list.append(...group.rows.map(row => this.sideRowNode(row, { show: badged.has(R.badgeKey(row)), current })));
+    list.append(...group.rows.map(row => this.sideRowNode(row, { show: badged.get(R.badgeKey(row)) ?? null, current })));
     node.append(head, list);
     return node;
   }
@@ -2848,11 +2895,12 @@ export class Workspace {
       el('span', { className: 'side-line1' },
         el('span', { className: 'side-id', textContent: '#' + row.id }),
         el('span', { className: 'side-name', textContent: row.name }),
-        ...(show ? [el('span', { className: 'side-show', textContent: 'Show' })] : [])),
+        ...(show ? [el('span', { className: 'side-show', textContent: R.BADGE_WORD[show] })] : [])),
       el('span', { className: 'side-line2', textContent: text.detail }));
     node.dataset.key = S.paneKey(row);
     node.dataset.pane = String(row.id);
     node.dataset.status = row.status ?? '';
+    if (show) node.dataset.signal = show;
     node.toggleAttribute('data-here', here);
     node.setAttribute('role', 'treeitem');
     node.setAttribute('aria-level', '2');

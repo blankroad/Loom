@@ -77,7 +77,7 @@ test('two-line rows: the group says the kind, line two does not; holder, read on
   assert.equal(text(11).detail, 'running · Main');
   assert.equal(text(7).detail, 'error · Main', 'where it is now, not its group');
   // The accessible name and tooltip carry everything, show requests included.
-  const label = text(3, { show: true }).label;
+  const label = text(3, { show: 'show' }).label;
   for (const part of ['Pane 3', 'Boot console', 'UART', 'running', 'input free', 'tab fw', 'group “fw”', 'opened by alice', 'asked you to look']) {
     assert.ok(label.includes(part), part);
   }

@@ -183,7 +183,7 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       return send(res, 200, { principal: who === 'human' ? 'human' : 'agent', agent: who === 'human' ? null : who, version: API_VERSION });
     }
     if (parts.length === 1 && parts[0] === 'panes') {
-      if (method === 'GET') return send(res, 200, { panes: workspace.list(), layout: workspace.layout() });
+      if (method === 'GET') return send(res, 200, { panes: workspace.list(), layout: workspace.layout(), signals: workspace.signals() });
       if (method === 'POST') {
         // 201 for a new pane; 200 with reused: true when the agent's purpose and group name one.
         const { pane, reused } = workspace.acquire(await body(req), who);
@@ -219,6 +219,10 @@ export function createApp({ workspace, tokens, port: configuredPort }) {
       const closed = (result.results ?? []).filter(entry => entry.result === 'closed').map(entry => entry.id);
       if (closed.length) await workspace.closed(closed);
       return send(res, 200, result);
+    }
+    if (parts.length === 1 && parts[0] === 'signals') {
+      if (method !== 'POST') throw httpError(405, 'Use POST');
+      return send(res, 201, { signal: workspace.signal(who, await body(req)) });
     }
     if (parts.length === 1 && parts[0] === 'watch') {
       if (method !== 'PUT') throw httpError(405, 'Use PUT');

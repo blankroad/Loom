@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AGENT_ID_RULE, validAgentId } from './agent-id.mjs';
 import { API_VERSION, DEFAULT_PORT, HOST, MAX_WAIT_MS, NAMING_REASONS, PURPOSE, PURPOSE_RULE, readSession, sessionFile } from './config.mjs';
 import { install, packedInfo, uninstall } from './install.mjs';
+import { hookSignal, SIGNAL_STATES, SIGNAL_TEXT_MAX, signalText } from './signal.mjs';
 import { docArgumentProblem } from './transports/doc.mjs';
 import * as wakes from './wake.mjs';
 
@@ -162,6 +163,20 @@ Commands
                                       request SEQ recorded". The window shows a notice and a badge
                                       and stays where it is; it does not mean the user saw it.
                                       Changes no input, output or layout.
+  signal done|failed|input [TEXT] [--pane ID]
+                                      Tell the user that your work is done, failed or waits for
+                                      them. Every window shows a notice with TEXT (one line, at
+                                      most 200 characters) and marks the pane and its tab; when
+                                      Loom is not in front, the desktop app and a browser with
+                                      alerts on also show a system notification. Prints "signal
+                                      SEQ recorded (done)", with "pane N: " before it for a pane;
+                                      it does not mean the user saw it. In a shell pane of Loom,
+                                      --pane is that pane unless given. At most 5 per 10 s per
+                                      agent (exit 1). To wake an agent instead: run --notify.
+  signal --hook                       For a Claude Code hook (Stop, StopFailure, Notification):
+                                      reads the event on stdin and signals done, failed or input
+                                      as LOOM_AGENT or "claude". Prints nothing and always exits
+                                      0, also when Loom does not run.
   tidy --group LABEL [--apply ID:RUN ...] [--json]
                                       Preview (closes nothing) your panes in LABEL that can be
                                       closed, exited or failed ones only, as
@@ -210,7 +225,7 @@ Commands
 Every command that talks to the server needs LOOM_AGENT (exit 2 without it) and first checks the
 server's version: another one is exit 1 with "update Loom and restart it", and nothing is changed.
 --help, install, uninstall, eth on a file and up work without a name.
-open, list, rename, show, tidy, take, share, tab, move, resize and search take only their own options. An option
+open, list, rename, show, tidy, take, share, signal, tab, move, resize and search take only their own options. An option
 value that starts with "-" goes in the --option=VALUE form (--group=-x); except in search, a
 separate word starting with "-" is never taken as a value there (exit 2).
 
@@ -226,6 +241,7 @@ Environment
                     letter; not "agent" or "human"): LOOM_AGENT=me loom list. Panes do not
                     pass a name on, so set it in each shell. up alone works as "loom-up".
   LOOM_SESSION_FILE Session file path (default ~/.loom/session.json)
+  LOOM_PANE         Set by Loom in its shell panes (ID:RUN): the pane signal names by default
   LOOM_PANE_GROUP   Default group label for open when --group is not given
   LOOM_APP          App that up starts: a .app bundle (macOS) or an executable (default: the
                     packaged app this CLI runs from, then dist/Loom.app, /Applications/Loom.app,
@@ -238,7 +254,7 @@ Environment
                        subfolders (doc_denied otherwise). Unset: any folder.
 
 Exit status: 0 success, 1 error (also another server version, a full agent, pane or empty tab
-limit, a pane or tab that is not there, a refused rename, show, resize or tidy, a document the server
+limit, a pane or tab that is not there, a refused rename, show, signal, resize or tidy, a document the server
 refuses, take on a read-only pane), 2 usage (also no LOOM_AGENT, an open without --name or a
 group, a bad tab name or ID, and a FILE without a document extension), 3 the main tab, a tab or
 pane that changed meanwhile, input owned by the user or another agent, a pane the user locked or took back (locked), sharing someone else turned on
@@ -279,6 +295,7 @@ const COMMAND_OPTIONS = {
   list: { valued: ['kind', 'group', 'by', 'status', 'input', 'name'], switches: ['json', 'details', 'mine', 'help'] },
   rename: { valued: [], switches: ['help'] },
   show: { valued: [], switches: ['help'] },
+  signal: { valued: ['pane'], switches: ['hook', 'help'], once: true },
   tidy: { valued: ['group'], switches: ['json', 'help'], many: ['apply'] },
   take: { valued: [], switches: ['force', 'help'], once: true },
   share: { valued: [], switches: ['off', 'help'], once: true },
@@ -650,6 +667,7 @@ const PROBE_MS = 2000;
 // How long one ordinary request may go unanswered (a long poll adds its own wait).
 const REQUEST_MS = 15_000;
 const PORT_GRACE_MS = 3000;
+const HOOK_REQUEST_MS = 2000; // signal --hook: the program that runs the hook waits for it
 // The name up uses when LOOM_AGENT is not set: it only asks the server whether it answers.
 const UP_AGENT = 'loom-up';
 const OTHER_VERSION = 'This Loom server does not match this loom command; update Loom and restart it, then try again. Nothing was changed';
@@ -838,6 +856,17 @@ export async function main(argv, {
     stdout.write(HELP + '\n');
     return command || flags.help ? 0 : 2;
   }
+  if (command === 'signal' && flags.hook) {
+    if (rest.length || flags.pane !== undefined) throw new CliError('signal --hook takes nothing else', 2);
+    // Inside another program's turn: silent, quick and never a failure.
+    const signal = hookSignal(await new Response(stdin).text().catch(() => ''), env);
+    const quiet = { write() {} };
+    if (signal) {
+      await main(['signal', signal.state, '--', signal.text], { env: { ...env, LOOM_AGENT: validAgentId(env.LOOM_AGENT) ? env.LOOM_AGENT : 'claude' },
+        stdout: quiet, stderr: quiet, requestMs: HOOK_REQUEST_MS }).catch(() => {});
+    }
+    return 0;
+  }
   for (const name of REMOVED_VARS) {
     if (env[name]) stderr.write('loom: ' + name + ' is no longer used and is ignored; the CLI connects through the socket in the session file\n');
   }
@@ -904,7 +933,7 @@ export async function main(argv, {
     if (status < 200 || status > 299) {
       // A missing name, purpose or group is a usage error: the message shows the fixed command.
       const usage = status === 400 && NAMING_REASONS.includes(value.reason);
-      throw Object.assign(new CliError(value.error || 'HTTP ' + status, usage ? 2 : status === 409 ? 3 : 1), { reason: value.reason });
+      throw Object.assign(new CliError(value.error || 'HTTP ' + status, usage ? 2 : status === 409 ? 3 : 1), { reason: value.reason, status });
     }
     return value;
   }
@@ -1006,6 +1035,29 @@ export async function main(argv, {
     const share = Object.fromEntries(given.map(axis => [axis, percent(flags[axis], '--' + axis)]));
     const { pane: view } = await call('/panes/' + pane + '/size', { method: 'POST', body: { run: await runOf(pane), ...share } });
     stdout.write('pane ' + view.id + ': size request ' + view.size?.seq + ' recorded\n');
+    return 0;
+  }
+
+  // loom signal done|failed|input [TEXT] [--pane ID]
+  async function signal([state, ...words]) {
+    if (!SIGNAL_STATES.includes(state)) throw new CliError('signal ' + SIGNAL_STATES.join('|') + ' [TEXT] [--pane ID]', 2);
+    const text = signalText(words.join(' '));
+    if ([...text].length > SIGNAL_TEXT_MAX) throw new CliError('The text of a signal is at most ' + SIGNAL_TEXT_MAX + ' characters', 2);
+    const post = place => call('/signals', { method: 'POST', body: { state, text, ...(place ? { pane: place } : {}) } });
+    const given = flags.pane === undefined ? null : id(flags.pane);
+    const own = given === null ? /^([1-9][0-9]{0,15}):(\S+)$/.exec(env.LOOM_PANE ?? '') : null;
+    let reply;
+    if (given !== null) reply = await post({ id: given, run: await runOf(given) });
+    else if (!own) reply = await post(null);
+    else {
+      // The shell's own pane, which may be gone or of another Loom: then the signal names none.
+      try { reply = await post({ id: Number(own[1]), run: own[2] }); } catch (error) {
+        if (![404, 409].includes(error.status)) throw error;
+        reply = await post(null);
+      }
+    }
+    const { signal: made } = reply;
+    stdout.write((made?.pane ? 'pane ' + made.pane.id + ': ' : '') + 'signal ' + made?.seq + ' recorded (' + made?.state + ')\n');
     return 0;
   }
 
@@ -1187,6 +1239,8 @@ export async function main(argv, {
       stdout.write('pane ' + view.id + ': show request ' + view.reveal?.seq + ' recorded\n');
       return 0;
     }
+    case 'signal':
+      return signal(rest);
     case 'tidy':
       return tidy();
     case 'tab':

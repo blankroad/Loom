@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { alertCommand, showAlert } from '../desktop/alert.mjs';
 import { claimInstance, instanceAddress } from '../desktop/instance.mjs';
 import { loginShellPath, mergePath, parseMarkedPath } from '../desktop/login-path.mjs';
 import { prebuildMatches } from '../desktop/pack.mjs';
@@ -146,6 +147,22 @@ test('a failed WebView2 start is retried, then opened once with a fresh folder',
   assert.deepEqual(waits, []);
 });
 
+test('a system notification gets the agent\'s text as an argument or a variable, never inside a script', async () => {
+  const message = { title: 'Loom', body: '"; $(touch /tmp/x) `id` \' -e do shell script' };
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const { program, args, env } = alertCommand(message, platform);
+    const whole = args.filter(arg => arg === message.body).length + Object.values(env).filter(value => value === message.body).length;
+    assert.equal(whole, 1, platform);
+    assert.equal(args.filter(arg => arg !== message.body && arg.includes('touch')).length, 0, platform);
+    assert.ok(program, platform);
+  }
+  assert.deepEqual(alertCommand(message, 'linux').args.slice(0, 2), ['--app-name=Loom', '--'], 'a text like an option stays text');
+  // A system without the tool: one line in the log.
+  const lines = [];
+  showAlert(message, { platform: 'linux', run: () => { throw new Error('no notify-send'); }, log: line => lines.push(line) });
+  assert.match(lines.join(), /no system notification: no notify-send/);
+});
+
 test('icons decode and pack into an .ico', () => {
   const { width, height, rgba } = decodePng(readFileSync(join(ROOT, 'desktop', 'icon', 'loom-256.png')));
   assert.equal(width, 256);
@@ -191,6 +208,13 @@ test('the app serves its window, shares the session and cleans up when the windo
 
   const cli = child(context, ['src/cli.mjs', 'list', '--json'], { ...env, LOOM_AGENT: 'tester' });
   assert.equal((await cli.ended).code, 0, cli.output());
+
+  const opened = child(context, ['src/cli.mjs', 'open', 'can', 'sim', '--name', 'can-sim', '--group', 'fw'], { ...env, LOOM_AGENT: 'tester' });
+  assert.equal((await opened.ended).code, 0, opened.output());
+  const signalled = child(context, ['src/cli.mjs', 'signal', 'done', 'BUILD OK', '--pane', '1'], { ...env, LOOM_AGENT: 'tester' });
+  assert.equal((await signalled.ended).code, 0, signalled.output());
+  const heard = await until(() => readJson(env.FAKE_WINDOW_OUT)?.signals.length && readJson(env.FAKE_WINDOW_OUT).signals, 'signal forwarded to the window');
+  assert.deepEqual(heard, [['Loom', 'Agent tester is done: BUILD OK (#1 can-sim)']]);
 
   const second = child(context, ['desktop/main.mjs'], env);
   assert.equal((await second.ended).code, 0, second.output());

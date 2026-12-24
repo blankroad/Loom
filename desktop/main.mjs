@@ -24,6 +24,7 @@ import { randomBytes } from 'node:crypto';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { signalLine } from '../web/lib/reveal.js';
 import { DEFAULT_PORT, readSession, sessionFile } from '../src/config.mjs';
 import { autoInstall } from '../src/install.mjs';
 import { startServer } from '../src/server.mjs';
@@ -110,6 +111,13 @@ async function main() {
     if (message?.type === 'shown') log('Loom desktop: window shown in ' + (Date.now() - started) + ' ms');
   });
   child.send({ type: 'open', url: running.url + '/#token=' + encodeURIComponent(browserToken), title: 'Loom' });
+
+  // The window decides whether to alert: it knows if it is in front and what the user chose.
+  running.workspace.onSignal = signal => {
+    const pane = signal.pane && running.workspace.view(running.workspace.get(signal.pane.id));
+    const body = signalLine(signal, pane ? '#' + pane.id + ' ' + (pane.name ?? pane.purpose ?? pane.title) : '');
+    if (child.connected) child.send({ type: 'signal', title: 'Loom', body });
+  };
 
   const exited = new Promise(resolve => {
     child.on('exit', async (code, signal) => {

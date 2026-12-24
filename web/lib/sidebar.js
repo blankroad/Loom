@@ -57,14 +57,17 @@ export function groupsFor(rows) {
 /** The item key of a pane row: its ID and run, so a restarted pane is another item. */
 export const paneKey = row => `p:${row.id}:${row.run ?? ''}`;
 
+const ASKED = { show: 'an agent asked you to look at it', done: 'an agent is done here', failed: 'an agent failed here', input: 'an agent needs you here' };
+
 /**
  * The text of a row. `head` is line one ("#3 Boot console"); `detail` is line two: the status,
  * input holder (You, or the agent's ID, "agent free" and "agent you" for agents with those IDs;
  * "shared" or "shared: ID" while shared; none when free), "locked" while the user's lock is on,
  * "read only" for documents and "RX only" for CAN and Ethernet captures, and the tab. `label` is
- * the accessible name and `title` the tooltip: both carry everything, the kind too.
+ * the accessible name and `title` the tooltip: both carry everything, the kind too. `show`: what an
+ * agent asked for and the user has not answered: 'show', or its signal ('done', 'failed', 'input').
  */
-export function rowText(row, { show = false } = {}) {
+export function rowText(row, { show = null } = {}) {
   const kind = kindTitle(row.kind);
   const tab = row.tabLabel ?? 'no tab';
   const access = row.kind === 'doc' ? 'read only' : row.kind === 'can' || row.kind === 'eth' ? 'RX only' : null;
@@ -77,13 +80,13 @@ export function rowText(row, { show = false } = {}) {
     `Pane ${row.id}`, row.name, kind, row.status, access ?? input, locked && 'locked against agents',
     row.tabLabel == null ? 'in no tab' : `tab ${row.tabLabel}`,
     row.group == null ? 'no group' : `group “${row.group}”`, `opened by ${by}`,
-    show ? 'an agent asked you to look at it' : null,
+    show ? ASKED[show] : null,
   ].filter(Boolean);
   const title = [
     `#${row.id} ${row.name}`, [kind, row.status, holder && `input: ${row.shared || holder.short === 'You' ? holder.short : holder.long}`, locked, access].filter(Boolean).join(' · '),
     `tab: ${tab}`, `group: ${row.group ?? '(none)'}`, `opened by: ${by}`,
     row.purpose && row.purpose !== row.name ? `purpose: ${row.purpose}` : null, row.title ? `title: ${row.title}` : null,
-    show ? 'show request: an agent asked you to look at it' : null,
+    show ? (show === 'show' ? 'show request: ' : 'signal: ') + ASKED[show] : null,
   ].filter(Boolean).join('\n');
   return { head: `#${row.id} ${row.name}`, detail, label: parts.join(', '), title };
 }

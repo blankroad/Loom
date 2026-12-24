@@ -300,6 +300,7 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
   /* Tighter spacing, so a kind with three fields (ETH) still shows every tool and a tab. */
   .topbar { gap: 4px; padding: 0 4px; }
   .newpane { gap: 2px; }
+  #alerts { display: none; }
   .topbar button:not(.tab), .topbar select { padding: 1px 4px; }
   .newpane .pane-name { width: 56px !important; }
   .newpane > input { min-width: 32px; padding: 1px 4px; }
@@ -316,6 +317,11 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 /* show requests: a badge on the tab, notices that stay */
 .tshow { font-size: 10px; color: #0b0f14; background: var(--warn); padding: 0 4px; border-radius: 3px; }
 .notice.show { border-left-color: var(--warn); }
+/* signals: done, failed, needs you (that one looks like a show request) */
+.notice[data-signal="done"] { border-left-color: var(--human); }
+.notice[data-signal="failed"] { border-left-color: var(--bad); }
+.tshow[data-signal="done"], .side-row[data-signal="done"] .side-show { background: var(--human); }
+.tshow[data-signal="failed"], .side-row[data-signal="failed"] .side-show { background: var(--bad); }
 
 /* input notices (an agent shared or took input): they stay; a button that no longer applies is
    disabled, with how the pane stands now beside it */

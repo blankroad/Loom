@@ -5,6 +5,10 @@
 // used and a badge on the pane's tab and row. The window never switches tabs or moves the focus
 // by itself; the notice's Show button does. The first successful listing after a page load is a
 // baseline: requests made before it are never replayed.
+//
+// A signal (`loom signal done|failed|input`, the `signals` of a listing: {seq, by, at, state, text,
+// pane}) goes the same way: a request with a `state` and `text`, whose pane may be none (id null).
+// The server numbers both together.
 
 const requestOf = pane => {
   const reveal = pane?.reveal;
@@ -30,6 +34,44 @@ export function planReveals(panes, { seen, baseline }) {
   return { requests: requests.sort((a, b) => a.seq - b.seq), seen: next };
 }
 
+const STATES = ['input', 'failed', 'done']; // the most pressing first
+const MARK = { input: '!', failed: '✕', done: '✓', show: '●' };
+const SAID = { input: 'needs you', failed: 'failed', done: 'is done' };
+/** The word on a pane's row in the list. */
+export const BADGE_WORD = { input: 'Needs you', failed: 'Failed', done: 'Done', show: 'Show' };
+
+/** One listing's signals newer than `after`, the last seq this window saw: { requests, after }; none on the `baseline`. */
+export function planSignals(signals, { after, baseline }) {
+  const fresh = (Array.isArray(signals) ? signals : []).filter(each => Number.isSafeInteger(each?.seq) && each.seq > after && STATES.includes(each.state));
+  return {
+    after: Math.max(after, ...fresh.map(each => each.seq)),
+    requests: baseline ? [] : fresh.map(({ seq, by, state, text, pane }) => ({
+      id: Number.isSafeInteger(pane?.id) ? pane.id : null, run: pane?.run ?? null, seq, by: typeof by === 'string' && by ? by : 'agent',
+      state, text: typeof text === 'string' ? text : '',
+    })),
+  };
+}
+
+/** What a signal says: "Agent builder is done: BUILD OK (#3 fw-build in tab fw)". `place`: the part in brackets. */
+export function signalLine({ by, state, text }, place = '') {
+  return `Agent ${by} ${SAID[state]}${text ? ': ' + text : ''}${place ? ` (${place})` : ''}`;
+}
+
+/**
+ * The marks on a tab for the badges of its panes: { text, state, details }, `state` being the most
+ * pressing one ('show' for a show request alone, null for none).
+ */
+export function badgeMarks(entries) {
+  const count = state => entries.filter(entry => (entry.state ?? 'show') === state).length;
+  const present = [...STATES, 'show'].filter(count);
+  return {
+    text: present.map(state => `${MARK[state]} ${count(state)}`).join(' '),
+    state: present[0] ?? null,
+    details: present.map(state => (state === 'show' ? `${count(state)} show request${count(state) === 1 ? '' : 's'} from agents`
+      : `${count(state)} pane${count(state) === 1 ? '' : 's'}: ${BADGE_WORD[state].toLowerCase()}`)),
+  };
+}
+
 /** One show notice per request: pane, run and seq. */
 export const noticeKey = request => `${request.id}:${request.run}:${request.seq}`;
 
@@ -37,13 +79,13 @@ export const noticeKey = request => `${request.id}:${request.run}:${request.seq}
 export const badgeKey = request => `${request.id}:${request.run}`;
 
 /**
- * One poll's show notices and badges. `state` is { list, badges }: the open notices, oldest
- * first, and a Map badgeKey → { id, run }. Every request badges its pane run, whichever tab it
+ * One poll's show notices and badges, signals included. `state` is { list, badges }: the open notices, oldest
+ * first, and a Map badgeKey → { id, run, state? }, `state` the pane's latest signal. Every request badges its pane run, whichever tab it
  * is in, the active one included. Past `max` notices the oldest fold, also within one poll; a
  * folded request keeps its badge. Then badges whose pane closed or now runs another run go, and
  * a new run's badge stays. Returns { list, badges, added, dropped, closed }: `added` are the new
  * notices to show, `dropped` the shown ones to fold, `closed` the open notices that can no
- * longer move anywhere.
+ * longer move anywhere. A signal takes the place of the same agent's open one about the same pane.
  */
 export function pollShows(state, requests, current, max) {
   const badges = new Map(state.badges);
@@ -51,7 +93,13 @@ export function pollShows(state, requests, current, max) {
   const fresh = [];
   const folded = [];
   for (const request of requests) {
-    badges.set(badgeKey(request), { id: request.id, run: request.run });
+    const state = request.state ?? badges.get(badgeKey(request))?.state; // a show request leaves the signal's mark
+    if (request.id !== null) badges.set(badgeKey(request), { id: request.id, run: request.run, ...(state ? { state } : {}) });
+    if (request.state) {
+      const earlier = list.filter(entry => entry.state && entry.by === request.by && entry.id === request.id && entry.seq !== request.seq);
+      list = list.filter(entry => !earlier.includes(entry));
+      folded.push(...earlier);
+    }
     const next = addShowNotice(list, request, max);
     if (next.list === list) continue;
     list = next.list;
@@ -90,8 +138,9 @@ export function removeNotice(list, key) {
   return list.filter(entry => noticeKey(entry) !== key);
 }
 
-/** A notice's Show button acts on the same pane run only: 'ok' or 'closed'. */
+/** A notice's Show button acts on the same pane run only: 'ok' or 'closed'. A signal about no pane has none to lose. */
 export function showState(current, { id, run }) {
+  if (id === null) return 'ok';
   const info = current.get(id);
   return info && info.run === run ? 'ok' : 'closed';
 }

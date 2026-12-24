@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { decodePng } from './png.mjs';
 
+import { showAlert } from './alert.mjs';
 import { appOrigin, externalOpenCommand, navigationDecision } from './policy.mjs';
 import { createWithRetry, fallbackDataDir, webviewDataDir } from './webview2.mjs';
 
@@ -83,6 +84,7 @@ async function open({ url, title = 'Loom' }) {
     return fail(error.message);
   }
 
+  let alerts = true; // the page tells the user's choice when it loads and when it changes
   let closing = false;
   let pump;
   // Called from native callbacks inside pumpEvents(); exit outside the pump.
@@ -103,6 +105,11 @@ async function open({ url, title = 'Loom' }) {
   app.on('application-close-requested', quit);
   win.on('close', quit);
   process.on('message', message => {
+    if (message?.type === 'signal' && alerts) {
+      let front = false;
+      try { front = win.isFocused(); } catch { /* closed */ }
+      if (!front) showAlert({ title: String(message.title), body: String(message.body) });
+    }
     if (message?.type === 'focus') { try { win.setVisible?.(true); win.focus(); } catch { /* closed */ } }
   });
 
@@ -125,6 +132,7 @@ async function open({ url, title = 'Loom' }) {
     if (dataDir) mkdirSync(dataDir, { recursive: true });
     return win.createWebview({
       url,
+      preload: 'window.loomDesktop = true;', // web/lib/alerts.js: this window shows the alerts
       enableDevtools: process.env.LOOM_DESKTOP_DEVTOOLS === '1',
       webContext: dataDir ? app.createWebContext({ dataDirectory: dataDir }) : undefined,
       navigationHandler: guard,
@@ -151,6 +159,12 @@ async function open({ url, title = 'Loom' }) {
     return fail(error.message + hint);
   }
   if (closing) return;
+  webview.onIpcMessage(message => {
+    try {
+      const { type, on } = JSON.parse(message.body.toString('utf8'));
+      if (type === 'alerts') alerts = on === true;
+    } catch { /* not from Loom's page */ }
+  });
 
   // A packaged .app shows its bundle icon. Run from a checkout, the Dock would show Node's.
   try {

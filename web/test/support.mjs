@@ -518,7 +518,7 @@ function fakeTabs(h, instance) {
  */
 export async function windowHarness(t, infos, { wide = true, instance = 'loom-1', setup = null, session = emptyStore(), local = emptyStore() } = {}) {
   const { doc, view: win } = fakePage();
-  const h = { doc, win, controls: [], inputs: [], closes: [], expected: [], opens: [], moves: [], removed: [], renames: [], tabEdits: [], asked: [], confirm: true, records: infos.map(info => ({ ...info })) };
+  const h = { doc, win, controls: [], inputs: [], closes: [], expected: [], opens: [], moves: [], removed: [], renames: [], tabEdits: [], asked: [], signals: [], confirm: true, records: infos.map(info => ({ ...info })) };
   h.session = session;
   h.local = local;
   h.tabs = fakeTabs(h, instance);
@@ -548,7 +548,7 @@ export async function windowHarness(t, infos, { wide = true, instance = 'loom-1'
   const control = name => (id, ...args) => new Promise((resolve, reject) => h.controls.push({ name, id, args, resolve, reject }));
   const viewOf = record => ({ ...record, tab: h.tabs.tabOf(record.id)?.id });
   /** What GET /api/panes answers now. */
-  h.snapshot = () => (h.old ? { panes: h.records } : { panes: h.records.map(viewOf), layout: h.tabs.copy() });
+  h.snapshot = () => (h.old ? { panes: h.records } : { panes: h.records.map(viewOf), layout: h.tabs.copy(), signals: structuredClone(h.signals) });
   /** Another run of the server, with these panes. */
   h.restart = (next, records) => {
     h.records = records.map(record => ({ ...record }));

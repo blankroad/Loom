@@ -29,6 +29,7 @@ import { DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES, PURPOSE, PURPOSE_RULE } fro
 import { ByteBuffer, OutputBuffer } from './output.mjs';
 import { Ownership, permit } from './ownership.mjs';
 import { MAIN, MAX_EMPTY_TABS, Tabs } from './tabs.mjs';
+import { SIGNAL_STATES, SIGNAL_TEXT_MAX, signalText } from './signal.mjs';
 import { openPty, shellSpec, sshArguments, sshSpec } from './transports/pty.mjs';
 import { checkSerialDevice, openUart, validateUart } from './transports/uart.mjs';
 import { openCan, validateCan } from './transports/can.mjs';
@@ -48,6 +49,10 @@ function refuseCaptureInput(pane) {
 export { DEFAULT_MAX_AGENT_PANES, DEFAULT_MAX_PANES };
 export const GROUP_MAX = 64;
 export const SHOW_INTERVAL_MS = 2000;
+// Signals (loom signal): how many the server keeps for the windows, and one agent's limit.
+export const SIGNALS_KEPT = 50;
+export const SIGNAL_BURST = 5;
+export const SIGNAL_BURST_MS = 10_000;
 // One size request (a pane's share or a tab's even split, together) per agent in this time.
 export const SIZE_INTERVAL_MS = 1000;
 // A pane's share of its tab's width or height, in whole percent.
@@ -165,7 +170,8 @@ export class Workspace {
   #keys = new Map(); // organized key -> pane
   #shown = new Map(); // agent ID -> time of its last show request
   #closing = new Map(); // pane ID -> its close, while its transport has not finished
-  #revealSeq = 0;
+  #revealSeq = 0; // show requests and signals together, so a window tells them in order
+  #signals = []; // the last SIGNALS_KEPT, oldest first
   #sized = new Map(); // agent ID -> time of its last size request, pane or tab
   #sizeSeq = 0;
   #tabs = new Tabs();
@@ -183,6 +189,7 @@ export class Workspace {
     this.docRoot = docRoot;
     this.maxPanes = maxPanes ?? DEFAULT_MAX_PANES;
     this.maxAgentPanes = Math.min(maxAgentPanes ?? DEFAULT_MAX_AGENT_PANES, this.maxPanes);
+    this.onSignal = null; // the desktop app hears of each signal here (desktop/main.mjs)
     this.now = now;
     this.platform = platform;
     this.transports = {
@@ -572,6 +579,8 @@ export class Workspace {
         eth.capture = pane.session.capture ?? eth.capture;
       } else {
         const spec = kind === 'shell' ? this.transports.shellSpec({ cols, rows }) : this.transports.sshSpec({ target, cols, rows });
+        // A program in a local shell can tell which pane it runs in (loom signal without --pane).
+        if (kind === 'shell' && spec.env) spec.env = { ...spec.env, LOOM_PANE: pane.id + ':' + pane.run };
         pane.session = this.transports.pty(spec, events, this.transports.ptyOptions);
         pane.status = 'running';
       }
@@ -644,6 +653,37 @@ export class Workspace {
     pane.reveal = { seq: ++this.#revealSeq, by: principal, at: now };
     return pane;
   }
+
+  /**
+   * A named agent tells the user that its work is done, failed or waits for them: { state, text?,
+   * pane? }, `pane` ({ id, run }) being where to look. The server keeps the last ones as
+   * { seq, by, at, state, text, pane }, and every window shows those new to it. Nothing else changes.
+   */
+  signal(principal, request = {}) {
+    only(request, ['state', 'text', 'pane'], 'A signal');
+    if (principal === 'human') throw httpError(403, 'Signals come from agents, for the user');
+    if (!SIGNAL_STATES.includes(request.state)) throw httpError(400, 'state must be one of ' + SIGNAL_STATES.join(', '));
+    if (request.text !== undefined && typeof request.text !== 'string') throw httpError(400, 'text must be a string');
+    const text = signalText(request.text ?? '');
+    if ([...text].length > SIGNAL_TEXT_MAX) throw httpError(400, 'text must be at most ' + SIGNAL_TEXT_MAX + ' characters');
+    let place = null;
+    if (request.pane !== undefined) {
+      if (request.pane === null || typeof request.pane !== 'object') throw httpError(400, 'pane must be { id, run }');
+      only(request.pane, ['id', 'run'], 'The pane of a signal');
+      const { id, run } = this.#current(request.pane.id, request.pane.run);
+      place = { id, run };
+    }
+    const now = this.now();
+    if (this.#signals.filter(each => each.by === principal && now - each.at < SIGNAL_BURST_MS).length >= SIGNAL_BURST) {
+      throw refused(429, 'Agent ' + principal + ' sent ' + SIGNAL_BURST + ' signals in ' + SIGNAL_BURST_MS / 1000 + ' s; send one when the work ends', 'rate_limited');
+    }
+    const signal = { seq: ++this.#revealSeq, by: principal, at: now, state: request.state, text, pane: place };
+    this.#signals = [...this.#signals, signal].slice(-SIGNALS_KEPT);
+    try { this.onSignal?.(structuredClone(signal)); } catch { /* the windows still show it */ }
+    return structuredClone(signal);
+  }
+
+  signals() { return structuredClone(this.#signals); }
 
   // At most one size request per agent, pane and tab requests together, every SIZE_INTERVAL_MS.
   // Records this one and returns its seq and time.

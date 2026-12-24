@@ -68,6 +68,7 @@ test -n "$PACKET" && loom eth show "$CAP" "$PACKET" --hex
 - **Binary serial data** (DLT frames and the like): `loom read ID --bytes` gives a UART pane's raw bytes as base64. Its cursor counts bytes; never mix it with the text cursor ([details](references/terminals.md#raw-uart-bytes)).
 - **Report.** Write a temporary file in the same folder and rename it over FILE; the same pane then shows the new version ([details](references/doc.md)).
 - `loom show ID` asks the user to look. The window shows a notice and a badge and stays where it is, so also give the ID in your message. It does not mean the user saw it.
+- **Tell the user when your work ends.** Run `loom signal done "BUILD OK" --pane ID` once the whole task is finished and checked, `loom signal failed "TEST rc1" --pane ID` when it cannot go on, and `loom signal input "power the board on"` when you wait for them. They see it in every window and, when Loom is not in front, as a system notification. One short line; once per task, not per step; never `done` without the completion marker. It does not mean the user saw it, and it wakes no agent (that is `run --notify`).
 - `loom resize ID --width 70` (or `--height`, both, or `--even`; `resize --even --tab TAB`) asks every window to give the pane that share of its tab or even out the tab; each window applies it to its own split ([details](references/cli.md#commands)).
 - `loom tab list`, `tab new NAME`, `tab rm TAB`, `tab rename TAB NAME`, `tab move TAB --before TAB` (or `--end`) and `move ID --tab TAB` (or `--new-tab NAME`) arrange the window's tabs for everyone; nothing is closed ([details](references/terminals.md#groups-and-tabs)).
 
@@ -84,6 +85,7 @@ test -n "$PACKET" && loom eth show "$CAP" "$PACKET" --hex
 
 ```sh
 loom release $ID                           # input you still hold
+loom signal done "BUILD OK" --pane $ID      # or failed, or input: the user hears it
 loom watch                                 # clear your watch list
 loom tidy --group fw                       # preview: candidates are your ended panes; the rest say why they stay
 loom tidy --group fw --apply ID:RUN …      # close the pairs you chose from that preview
