@@ -3,6 +3,7 @@
 // pane or delete a tab. A real Workspace on a fake page and a plain fake server (support.mjs).
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import * as L from '../lib/layout.js';
@@ -457,6 +458,41 @@ test('swap and dock inside a tab are the window\'s own and write nothing', async
   }
   await settle();
   assert.deepEqual(wrote(h), [0, 0, 0, 0, 0]);
+});
+
+test('a pane is dragged by any part of its header, but not by its controls or while its name is typed', async t => {
+  const h = await windowHarness(t, [mine(3), mine(4)]);
+  const view = h.pane(3);
+  h.pane(4).node.rect = { left: 0, top: 0, width: 100, height: 100 };
+  // The browser fires dragstart at the draggable element, whatever part of it was pressed.
+  const start = part => {
+    part.fire('pointerdown');
+    return view.head.fire('dragstart', payload());
+  };
+  assert.equal(view.head.draggable, true);
+  for (const part of [view.number, view.titleEl, view.statusEl, view.head]) {
+    const before = JSON.stringify(h.ws.tab.tree);
+    assert.equal(start(part).defaultPrevented, false, part.className);
+    h.pane(4).node.fire('dragover', { ...payload(), clientX: 50, clientY: 50 });
+    h.pane(4).node.fire('drop', { ...payload(), clientX: 50, clientY: 50 });
+    view.head.fire('dragend', payload());
+    assert.notEqual(JSON.stringify(h.ws.tab.tree), before, part.className + ': swapped');
+  }
+  for (const part of [view.renameBtn, view.ownerBtn, view.shareBtn, view.lockBtn, view.logBtn, view.moveSel, view.closeBtn]) {
+    assert.equal(start(part).defaultPrevented, true, part.className);
+    assert.deepEqual([h.ws.dragging, marks(h)], [null, 0], part.className);
+  }
+  view.startRename();
+  assert.equal(view.head.draggable, false, 'a press in the field selects its text');
+  view.finishRename(false);
+  assert.equal(view.head.draggable, true);
+  await settle();
+  assert.deepEqual(wrote(h), [0, 0, 0, 0, 0]);
+});
+
+test('an HTML document\'s frame takes no pointer while a pane is dragged, so a pane can be dropped on it', () => {
+  const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.layout:has\(\.pane\[data-dragging\]\) iframe \{ pointer-events: none; \}/);
 });
 
 test('Move to a new tab: from the header, the pane list, the finder and the ⇄ select, for an only pane too', async t => {

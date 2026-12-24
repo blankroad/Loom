@@ -15,6 +15,8 @@ const title = (h, id = 3) => h.pane(id).titleEl;
 const rowNode = (h, id) => h.doc.querySelector('#side-tree').querySelectorAll('[role="treeitem"]').find(node => node.dataset.pane === String(id));
 const groupNode = (h, key) => h.doc.querySelector('#side-tree').querySelectorAll('[role="treeitem"]').find(node => node.dataset.key === key);
 const tabButton = (h, label) => h.ws.tabs.find(tab => tab.parts.label.textContent === label).button;
+/** What a press puts off until the browser has moved the focus (the harness has its own clock). */
+const afterPress = t => t.mock.timers.tick(1);
 const sent = h => h.inputs.map(each => [each.id, each.data, each.generation, each.run]);
 const asks = h => h.controls.map(each => [each.name, each.id, ...each.args]);
 const nothingSent = h => { assert.deepEqual([h.controls.length, h.inputs.length, h.closes.length, h.opens.length, h.renames.length], [0, 0, 0, 0, 0]); };
@@ -157,12 +159,13 @@ test('a secondary press on the header starts no delayed focus; a plain one still
   const h = await windowHarness(t, [pane(held)]);
   const log = h.doc.querySelector('#find');
   log.focus();
-  title(h).fire('pointerdown', { button: 2 });
-  title(h).fire('pointerdown', { button: 0, ctrlKey: true });
-  await settle();
+  for (const init of [{ button: 2 }, { button: 0, ctrlKey: true }]) {
+    assert.equal(title(h).fire('mousedown', init).defaultPrevented, true, 'nor does the browser move it');
+  }
+  afterPress(t);
   assert.equal(h.doc.activeElement, log);
-  title(h).fire('pointerdown', { button: 0 });
-  await settle();
+  title(h).fire('mousedown', { button: 0 });
+  afterPress(t);
   assert.equal(h.doc.activeElement, body(h));
 });
 
@@ -405,6 +408,31 @@ test('swap and move: from the submenu, as the ⇄ select does it; the panes and 
   assert.equal(h.ws.tabOf(3).key, 't1');
   assert.equal(h.ws.activeKey, 't1', 'it goes along, as from the select');
   assert.ok(h.pane(3) === views[0] && h.pane(4) === views[1], 'the same panes');
+  nothingSent(h);
+});
+
+test('swap and move from inside the pane: a terminal, an ended pane\'s strip, its log and a document', async t => {
+  const h = await windowHarness(t, [pane(held), pane({ id: 4, run: 'run-4', status: 'exited' }), docPane(6), agentPane(5, { group: 'lab' })]);
+  await h.relist();
+  h.showDoc(6, '# Report');
+  const order = () => h.ws.tabs[0].page.querySelectorAll('.pane').map(node => Number(node.dataset.pane));
+  const places = { terminal: [3, () => body(h)], ended: [4, () => h.pane(4).endedText], document: [6, () => h.pane(6).docView.mdRoot] };
+  for (const [name, [id, target]] of Object.entries(places)) {
+    const other = id === 3 ? 4 : 3;
+    const before = order();
+    target().rightClick();
+    choose(h, 'swap:' + other, 'move');
+    assert.deepEqual(order(), before.map(each => (each === id ? other : each === other ? id : each)), name);
+  }
+  assert.deepEqual(h.moves, []);
+  h.pane(3).toggleLog(true);
+  h.pane(3).logView.scroller.rightClick();
+  choose(h, 'tab:t1', 'move');
+  await settle();
+  body(h, 5).rightClick();
+  choose(h, 'tab:new', 'move');
+  await settle();
+  assert.deepEqual(h.moves, [[3, { tab: 't1' }], [5, { newTab: {} }]]);
   nothingSent(h);
 });
 
@@ -945,10 +973,10 @@ test('fix 4: the name of a pane takes the keyboard, opens the header menu, and a
   h.key('Enter', { repeat: true });
   assert.equal(h.menus().length, 0);
   body(h).focus();
-  assert.equal(name.fire('mousedown', { button: 0 }).defaultPrevented, true, 'a press does not move the keyboard to the name');
+  assert.equal(name.fire('mousedown', { button: 0 }).defaultPrevented, false, 'preventing it would prevent dragging the pane by its name');
   name.press();
-  await settle();
-  assert.ok(h.doc.activeElement === body(h));
+  afterPress(t);
+  assert.ok(h.doc.activeElement === body(h), 'the keyboard is back in the terminal');
   assert.equal(h.menus().length, 0);
   nothingSent(h);
   h.pane(3).startRename();
@@ -1365,7 +1393,7 @@ test('log: times, latest, save and the filter stay with its bar, and the way bac
   // With a filter on, not at the end: where each of the six items was offered.
   logView.setFilter('alpha');
   h.drawLog(6)[0].rightClick();
-  assert.deepEqual(h.items().map(node => node.dataset.item), ['copyLine', 'copyTimed', 'copy', 'filterLog']);
+  assert.deepEqual(h.items().map(node => node.dataset.item), ['copyLine', 'copyTimed', 'copy', 'filterLog', 'move']);
   h.key('Escape');
   for (const node of [logView.bar, logView.filter, logView.stamps, logView.tail, logView.saveText, logView.saveRaw]) {
     assert.equal(node.rightClick().defaultPrevented, false, 'the bar keeps the browser\'s menu');
@@ -1453,7 +1481,7 @@ test('document: by keyboard, the page has the strip\'s items too; a focused link
     h.selection.removeAllRanges();
     docView.body.focus();
     h.key(key, init);
-    assert.deepEqual(h.items().map(node => node.dataset.item), ['copy', 'selectAll', 'copyPath', 'copyFile', 'log'], key);
+    assert.deepEqual(h.items().map(node => node.dataset.item), ['copy', 'selectAll', 'copyPath', 'copyFile', 'move', 'log'], key);
     h.key('Escape');
     assert.equal(h.doc.activeElement, docView.body);
     const code = docView.mdRoot.querySelector('pre').firstElementChild;
@@ -1496,7 +1524,7 @@ test('document: the strip, an empty or failed one and an HTML one give the path 
       const places = [docView.parts.path, docView.parts.file, docView.strip, ...(what === 'html' ? [] : [docView.empty, docView.body])];
       for (const place of places) {
         place.rightClick();
-        assert.deepEqual(h.items().map(node => node.dataset.item), ['copyPath', 'copyFile', 'log']);
+        assert.deepEqual(h.items().map(node => node.dataset.item), ['copyPath', 'copyFile', 'move', 'log']);
         h.key('Escape');
       }
       docView.body.focus();

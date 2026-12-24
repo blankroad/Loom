@@ -171,8 +171,7 @@ export class PaneView {
   }
 
   buildDom() {
-    this.grip = el('span', { className: 'grip', draggable: true, tabIndex: -1 });
-    this.grip.title = 'Drag onto another pane: centre swaps, an edge docks beside it. Drag onto a tab to move it there, or onto + or the space beside it for a new tab';
+    this.grip = el('span', { className: 'grip' });
     this.number = el('b', { className: 'num' });
     this.kind = el('span', { className: 'kind' });
     this.grip.append(this.number, this.kind);
@@ -210,9 +209,12 @@ export class PaneView {
     // One row in a wide pane. A narrow pane (style.css @container pane) wraps at the break:
     // number, name, rename, move and close stay on the first row; status, creator, marks,
     // input holder, Share, Lock and log go to the second.
-    this.head = el('header', { className: 'phead' },
+    // The whole header drags the pane (app.js bindDrag), but not from its controls or the name field.
+    this.head = el('header', { className: 'phead', draggable: true },
       this.grip, this.titleEl, this.detailEl, this.renameInput, this.renameBtn, this.statusEl, this.agentMade, this.dirtyEl, this.watchEl,
       el('span', { className: 'spacer' }), this.ownerBtn, this.shareBtn, this.lockBtn, this.logBtn, this.moveSel, this.closeBtn, el('span', { className: 'pbreak' }));
+
+    this.head.title = 'Drag onto another pane: centre swaps, an edge docks beside it. Drag onto a tab to move it there, or onto + or the space beside it for a new tab. Right-click for more';
 
     this.screen = el('div', { className: 'screen' });
     this.endedText = el('span');
@@ -230,14 +232,23 @@ export class PaneView {
 
     this.node.addEventListener('focusin', () => this.ws.focus(this.id, { fromDom: true }));
     this.node.addEventListener('pointerdown', () => this.ws.focus(this.id, { fromDom: true }), true);
-    this.head.addEventListener('pointerdown', event => {
-      // A right-click (or Control+click on macOS) is for the header's menu, which takes the focus.
-      if (event.button || event.ctrlKey || event.target.closest('button,select,input')) return;
-      queueMicrotask(() => this.focusContent());
+    const control = event => event.target.closest('button,select,input');
+    let onControl = false; // the last press in the header was on one of its controls
+    this.head.addEventListener('pointerdown', event => { onControl = !!control(event); });
+    this.head.addEventListener('dragstart', event => {
+      // A click on a control that slips a few pixels stays a click.
+      if (onControl) { event.preventDefault(); event.stopPropagation(); }
     });
-    // A pointer press on the name goes to the pane, as on the rest of the header: it leaves the
-    // keyboard to the terminal. Enter, Space or a screen reader's press (detail 0) open the menu.
-    this.titleEl.addEventListener('mousedown', event => event.preventDefault());
+    // A press on the header, its name included, leaves the keyboard to the terminal. The browser
+    // focuses the name or the pane element after this event, and preventing that would prevent the
+    // drag too, so the focus goes back after it. A right-click (or Control+click on macOS) is for
+    // the header's menu, which takes the focus. Enter, Space or a screen reader's press (detail 0)
+    // on the name open that menu.
+    this.head.addEventListener('mousedown', event => {
+      if (control(event)) return;
+      if (event.button || event.ctrlKey) event.preventDefault();
+      else setTimeout(() => { if (!this.disposed && !this.renaming) this.focusContent(); }, 0);
+    });
     const openMenu = () => this.ws.openPaneMenu(this, 'head', null, this.titleEl);
     this.titleEl.addEventListener('click', event => { if (!event.detail) openMenu(); });
     this.titleEl.addEventListener('keydown', event => {
@@ -342,6 +353,7 @@ export class PaneView {
     this.titleEl.title = [shown.name, shown.detail].filter(Boolean).join(' — ') + (this.termTitle ? ` — ${this.termTitle}` : '');
     this.titleEl.setAttribute('aria-label', `${shown.name}, pane ${this.id} actions`);
     this.titleEl.hidden = !!this.renaming;
+    this.head.draggable = !this.renaming; // a press in the name field selects its text
     this.detailEl.textContent = shown.detail ?? '';
     this.detailEl.hidden = !!this.renaming || !shown.detail;
     this.renameBtn.hidden = !!this.renaming;

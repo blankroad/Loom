@@ -161,12 +161,14 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 .pane[data-owner="agent"] { border-color: #3c6a99; }
 .pane[data-owner="agent"][data-focused] { border-color: var(--agent); }
 .pane[data-dragging] { opacity: .55; }
-.phead { display: flex; align-items: center; gap: 5px; height: 20px; padding: 0 3px 0 2px; background: var(--head); border-bottom: 1px solid var(--line); flex: none; font-size: 11px; white-space: nowrap; overflow: hidden; }
+/* An HTML document's frame would keep the drag to itself, so nothing could be dropped on its pane. */
+.layout:has(.pane[data-dragging]) iframe { pointer-events: none; }
+.phead { display: flex; align-items: center; gap: 5px; height: 20px; padding: 0 3px 0 2px; background: var(--head); border-bottom: 1px solid var(--line); flex: none; font-size: 11px; white-space: nowrap; overflow: hidden; cursor: grab; -webkit-user-select: none; user-select: none; }
+.phead:active { cursor: grabbing; }
 .phead button, .phead select { min-height: 16px; height: 16px; padding: 0 4px; font-size: 10.5px; line-height: 14px; border-color: transparent; background: transparent; }
 .phead button[aria-disabled="true"] { opacity: .5; cursor: default; }
 .phead button:hover:enabled,.phead select:hover:enabled { background: #22303d; border-color: var(--line); }
-.grip { display: inline-flex; align-items: center; gap: 4px; cursor: grab; padding: 0 3px; border-radius: 3px; user-select: none; }
-.grip:active { cursor: grabbing; }
+.grip { display: inline-flex; align-items: center; gap: 4px; padding: 0 3px; border-radius: 3px; }
 .grip:hover { background: #1c2631; }
 .num { font: 600 11px var(--mono); color: var(--human); }
 .pane[data-owner="agent"] .num { color: var(--agent); }
@@ -305,7 +307,7 @@ button:disabled, select:disabled { opacity: .45; cursor: default; }
 
 /* pane names: the name first, kind and target dimmed; inline name editor */
 .pdetail { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 3 auto; color: var(--muted); font-size: 10px; }
-.prename { height: 16px; min-height: 16px; width: 160px; padding: 0 4px; font-size: 11px; }
+.prename { -webkit-user-select: text; user-select: text; height: 16px; min-height: 16px; width: 160px; padding: 0 4px; font-size: 11px; }
 .phead .rename { color: var(--muted); }
 .pane[data-highlight] { animation: loom-highlight 1.6s ease-out; }
 @keyframes loom-highlight { 0%, 40% { box-shadow: inset 0 0 0 2px var(--warn); border-color: var(--warn); } 100% { box-shadow: none; } }

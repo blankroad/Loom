@@ -304,8 +304,8 @@ test('keys: the context key and Shift+F10, not with other modifiers, not while c
 
 const byId = items => Object.fromEntries(items.filter(item => !item.separator).map(item => [item.id, item]));
 const ids = items => items.map(item => (item.separator ? '|' : item.id));
-const term = (info, extra = {}) => M.terminalMenu(info, { selection: '', mark: inputMark(info), busy: false, current: true, ...extra });
 const moves = M.moveChoices(3, [{ id: 3, info: pane() }, { id: 5, info: pane({ id: 5, name: 'fw' }) }], [{ key: 't1', label: 'lab' }]);
+const term = (info, extra = {}) => M.terminalMenu(info, { selection: '', mark: inputMark(info), busy: false, current: true, moves, ...extra });
 const head = (info, extra = {}) => M.headMenu(info, { busy: false, current: true, logShown: false, moves, ...extra });
 const row = (info, extra = {}) => M.rowMenu(info, { busy: false, current: false, moves, ...extra });
 
@@ -384,7 +384,7 @@ test('every kind in every state: the entries, their state, and the input command
 });
 
 test('terminal body: the order, the selection, the hints, and what Clear screen says', () => {
-  assert.deepEqual(ids(term(pane(held))), ['copy', 'paste', 'selectAll', 'latest', '|', 'release', '|', 'log', '|', 'clear']);
+  assert.deepEqual(ids(term(pane(held))), ['copy', 'paste', 'selectAll', 'latest', '|', 'release', '|', 'move', 'log', '|', 'clear']);
   const none = byId(term(pane(held)));
   assert.equal(none.copy.disabled, true);
   assert.match(none.copy.reason, /select/i);
@@ -437,13 +437,23 @@ test('swap or move: the panes of the tab, then the other tabs, as the header sel
   assert.ok(only.disabled && only.reason);
 });
 
+test('swap or move is the same in every menu of a pane, wherever it is opened', () => {
+  const { move } = byId(head(pane()));
+  const others = {
+    terminal: term(pane()), capture: M.captureMenu(pane({ kind: 'eth' }), { selection: '', current: true, alternate: false, moves }),
+    log: M.logMenu({ line: null, text: '', words: '', crosses: false, moves }), document: M.docMenu(pane({ kind: 'doc' }), { markdown: true, text: '', current: true, moves }),
+    ended: M.endedMenu(pane({ status: 'exited' }), { canReopen: true, moves }), row: row(pane()),
+  };
+  for (const [name, items] of Object.entries(others)) assert.deepEqual(byId(items).move, move, name);
+});
+
 test('ended strip: Save log, Reopen when the pane can, and Close last', () => {
   const info = pane({ status: 'exited' });
-  assert.deepEqual(ids(M.endedMenu(info, { canReopen: true })), ['save', 'reopen', '|', 'close']);
-  assert.match(byId(M.endedMenu(info, { canReopen: true })).reopen.note, /new session.*takes input/i);
-  assert.doesNotMatch(byId(M.endedMenu({ ...info, kind: 'can' }, { canReopen: true })).reopen.note, /input/);
-  assert.deepEqual(ids(M.endedMenu(info, { canReopen: false })), ['save', '|', 'close']);
-  assert.deepEqual(ids(M.endedMenu({ ...info, kind: 'doc' }, { canReopen: true })), ['save', '|', 'close']);
+  assert.deepEqual(ids(M.endedMenu(info, { canReopen: true, moves })), ['save', 'reopen', '|', 'move', '|', 'close']);
+  assert.match(byId(M.endedMenu(info, { canReopen: true, moves })).reopen.note, /new session.*takes input/i);
+  assert.doesNotMatch(byId(M.endedMenu({ ...info, kind: 'can' }, { canReopen: true, moves })).reopen.note, /input/);
+  assert.deepEqual(ids(M.endedMenu(info, { canReopen: false, moves })), ['save', '|', 'move', '|', 'close']);
+  assert.deepEqual(ids(M.endedMenu({ ...info, kind: 'doc' }, { canReopen: true, moves })), ['save', '|', 'move', '|', 'close']);
 });
 
 test('pane list and tab: the order and words', () => {
@@ -465,8 +475,8 @@ const INPUT_ITEMS = ['paste', 'take', 'release', 'share', 'lock'];
 
 test('capture body: the order, no input command, and a filter for one selected line only', () => {
   for (const kind of ['can', 'eth']) {
-    const items = extra => M.captureMenu(pane({ kind }), { selection: '', current: true, alternate: false, ...extra });
-    assert.deepEqual(ids(items()), ['copy', 'selectAll', 'latest', '|', 'filterLog', 'log', '|', 'clear']);
+    const items = extra => M.captureMenu(pane({ kind }), { selection: '', current: true, alternate: false, moves, ...extra });
+    assert.deepEqual(ids(items()), ['copy', 'selectAll', 'latest', '|', 'filterLog', '|', 'move', 'log', '|', 'clear']);
     for (const id of INPUT_ITEMS) assert.equal(byId(items())[id], undefined, id);
     const none = byId(items());
     assert.ok(none.copy.disabled && none.filterLog.disabled && none.copy.reason && none.filterLog.reason);
@@ -484,11 +494,11 @@ test('capture body: the order, no input command, and a filter for one selected l
 });
 
 test('full log: the line and the selection; what the bar above it does is not repeated', () => {
-  const state = { line: null, text: '', words: '', crosses: false };
+  const state = { line: null, text: '', words: '', crosses: false, moves };
   const items = extra => M.logMenu({ ...state, ...extra });
-  assert.deepEqual(ids(items()), ['copy', 'filterLog']);
+  assert.deepEqual(ids(items()), ['copy', 'filterLog', '|', 'move']);
   const line = { text: 'boot ok', timed: '14:02:00.000  boot ok' };
-  assert.deepEqual(ids(items({ line })), ['copyLine', 'copyTimed', '|', 'copy', 'filterLog']);
+  assert.deepEqual(ids(items({ line })), ['copyLine', 'copyTimed', '|', 'copy', 'filterLog', '|', 'move']);
   assert.deepEqual([byId(items({ line })).copyLine.copy, byId(items({ line })).copyTimed.copy], [line.text, line.timed]);
   const blank = byId(items({ line: { text: '', timed: '14:02:00.000  ' } }));
   assert.deepEqual([!!blank.copyLine.disabled, !!blank.copyTimed.disabled], [true, false], 'nothing to copy in an empty line but its time');
@@ -503,18 +513,18 @@ test('full log: the line and the selection; what the bar above it does is not re
 test('document: the selection, a link, a code block, and the source strip', () => {
   const source = { path: '/tmp/out/report.md', file: 'report.md' };
   const md = { source: null, text: '', crosses: false, link: null, code: null };
-  const items = (about, current = true) => M.docMenu(pane({ kind: 'doc' }), { ...about, current });
-  assert.deepEqual(ids(items({ ...md, markdown: true })), ['copy', 'selectAll', '|', 'log']);
-  assert.deepEqual(ids(items({ ...md, markdown: true, source })), ['copy', 'selectAll', '|', 'copyPath', 'copyFile', '|', 'log']);
+  const items = (about, current = true) => M.docMenu(pane({ kind: 'doc' }), { ...about, current, moves });
+  assert.deepEqual(ids(items({ ...md, markdown: true })), ['copy', 'selectAll', '|', 'move', 'log']);
+  assert.deepEqual(ids(items({ ...md, markdown: true, source })), ['copy', 'selectAll', '|', 'copyPath', 'copyFile', '|', 'move', 'log']);
   const link = { href: 'https://example.com/a' };
-  assert.deepEqual(ids(items({ ...md, markdown: true, link })), ['openLink', 'copyLink', '|', 'copy', 'selectAll', '|', 'log']);
+  assert.deepEqual(ids(items({ ...md, markdown: true, link })), ['openLink', 'copyLink', '|', 'copy', 'selectAll', '|', 'move', 'log']);
   assert.equal(byId(items({ ...md, markdown: true, link })).copyLink.copy, 'https://example.com/a');
   assert.equal(byId(items({ ...md, markdown: true, link })).openLink.link, link);
-  assert.deepEqual(ids(items({ ...md, markdown: true, code: 'make' })), ['copyCode', '|', 'copy', 'selectAll', '|', 'log']);
+  assert.deepEqual(ids(items({ ...md, markdown: true, code: 'make' })), ['copyCode', '|', 'copy', 'selectAll', '|', 'move', 'log']);
   assert.ok(byId(items({ ...md, markdown: true, code: '' })).copyCode.disabled);
-  assert.deepEqual(ids(items({ ...md, source })), ['copyPath', 'copyFile', '|', 'log']);
+  assert.deepEqual(ids(items({ ...md, source })), ['copyPath', 'copyFile', '|', 'move', 'log']);
   assert.deepEqual([byId(items({ ...md, source })).copyPath.copy, byId(items({ ...md, source })).copyFile.copy], [source.path, source.file]);
-  assert.deepEqual(ids(items({ ...md, source: { path: '', file: '' } })), ['log'], 'nothing shown, nothing to copy');
+  assert.deepEqual(ids(items({ ...md, source: { path: '', file: '' } })), ['move', 'log'], 'nothing shown, nothing to copy');
   assert.ok(byId(items({ ...md, markdown: true })).copy.disabled);
   assert.match(byId(items({ ...md, markdown: true, crosses: true })).copy.reason, /beyond this document/);
   for (const each of items({ ...md, markdown: true, source, link, code: 'x' })) assert.ok(![...INPUT_ITEMS, 'clear', 'close'].includes(each.id), each.id);

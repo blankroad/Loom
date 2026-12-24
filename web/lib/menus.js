@@ -100,7 +100,7 @@ function moveItem(choices) {
  * A shell, SSH or UART screen. `selection` is its text now, `mark` what typing is sent under
  * (lib/share.js inputMark) and `alternate` whether a full-screen program is on.
  */
-export function terminalMenu(info, { selection, mark, busy, current, alternate }) {
+export function terminalMenu(info, { selection, mark, busy, current, alternate, moves }) {
   return groups(
     [
       { ...copyItem('copy', 'Copy selection', selection, 'Select text first'), hint: 'Ctrl+Shift+C' },
@@ -109,20 +109,21 @@ export function terminalMenu(info, { selection, mark, busy, current, alternate }
       { id: 'latest', label: 'Scroll to latest' },
     ],
     [inputItem(info, { busy, current })],
-    [logItem(current)],
+    [moveItem(moves), logItem(current)],
     [clearItem(alternate)],
   );
 }
 
 /** A CAN or Ethernet capture's screen: it takes no input. */
-export function captureMenu(info, { selection, current, alternate }) {
+export function captureMenu(info, { selection, current, alternate, moves }) {
   return groups(
     [
       { ...copyItem('copy', 'Copy selection', selection, 'Select text first'), hint: 'Ctrl+Shift+C' },
       { id: 'selectAll', label: 'Select all' },
       { id: 'latest', label: 'Scroll to latest' },
     ],
-    [filterItem('Filter log by selection', selection), logItem(current)],
+    [filterItem('Filter log by selection', selection)],
+    [moveItem(moves), logItem(current)],
     [clearItem(alternate)],
   );
 }
@@ -132,11 +133,12 @@ export function captureMenu(info, { selection, current, alternate }) {
  * drawn, { text, timed }, or null. `text` is the selection as shown, `words` the same without the
  * times, `crosses` whether it goes on outside this log. What the bar above the log does is not repeated.
  */
-export function logMenu({ line, text, words, crosses }) {
+export function logMenu({ line, text, words, crosses, moves }) {
   const why = crosses ? 'The selection goes beyond this log' : 'Select text first';
   return groups(
     line ? [copyItem('copyLine', 'Copy line', line.text, 'The line is empty'), copyItem('copyTimed', 'Copy line with time', line.timed)] : [],
     [copyItem('copy', 'Copy selection', text, why), filterItem('Filter by selection', words, why)],
+    [moveItem(moves)],
   );
 }
 
@@ -145,13 +147,13 @@ export function logMenu({ line, text, words, crosses }) {
  * selected `text` and the `link` ({ href, … }) or `code` block it was opened on; `source`: the
  * path and file name as the strip shows them, where the menu offers those.
  */
-export function docMenu(info, { markdown, text, crosses, link, code, source, current }) {
+export function docMenu(info, { markdown, text, crosses, link, code, source, current, moves }) {
   return groups(
     link ? [{ id: 'openLink', label: 'Open link', link }, copyItem('copyLink', 'Copy link address', link.href)] : [],
     code == null ? [] : [copyItem('copyCode', 'Copy code block', code, 'The code block is empty')],
     markdown ? [copyItem('copy', 'Copy selection', text, crosses ? 'The selection goes beyond this document' : 'Select text first'), { id: 'selectAll', label: 'Select all' }] : [],
     [...(source?.path ? [copyItem('copyPath', 'Copy path', source.path)] : []), ...(source?.file ? [copyItem('copyFile', 'Copy file name', source.file)] : [])],
-    [logItem(current)],
+    [moveItem(moves), logItem(current)],
   );
 }
 
@@ -165,9 +167,9 @@ export function headMenu(info, { busy, current, logShown, moves }) {
 }
 
 /** The strip of a pane that exited or failed. */
-export function endedMenu(info, { canReopen }) {
+export function endedMenu(info, { canReopen, moves }) {
   const note = takesInput(info.kind) ? 'Starts a new session and takes input in it' : 'Starts a new capture';
-  return groups([saveItem, ...(info.kind !== 'doc' && canReopen ? [{ id: 'reopen', label: 'Reopen', note }] : [])], [closeItem(info)]);
+  return groups([saveItem, ...(info.kind !== 'doc' && canReopen ? [{ id: 'reopen', label: 'Reopen', note }] : [])], [moveItem(moves)], [closeItem(info)]);
 }
 
 /** A pane's row in the pane list or the finder. */

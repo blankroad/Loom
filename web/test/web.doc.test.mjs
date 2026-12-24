@@ -1084,9 +1084,9 @@ test('a document pane has no terminal, input queue or resize watch; DOC and read
     // Ended: no Reopen for a document.
     view.update({ status: 'exited' });
     assert.equal(view.reopenBtn.hidden, true);
-    // Header pointer down gives focus back to the page body (also after a click in a frame).
-    view.head.dispatch('pointerdown');
-    await settle();
+    // A press on the header gives focus back to the page body (also after a click in a frame).
+    view.head.dispatch('mousedown');
+    await later();
     assert.equal(globalThis.document.activeElement, view.docView.body);
     // The browser then focuses the pane element itself (mousedown on a non-focusable part of the
     // header): that focus goes on to the document body too.

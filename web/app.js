@@ -1798,10 +1798,11 @@ export class Workspace {
     };
     const current = id === this.focusedId;
     const state = { busy: this.inputBusy(id), current };
+    const moves = this.movesOf(view);
     if (area === 'term' || area === 'capture') {
       // xterm has put its helper textarea under the pointer for the browser's menu.
       view.term.settleHelper();
-      const screen = { ...state, selection: view.term.selection(), alternate: view.term.fullScreen };
+      const screen = { ...state, moves, selection: view.term.selection(), alternate: view.term.fullScreen };
       return this.openPaneItems(view, {
         label: `Pane ${id} ${area === 'term' ? 'terminal' : 'capture'} actions`, at: at ?? cornerOf(view.screen), opener: () => view.term?.field, back,
         items: area === 'term' ? M.terminalMenu(info, { ...screen, mark: view.inputMark() }) : M.captureMenu(info, screen),
@@ -1812,7 +1813,7 @@ export class Workspace {
       const { row, ...about } = logView.menuAbout(at ? from : null);
       return this.openPaneItems(view, {
         label: `Pane ${id} log actions`, at: at ?? (row ? null : cornerOf(logView.scroller)), anchor: row, opener: () => logView.scroller, back,
-        items: M.logMenu(about),
+        items: M.logMenu({ ...about, moves }),
       });
     }
     if (area === 'doc') {
@@ -1820,16 +1821,16 @@ export class Workspace {
       const about = docView.menuAbout(from, { byKey: !at });
       return this.openPaneItems(view, {
         label: `Pane ${id} document actions`, at: at ?? (about.link ? null : cornerOf(docView.body)), anchor: about.link?.anchor, opener: () => docView.body, from, back,
-        items: M.docMenu(info, { ...about, current }),
+        items: M.docMenu(info, { ...about, current, moves }),
       });
     }
     if (area === 'head') {
       return this.openPaneItems(view, {
         label: `Pane ${id} actions`, at, anchor: from, opener: () => view.titleEl, from, back,
-        items: M.headMenu(info, { ...state, logShown: view.logView.visible, moves: this.movesOf(view) }),
+        items: M.headMenu(info, { ...state, logShown: view.logView.visible, moves }),
       });
     }
-    return this.openPaneItems(view, { label: `Pane ${id} ended actions`, at, anchor: from, opener: () => view.ended, from, back, items: M.endedMenu(info, { canReopen: this.canReopen(id) }) });
+    return this.openPaneItems(view, { label: `Pane ${id} ended actions`, at, anchor: from, opener: () => view.ended, from, back, items: M.endedMenu(info, { canReopen: this.canReopen(id), moves }) });
   }
 
   /** The finder's menu: the result under the pointer, or by the keyboard the selected one. It has the pane list's items. */
@@ -2361,7 +2362,7 @@ export class Workspace {
   }
 
   /**
-   * Drag a pane by its header grip: drop in the centre swaps, near an edge docks beside, dropping on
+   * Drag a pane by its header: drop in the centre swaps, near an edge docks beside, dropping on
    * another tab moves it there, and on + or the space beside it to a new tab.
    */
   bindDrag() {
@@ -2377,8 +2378,7 @@ export class Workspace {
     };
     const clear = () => { for (const n of document.querySelectorAll('#layout [data-drop]')) delete n.dataset.drop; };
     this.root.addEventListener('dragstart', event => {
-      const grip = event.target.closest?.('.grip');
-      const pane = grip?.closest('.pane');
+      const pane = event.target.closest?.('.phead')?.closest('.pane');
       const view = this.views.get(Number(pane?.dataset.pane));
       if (!view) return;
       this.dragging = { id: view.id, run: view.info.run };
@@ -2386,7 +2386,7 @@ export class Workspace {
       event.dataTransfer.effectAllowed = 'move';
       pane.dataset.dragging = '';
     });
-    // On the window: the pane may be in another tab by then. A drag's end that a removed grip never
+    // On the window: the pane may be in another tab by then. A drag's end that a removed header never
     // sends is made up for by the next press.
     window.addEventListener('dragend', () => this.endDrag());
     window.addEventListener('pointerdown', () => { if (this.dragging || this.tabDragging) this.endDrag(); }, true);
