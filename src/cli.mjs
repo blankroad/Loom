@@ -166,7 +166,8 @@ Commands
   signal done|failed|input [TEXT] [--pane ID]
                                       Tell the user that your work is done, failed or waits for
                                       them. Every window shows a notice with TEXT (one line, at
-                                      most 200 characters) and marks the pane and its tab; when
+                                      most 200 characters) and marks the pane and its tab, but
+                                      not while the user is in that pane with Loom in front; when
                                       Loom is not in front, the desktop app and a browser with
                                       alerts on also show a system notification. Prints "signal
                                       SEQ recorded (done)", with "pane N: " before it for a pane;
@@ -175,8 +176,9 @@ Commands
                                       agent (exit 1). To wake an agent instead: run --notify.
   signal --hook                       For a Claude Code hook (Stop, StopFailure, Notification):
                                       reads the event on stdin and signals done, failed or input
-                                      as LOOM_AGENT or "claude". Prints nothing and always exits
-                                      0, also when Loom does not run.
+                                      as LOOM_AGENT, else "claude-" and the start of the session
+                                      ID. Prints nothing and always exits 0, also when Loom does
+                                      not run.
   tidy --group LABEL [--apply ID:RUN ...] [--json]
                                       Preview (closes nothing) your panes in LABEL that can be
                                       closed, exited or failed ones only, as
@@ -667,7 +669,7 @@ const PROBE_MS = 2000;
 // How long one ordinary request may go unanswered (a long poll adds its own wait).
 const REQUEST_MS = 15_000;
 const PORT_GRACE_MS = 3000;
-const HOOK_REQUEST_MS = 2000; // signal --hook: the program that runs the hook waits for it
+const HOOK_MS = 2000; // signal --hook, all its requests together: it may run inside another program's turn
 // The name up uses when LOOM_AGENT is not set: it only asks the server whether it answers.
 const UP_AGENT = 'loom-up';
 const OTHER_VERSION = 'This Loom server does not match this loom command; update Loom and restart it, then try again. Nothing was changed';
@@ -845,7 +847,7 @@ async function up(flags, { env, stdout, stderr, launch = spawn }) {
 }
 
 export async function main(argv, {
-  env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin, requestMs = REQUEST_MS,
+  env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin, requestMs = REQUEST_MS, giveUp,
   cwd = process.cwd(), platform = process.platform,
 } = {}) {
   // Find the command without failing first, then read the line with that command's own options.
@@ -862,8 +864,8 @@ export async function main(argv, {
     const signal = hookSignal(await new Response(stdin).text().catch(() => ''), env);
     const quiet = { write() {} };
     if (signal) {
-      await main(['signal', signal.state, '--', signal.text], { env: { ...env, LOOM_AGENT: validAgentId(env.LOOM_AGENT) ? env.LOOM_AGENT : 'claude' },
-        stdout: quiet, stderr: quiet, requestMs: HOOK_REQUEST_MS }).catch(() => {});
+      await main(['signal', signal.state, '--', signal.text], { env: { ...env, LOOM_AGENT: signal.by },
+        stdout: quiet, stderr: quiet, giveUp: AbortSignal.timeout(HOOK_MS) }).catch(() => {});
     }
     return 0;
   }
@@ -892,13 +894,13 @@ export async function main(argv, {
 
   // One request: { status, value } whatever the status.
   // strict: a reply whose body cannot be read is an error (search), not an empty object.
-  // Every request ends: a caller's signal (search) bounds it, otherwise requestMs plus the
+  // Every request ends: a caller's signal (search) or the whole command's (giveUp) bounds it, otherwise requestMs plus the
   // long-poll wait the path asks the server for (?wait=MS on output reads), which the server
   // holds for at most MAX_WAIT_MS whatever was asked.
   async function exchange(path, { method = 'GET', body, signal, strict = false } = {}) {
     let reply;
     const wait = Math.min(MAX_WAIT_MS, Number(/[?&]wait=([0-9]+)/.exec(path)?.[1] ?? 0));
-    signal ??= AbortSignal.timeout(requestMs + wait);
+    signal ??= giveUp ?? AbortSignal.timeout(requestMs + wait);
     const late = () => new CliError('Loom at ' + where + ' did not answer in time; run loom up to check it', 1);
     try {
       reply = await agentRequest(socket, path, { method, body, signal, agent });

@@ -172,6 +172,7 @@ export class Workspace {
   #closing = new Map(); // pane ID -> its close, while its transport has not finished
   #revealSeq = 0; // show requests and signals together, so a window tells them in order
   #signals = []; // the last SIGNALS_KEPT, oldest first
+  #signaled = new Map(); // agent ID -> times of its signals in the last SIGNAL_BURST_MS
   #sized = new Map(); // agent ID -> time of its last size request, pane or tab
   #sizeSeq = 0;
   #tabs = new Tabs();
@@ -674,10 +675,17 @@ export class Workspace {
       place = { id, run };
     }
     const now = this.now();
-    if (this.#signals.filter(each => each.by === principal && now - each.at < SIGNAL_BURST_MS).length >= SIGNAL_BURST) {
+    // Counted apart from the kept signals: other agents push those out.
+    for (const [agent, times] of this.#signaled) {
+      const recent = times.filter(at => now - at < SIGNAL_BURST_MS);
+      if (recent.length) this.#signaled.set(agent, recent); else this.#signaled.delete(agent);
+    }
+    const sent = this.#signaled.get(principal) ?? [];
+    if (sent.length >= SIGNAL_BURST) {
       throw refused(429, 'Agent ' + principal + ' sent ' + SIGNAL_BURST + ' signals in ' + SIGNAL_BURST_MS / 1000 + ' s; send one when the work ends', 'rate_limited');
     }
     const signal = { seq: ++this.#revealSeq, by: principal, at: now, state: request.state, text, pane: place };
+    this.#signaled.set(principal, [...sent, now]);
     this.#signals = [...this.#signals, signal].slice(-SIGNALS_KEPT);
     try { this.onSignal?.(structuredClone(signal)); } catch { /* the windows still show it */ }
     return structuredClone(signal);

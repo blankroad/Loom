@@ -112,7 +112,7 @@ export class Workspace {
     this.showNotices = new Map(); // notice key (pane:run:seq) → its DOM
     this.showList = []; // open show requests, oldest first
     this.signalSeen = 0; // the seq of the last signal this window saw
-    this.alerts = new Alerts(window, sideStore()); // signals while Loom is not in front (lib/alerts.js)
+    this.alerts = new Alerts(window, sideStore(), () => this.syncAlerts()); // signals while Loom is not in front (lib/alerts.js)
     this.showBadges = new Map(); // pane:run → { id, run, state? } asked and not yet answered (lib/reveal.js pollShows)
     // Input events: the last one this window knows per pane ({ run, seq }) and the open notices
     // (key → { notice, item, button, now }), oldest first.
@@ -876,10 +876,11 @@ export class Workspace {
     this.revealSeen = seen;
     const told = R.planSignals(signals, { after: this.signalSeen, baseline });
     this.signalSeen = told.after;
-    const front = !document.hidden && (document.hasFocus?.() ?? true);
+    const front = this.inFront();
     // A signal about the pane the user is in, with Loom in front, says nothing new.
     const known = [...requests.filter(request => this.views.has(request.id)),
-      ...told.requests.filter(request => !(front && request.id !== null && request.id === this.focusedId))].sort((a, b) => a.seq - b.seq);
+      ...told.requests.map(request => (front && request.id !== null && request.id === this.focusedId ? { ...request, seen: true } : request))]
+      .sort((a, b) => a.seq - b.seq);
     if (!front) for (const request of told.requests) this.alertSignal(request);
     const opened = id => freshIds.has(id) ? ' (just opened)' : '';
     const result = R.pollShows({ list: this.showList, badges: this.showBadges }, known, this.currentInfos(), MAX_SHOW_NOTICES);
@@ -893,6 +894,19 @@ export class Workspace {
         + (tab && tab.key !== this.activeKey ? ` in tab ${T.tabLabel(tab)}.` : '.'));
     }
     for (const request of result.closed) this.markClosed(R.noticeKey(request));
+  }
+
+  /** The user looks at this window, as far as the browser knows. */
+  inFront() { return !document.hidden && (document.hasFocus?.() ?? true); }
+
+  /** The user is in a pane: its badges are answered. The notices stay until used or dismissed. */
+  visited(id) {
+    if (!this.inFront()) return;
+    const answered = [...this.showBadges].filter(([, entry]) => entry.id === id);
+    if (!answered.length) return;
+    for (const [badge] of answered) this.showBadges.delete(badge);
+    this.renderTabs();
+    this.renderSidebar();
   }
 
   /** Where a signal is about: "#3 fw-build", with its tab when that is not the one on screen; '' for no pane. */
@@ -1437,6 +1451,7 @@ export class Workspace {
       this.persist();
       this.renderSidebar();
     }
+    this.visited(id);
     if (content && !fromDom) view.focusContent();
   }
 
@@ -1728,6 +1743,7 @@ export class Workspace {
       this.pressComposing = this.composing;
     }, true);
     document.addEventListener('visibilitychange', () => { if (document.hidden) this.closeMenu(); });
+    window.addEventListener('focus', () => this.visited(this.focusedId)); // back in Loom, in the pane they left
     // Bubbling, so a terminal has selected the word under the pointer by now.
     document.addEventListener('contextmenu', event => {
       const { menuKey, menuPress } = this;

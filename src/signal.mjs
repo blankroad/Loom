@@ -4,6 +4,8 @@
 
 import { basename } from 'node:path';
 
+import { validAgentId } from './agent-id.mjs';
+
 export const SIGNAL_STATES = Object.freeze(['done', 'failed', 'input']);
 export const SIGNAL_TEXT_MAX = 200;
 
@@ -22,8 +24,10 @@ const WAITING = ['permission_prompt', 'elicitation_dialog', 'elicitation_url_dia
 const LASTING = ['shell', 'monitor'];
 
 /**
- * The signal of one Claude Code hook event (its JSON input), or null for none: { state, text }. The
- * text names the folder and never quotes the conversation. A subagent, a run without a terminal
+ * The signal of one Claude Code hook event (its JSON input), or null for none: { by, state, text }.
+ * `by` is LOOM_AGENT, otherwise a name of the session's own, so that two sessions are two agents and
+ * one's signal never takes the place of the other's. The text names the folder and is otherwise
+ * fixed: the event's own words may quote the conversation. A subagent, a run without a terminal
  * (claude -p) and a turn that only waits for its own background work say nothing.
  */
 export function hookSignal(input, env = {}) {
@@ -32,17 +36,20 @@ export function hookSignal(input, env = {}) {
   if (event === null || typeof event !== 'object' || event.agent_id || /^sdk/.test(env.CLAUDE_CODE_ENTRYPOINT ?? '')) return null;
   const folder = typeof event.cwd === 'string' ? basename(event.cwd) : '';
   const where = folder ? ' in ' + folder : '';
+  const session = typeof event.session_id === 'string' ? /^[0-9a-z]{4}/i.exec(event.session_id)?.[0] : undefined;
+  const by = validAgentId(env.LOOM_AGENT) ? env.LOOM_AGENT : 'claude' + (session ? '-' + session : '');
   if (event.hook_event_name === 'Stop') {
     const tasks = Array.isArray(event.background_tasks) ? event.background_tasks : [];
     const wakes = Array.isArray(event.session_crons) ? event.session_crons : [];
     if (tasks.some(task => !LASTING.includes(task?.type)) || wakes.some(wake => wake?.recurring === false)) return null;
-    return { state: 'done', text: cut('turn finished' + where + (tasks.length ? '; still running in the background: ' + tasks.length : '')) };
+    return { by, state: 'done', text: cut('turn finished' + where + (tasks.length ? '; still running in the background: ' + tasks.length : '')) };
   }
   if (event.hook_event_name === 'StopFailure') {
-    return { state: 'failed', text: cut('turn stopped by an API error' + (typeof event.error === 'string' ? ' (' + event.error + ')' : '') + where) };
+    const kind = /^[a-z_]{1,40}$/.test(event.error) ? ' (' + event.error + ')' : ''; // a code such as rate_limit, not a sentence
+    return { by, state: 'failed', text: cut('turn stopped by an API error' + kind + where) };
   }
   if (event.hook_event_name === 'Notification' && WAITING.includes(event.notification_type)) {
-    return { state: 'input', text: cut((typeof event.message === 'string' && event.message ? event.message : 'waiting for you') + where) };
+    return { by, state: 'input', text: cut('waiting for your ' + (event.notification_type === 'permission_prompt' ? 'permission' : 'answer') + where) };
   }
   return null;
 }

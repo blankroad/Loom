@@ -77,6 +77,43 @@ test('another server starts its signals over', async t => {
   assert.deepEqual(h.notes().filter(text => /signal|done/.test(text)), ['Agent alice is done: new×']);
 });
 
+test('going to the pane answers its signal, in the tab on screen too, and its agent\'s next word there ends the old notice', async t => {
+  const beside = pane({ id: 4, run: 'r4' });
+  const h = await windowHarness(t, [mine, beside]);
+  let front = true;
+  h.doc.hasFocus = () => front;
+  h.ws.focus(3);
+  await say(h, signal(1, 'input', { pane: at(beside) }));
+  assert.deepEqual([h.notes(), tabMark(h, 'main')], [['Agent alice needs you (#4 zsh)Show×'], ['! 1', 'input']]);
+  h.ws.focus(4);
+  assert.equal(h.ws.showBadges.size, 0);
+  assert.deepEqual([h.notes().length, tabMark(h, 'main')], [1, null], 'the notice stays until dismissed or replaced');
+  await say(h, signal(2, 'done', { pane: at(beside) }));
+  assert.deepEqual([h.notes(), h.ws.showBadges.size], [[], 0]);
+  // Told while Loom is behind another program: marked until the user is back in that pane.
+  front = false;
+  await say(h, signal(3, 'done', { pane: at(beside) }));
+  h.ws.focus(4);
+  assert.equal(h.ws.showBadges.size, 1);
+  front = true;
+  h.ws.visited(h.ws.focusedId);
+  assert.equal(h.ws.showBadges.size, 0);
+});
+
+test('two sessions without a pane keep a notice each; past four, what needs the user folds last', async t => {
+  const h = await windowHarness(t, [mine]);
+  await say(h, signal(1, 'input', { by: 'claude-aaaa', text: 'a' }), signal(2, 'done', { by: 'claude-bbbb', text: 'b' }));
+  assert.equal(h.notes().length, 2);
+  await say(h, ...[3, 4, 5, 6].map(seq => signal(seq, 'done', { by: 'w' + seq })));
+  assert.deepEqual(h.ws.showList.map(each => each.seq), [1, 4, 5, 6]);
+  // Nothing else to drop: the newcomer when it only is done, otherwise the oldest.
+  await say(h, ...[7, 8, 9].map(seq => signal(seq, 'failed', { by: 'w' + seq })), signal(10, 'done', { by: 'w10' }));
+  assert.deepEqual(h.ws.showList.map(each => each.seq), [1, 7, 8, 9]);
+  await say(h, signal(11, 'input', { by: 'w11' }));
+  assert.deepEqual(h.ws.showList.map(each => each.seq), [7, 8, 9, 11]);
+  assert.equal(h.notes().length, 4);
+});
+
 // ---- system notifications ----
 
 function browser(permission, answer = permission) {
@@ -108,6 +145,23 @@ test('in a browser alerts are off until the user turns them on and allows them; 
   const refused = new Alerts(browser('default', 'denied'), emptyStore());
   assert.deepEqual([await refused.toggle(), refused.on], ['denied', false]);
   assert.equal(new Alerts({}, null).mode, null, 'no notifications here');
+});
+
+test('turned off in one window, they are off in every open one', async () => {
+  const store = emptyStore();
+  const heard = [];
+  const other = { ...browser('granted'), addEventListener: (type, listener) => heard.push([type, listener]) };
+  const first = new Alerts(browser('granted'), store);
+  let changed = 0;
+  const second = new Alerts(other, store, () => changed++);
+  const tell = key => { for (const [type, listener] of heard) if (type === 'storage') listener({ key }); };
+  await first.toggle(); tell('loom.alerts');
+  assert.deepEqual([second.on, changed], [true, 1]);
+  await first.toggle(); tell('loom.alerts');
+  second.send({ title: 'Loom', body: 'x' });
+  assert.deepEqual([second.on, changed, other.shown.length], [false, 2, 0]);
+  tell('something.else');
+  assert.equal(changed, 2);
 });
 
 test('in the desktop app they are on, and the page only tells the app the choice', async () => {

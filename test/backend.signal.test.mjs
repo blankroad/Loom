@@ -5,12 +5,14 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 
 import { createApp } from '../src/app.mjs';
 import { main } from '../src/cli.mjs';
+import { API_VERSION } from '../src/config.mjs';
 import { hookSignal, SIGNAL_TEXT_MAX } from '../src/signal.mjs';
 import { childEnvironment } from '../src/transports/pty.mjs';
 import { SIGNAL_BURST, SIGNAL_BURST_MS, SIGNALS_KEPT, Workspace } from '../src/workspace.mjs';
@@ -84,7 +86,8 @@ test('what is refused: the user, a bad state, text or pane, and more than a burs
   assert.deepEqual(await listed(), []);
   for (let i = 0; i < SIGNAL_BURST; i++) await post({ state: 'done' });
   assert.equal((await post({ state: 'done' }, 429)).reason, 'rate_limited');
-  await post({ state: 'done' }, 201, 'bob');
+  for (let i = 0; i < SIGNALS_KEPT; i++) await post({ state: 'done' }, 201, 'bob-' + i);
+  await post({ state: 'done' }, 429); // others pushed its signals out of the list, not out of the count
   for (let i = 0; i < SIGNALS_KEPT; i++) { clock.now += SIGNAL_BURST_MS; await post({ state: 'done', text: String(i) }); }
   assert.deepEqual((await listed()).map(each => each.text), Array.from({ length: SIGNALS_KEPT }, (_, i) => String(i)));
 });
@@ -117,29 +120,55 @@ test('a local shell knows its pane; an SSH pane and a Loom started in a pane do 
 test('a Claude Code hook event: done, failed, needs you, or nothing', () => {
   const said = (event, env) => hookSignal(JSON.stringify({ cwd: '/work/fw', ...event }), env);
   const stop = extra => ({ hook_event_name: 'Stop', background_tasks: [], session_crons: [], last_assistant_message: 'SECRET', ...extra });
-  assert.deepEqual(said(stop()), { state: 'done', text: 'turn finished in fw' });
-  assert.deepEqual(said(stop({ background_tasks: undefined, session_crons: undefined })), { state: 'done', text: 'turn finished in fw' }, 'an older version');
+  assert.deepEqual(said(stop()), { by: 'claude', state: 'done', text: 'turn finished in fw' });
+  assert.deepEqual(said(stop({ background_tasks: undefined, session_crons: undefined })), { by: 'claude', state: 'done', text: 'turn finished in fw' }, 'an older version');
   assert.equal(said(stop({ background_tasks: [{ type: 'subagent' }] })), null, 'it goes on by itself');
   assert.equal(said(stop({ session_crons: [{ recurring: false }] })), null);
-  assert.deepEqual(said(stop({ background_tasks: [{ type: 'shell', command: 'SECRET' }] })), { state: 'done', text: 'turn finished in fw; still running in the background: 1' });
-  assert.deepEqual(said({ hook_event_name: 'StopFailure', error: 'rate_limit' }), { state: 'failed', text: 'turn stopped by an API error (rate_limit) in fw' });
-  assert.deepEqual(said({ hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'Claude needs your permission' }),
-    { state: 'input', text: 'Claude needs your permission in fw' });
-  assert.equal([...said({ hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'x'.repeat(500) }).text].length, SIGNAL_TEXT_MAX);
+  assert.deepEqual(said(stop({ background_tasks: [{ type: 'shell', command: 'SECRET' }] })), { by: 'claude', state: 'done', text: 'turn finished in fw; still running in the background: 1' });
+  assert.deepEqual(said({ hook_event_name: 'StopFailure', error: 'rate_limit' }), { by: 'claude', state: 'failed', text: 'turn stopped by an API error (rate_limit) in fw' });
+  assert.equal(said({ hook_event_name: 'StopFailure', error: 'The key SECRET was refused' }).text, 'turn stopped by an API error in fw');
+  for (const [notification_type, what] of [['permission_prompt', 'permission'], ['elicitation_dialog', 'answer'], ['agent_needs_input', 'answer']]) {
+    assert.deepEqual(said({ hook_event_name: 'Notification', notification_type, message: 'SECRET?' }), { by: 'claude', state: 'input', text: `waiting for your ${what} in fw` });
+  }
+  assert.equal([...said(stop({ cwd: '/work/' + 'x'.repeat(500) })).text].length, SIGNAL_TEXT_MAX);
+  assert.equal(said(stop({ session_id: '3f2a91c0-77aa' })).by, 'claude-3f2a', 'a session is an agent of its own');
+  assert.equal(said(stop({ session_id: '3f2a91c0-77aa' }), { LOOM_AGENT: 'alice' }).by, 'alice');
+  for (const session_id of ['', '../x', 7, null]) assert.equal(said(stop({ session_id })).by, 'claude');
   assert.equal(said({ hook_event_name: 'Notification', notification_type: 'idle_prompt' }), null, 'Stop said it');
   assert.equal(said(stop({ agent_id: 'a1' })), null, 'a subagent');
   assert.equal(said(stop(), { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }), null, 'claude -p');
   for (const text of ['', 'null', '[]', '{}', 'x']) assert.equal(hookSignal(text), null, text);
 });
 
-test('signal --hook says nothing, never fails, and names itself claude unless LOOM_AGENT does', async context => {
+test('signal --hook says nothing, never fails, and names itself after its session unless LOOM_AGENT does', async context => {
   const { cli, listed } = await serve(context);
-  const input = JSON.stringify({ hook_event_name: 'Stop', cwd: '/work/fw' });
+  const input = JSON.stringify({ hook_event_name: 'Stop', cwd: '/work/fw', session_id: '3f2a91c0' });
   const quiet = { code: 0, out: '', err: '' };
   assert.deepEqual(await cli(['signal', '--hook'], { input, env: { LOOM_AGENT: undefined, LOOM_URL: 'x' } }), quiet);
   assert.deepEqual(await cli(['signal', '--hook'], { input }), quiet);
-  assert.deepEqual((await listed()).map(each => each.by), ['claude', 'alice']);
+  assert.deepEqual((await listed()).map(each => each.by), ['claude-3f2a', 'alice']);
   assert.deepEqual(await cli(['signal', '--hook'], { input: 'junk' }), quiet);
   assert.deepEqual(await cli(['signal', '--hook'], { input, env: { LOOM_SESSION_FILE: join(scratchDir(context, 'loom-none-'), 'none.json') } }), quiet, 'Loom does not run');
   assert.equal((await listed()).length, 2);
+});
+
+test('signal --hook gives up after two seconds in all when Loom does not answer', async context => {
+  const { cli, sessionFile } = await serve(context);
+  const dir = scratchDir(context, 'loom-slow-');
+  const socket = windows ? '\\\\.\\pipe\\loom-slow-' + randomBytes(16).toString('hex') : join(dir, 's.sock');
+  const asked = [];
+  // The version comes late but in time; the signal itself is never answered.
+  const slow = createServer((request, response) => {
+    asked.push(request.method + ' ' + request.url);
+    if (request.method !== 'GET') return;
+    setTimeout(() => { response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify({ version: API_VERSION, principal: 'agent', agent: 'alice' })); }, 1200);
+  });
+  await new Promise(resolve => slow.listen(socket, resolve));
+  context.after(async () => { slow.closeAllConnections(); await new Promise(resolve => slow.close(resolve)); });
+  writeFileSync(sessionFile, JSON.stringify({ url: 'http://127.0.0.1:1', socket, pid: process.pid }));
+  const started = performance.now();
+  assert.deepEqual(await cli(['signal', '--hook'], { input: JSON.stringify({ hook_event_name: 'Stop' }) }), { code: 0, out: '', err: '' });
+  const took = performance.now() - started;
+  assert.equal(asked.length, 2, asked.join());
+  assert.ok(took > 1200 && took < 3000, String(took)); // with 2 s for each request it would be 3.2 s
 });

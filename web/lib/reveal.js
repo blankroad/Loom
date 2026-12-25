@@ -82,10 +82,11 @@ export const badgeKey = request => `${request.id}:${request.run}`;
  * One poll's show notices and badges, signals included. `state` is { list, badges }: the open notices, oldest
  * first, and a Map badgeKey → { id, run, state? }, `state` the pane's latest signal. Every request badges its pane run, whichever tab it
  * is in, the active one included. Past `max` notices the oldest fold, also within one poll; a
- * folded request keeps its badge. Then badges whose pane closed or now runs another run go, and
+ * folded request keeps its badge (addShowNotice spares those without one). Then badges whose pane closed or now runs another run go, and
  * a new run's badge stays. Returns { list, badges, added, dropped, closed }: `added` are the new
  * notices to show, `dropped` the shown ones to fold, `closed` the open notices that can no
  * longer move anywhere. A signal takes the place of the same agent's open one about the same pane.
+ * One marked `seen`, about the pane the user is in, only does that: it ends what the pane still showed.
  */
 export function pollShows(state, requests, current, max) {
   const badges = new Map(state.badges);
@@ -94,12 +95,14 @@ export function pollShows(state, requests, current, max) {
   const folded = [];
   for (const request of requests) {
     const state = request.state ?? badges.get(badgeKey(request))?.state; // a show request leaves the signal's mark
-    if (request.id !== null) badges.set(badgeKey(request), { id: request.id, run: request.run, ...(state ? { state } : {}) });
+    if (request.seen) badges.delete(badgeKey(request));
+    else if (request.id !== null) badges.set(badgeKey(request), { id: request.id, run: request.run, ...(state ? { state } : {}) });
     if (request.state) {
       const earlier = list.filter(entry => entry.state && entry.by === request.by && entry.id === request.id && entry.seq !== request.seq);
       list = list.filter(entry => !earlier.includes(entry));
       folded.push(...earlier);
     }
+    if (request.seen) continue;
     const next = addShowNotice(list, request, max);
     if (next.list === list) continue;
     list = next.list;
@@ -119,14 +122,16 @@ export function pollShows(state, requests, current, max) {
 /**
  * Add a request's notice to the open ones (oldest first). A request already listed adds
  * nothing; another seq or run on the same pane is a notice of its own. Past `max` the oldest
- * are dropped: { list, dropped }.
+ * are dropped: { list, dropped }. An agent that failed or waits and named no pane has no badge
+ * either, so its notice goes only when there is nothing else to drop, the new one included.
  */
 export function addShowNotice(list, request, max) {
   const key = noticeKey(request);
   if (list.some(entry => noticeKey(entry) === key)) return { list, dropped: [] };
   const next = [...list, request];
-  const cut = Math.max(0, next.length - max);
-  return { list: next.slice(cut), dropped: next.slice(0, cut) };
+  const only = entry => entry.id === null && entry.state !== 'done'; // the only trace of what needs the user
+  const dropped = [...next.filter(entry => !only(entry)), ...next.filter(only)].slice(0, Math.max(0, next.length - max));
+  return { list: next.filter(entry => !dropped.includes(entry)), dropped };
 }
 
 /** The open notices whose pane closed or now runs another run. */

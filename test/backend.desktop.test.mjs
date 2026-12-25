@@ -157,6 +157,8 @@ test('a system notification gets the agent\'s text as an argument or a variable,
     assert.ok(program, platform);
   }
   assert.deepEqual(alertCommand(message, 'linux').args.slice(0, 2), ['--app-name=Loom', '--'], 'a text like an option stays text');
+  // Linux notification services read the body as markup.
+  assert.equal(alertCommand({ title: 'Loom', body: '<b>a</b> && <a href="x">' }, 'linux').args.at(-1), '&lt;b&gt;a&lt;/b&gt; &amp;&amp; &lt;a href="x"&gt;');
   // A system without the tool: one line in the log.
   const lines = [];
   showAlert(message, { platform: 'linux', run: () => { throw new Error('no notify-send'); }, log: line => lines.push(line) });

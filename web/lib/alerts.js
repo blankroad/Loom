@@ -6,13 +6,25 @@
 const KEY = 'loom.alerts';
 
 export class Alerts {
-  /** `store`: localStorage or null, where the choice is kept. */
-  constructor(win, store) {
+  /**
+   * `store`: localStorage or null, where the choice is kept, one for every window of this browser.
+   * `onChange` runs after another window changed it.
+   */
+  constructor(win, store, onChange = () => {}) {
     this.win = win;
     this.store = store;
     this.mode = win.loomDesktop ? 'desktop' : typeof win.Notification === 'function' ? 'browser' : null;
+    this.load();
+    win.addEventListener?.('storage', event => {
+      if (event.key !== KEY && event.key !== null) return; // null: all of it was cleared
+      this.load();
+      onChange();
+    });
+  }
+
+  load() {
     let saved = null;
-    try { saved = store?.getItem(KEY) ?? null; } catch { /* kept for this page only */ }
+    try { saved = this.store?.getItem(KEY) ?? null; } catch { /* kept for this page only */ }
     this.wanted = this.mode === 'desktop' ? saved !== 'off' : saved === 'on';
     this.tellApp();
   }

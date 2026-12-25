@@ -25,7 +25,9 @@ export function alertCommand({ title, body }, platform = process.platform) {
   if (platform === 'win32') {
     return { program: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', TOAST], env: { LOOM_ALERT_TITLE: title, LOOM_ALERT_BODY: body } };
   }
-  return { program: 'notify-send', args: ['--app-name=Loom', '--', title, body], env: {} };
+  // Its body is markup for most notification services: the text shows as it is.
+  const plain = body.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  return { program: 'notify-send', args: ['--app-name=Loom', '--', title, plain], env: {} };
 }
 
 /** Show it. Without such a tool nothing happens but a line in the log: the window has the notice too. */
