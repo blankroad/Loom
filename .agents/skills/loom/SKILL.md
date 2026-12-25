@@ -10,13 +10,13 @@ Loom keeps terminals alive in numbered panes. The user sees them in the browser 
 ## 1. Start
 
 ```sh
-export LOOM_AGENT=builder      # your name, in every shell you use; PowerShell: $env:LOOM_AGENT='builder'
+export LOOM_AGENT=fw-builder   # your own name, in every shell you use; PowerShell: $env:LOOM_AGENT='fw-builder'
 export LOOM_PANE_GROUP=fw      # your task: the default --group for open
 loom up                        # reuse the running Loom, or start the app and wait for it
 loom list                      # id kind status input:OWNER by:CREATOR watched:AGENTS group:LABEL title
 ```
 
-- **Name.** Use `LOOM_AGENT` for agent requests (a-z first, then a-z 0-9, `_` or `-`, at most 32 characters; `agent` and `human` are reserved). `--help`, `install`, `uninstall`, `up` and file-based `eth` work without it. A Loom pane does not pass a name on, so set it yourself there too. Allocator workers already have a name, a group and a `LOOM_SESSION_FILE`; keep them.
+- **Name.** Use `LOOM_AGENT` for agent requests (a-z first, then a-z 0-9, `_` or `-`, at most 32 characters; `agent` and `human` are reserved). Make it yours, from the task or project: agents with the same name share one pane limit and each other's input. `--help`, `install`, `uninstall`, `up` and file-based `eth` work without it. A Loom pane does not pass a name on, so set it yourself there too. Allocator workers already have a name, a group and a `LOOM_SESSION_FILE`; keep them.
 - **No `loom` on PATH.** Use the full path: `~/.local/bin/loom`, or in PowerShell `& "$env:LOCALAPPDATA\Loom\bin\loom.cmd"`. Not installed, or the app was moved: run `install` from the copy you want to use, such as `node <checkout>/src/cli.mjs install` ([paths in the app](references/cli.md#install)).
 - **Cannot connect.** `EPERM` or `EACCES` means a sandbox blocks the socket: run `loom` outside it or ask the user to allow it. If `up` exits 1, pass its reason to the user. Never start a second Loom.
 - Keep the browser URL's `#token=…` out of tool calls, logs and handoffs. It is the user's credential.
@@ -63,6 +63,8 @@ test -n "$PACKET" && loom eth show "$CAP" "$PACKET" --hex
   - matching lines afterwards: `loom search ID --literal "warning:"`.
 
   If you need a file too, copy instead of redirecting: `set -o pipefail; make 2>&1 | tee build.log` (bash, zsh).
+
+  When `open` refuses because you already keep the most panes, run the command in one of your own panes that is back at its prompt (`loom list --mine`, then `loom read ID`), or ask the user. Do not run the build in your own background shell and loop over its log with `grep`: the user then sees nothing.
 - **Never leave a command without a way to hear that it ended.** A pane that falls back to its prompt tells nobody, and you do not notice it by yourself. For anything longer than a moment, choose one before you submit:
   - *You run in a Herdr pane* (`HERDR_ENV=1`): add `--notify` and end your turn. Loom sends your pane one line, starting `[loom automatic notice]`, when the marker appears, when `--timeout` (default 3600 s) passes or when the pane ends. This works for every agent, also one whose background commands do not wake it (Codex).
     `loom run $ID 'make -j8; printf "BUILD_%s\n" "rc$?"' --expect BUILD_rc --notify --timeout 1800`
