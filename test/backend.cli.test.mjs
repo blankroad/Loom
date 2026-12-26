@@ -180,12 +180,12 @@ test('agent flow: open, take, send without Enter, run once, read plain, release,
   await loom.waitFor(id, 'KEYED_DONE');
 
   // A marker that the line itself contains would match its own echo: refused, and nothing is typed.
-  const before = (await cli(['read', String(id), '--cursor', 'end'], env)).err;
   const echoed = await cli(['run', String(id), 'rc=$?; printf "ECHO_rc%s" $rc', '--expect', 'ECHO_rc'], env);
   assert.equal(echoed.code, 2);
   assert.match(echoed.err, /Nothing was submitted: the command itself contains "ECHO_rc"/);
   await pause(300);
-  assert.equal((await cli(['read', String(id), '--cursor', 'end'], env)).err, before);
+  // Not a cursor comparison: the prompt after the last command may still be on its way (PowerShell).
+  assert.ok(!(await loom.output(id)).includes('ECHO_rc'), 'a refused run types nothing');
 
   const raw = await cli(['read', String(id), '--raw'], env);
   assert.ok(raw.out.includes('\x1b'), '--raw keeps control sequences');
