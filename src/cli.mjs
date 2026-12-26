@@ -138,7 +138,8 @@ Commands
                                       otherwise). Ends by itself when the connection reopens.
                                       Prints "pane N share: on|off input: OWNER".
   release <id>                        Release input
-  send <id> <text> | --key <name>     Write literal text with no Enter. "-" reads stdin.
+  send <id> [<text>] [--key <name>]   Write literal text with no Enter, then the key if one is
+                                      given (send 3 root --key enter). "-" reads stdin.
                                       Uses the pane's current lease and fails if it changed.
                                       Keys: enter tab esc backspace up down left right ctrl-c ctrl-d ctrl-z ctrl-u ctrl-l
   run <id> <command> [--expect TEXT [--notify]] [--timeout S] [--raw]
@@ -1344,17 +1345,19 @@ export async function main(argv, {
     }
     case 'send': {
       const pane = id(rest[0]);
-      let data;
+      let key = '';
       if (flags.key) {
-        data = KEYS[String(flags.key).toLowerCase()];
-        if (!data) throw new CliError('Unknown key ' + flags.key + '; use one of ' + Object.keys(KEYS).join(' '), 2);
-      } else if (rest[1] === '-' && rest.length === 2) {
-        data = stdin === process.stdin ? readFileSync(0, 'utf8') : await new Response(stdin).text();
-      } else {
-        if (rest.length < 2) throw new CliError('send <id> <text>', 2);
-        data = rest.slice(1).join(' ');
+        key = KEYS[String(flags.key).toLowerCase()];
+        if (!key) throw new CliError('Unknown key ' + flags.key + '; use one of ' + Object.keys(KEYS).join(' '), 2);
       }
-      await input(pane, data);
+      let text = '';
+      if (rest[1] === '-' && rest.length === 2) {
+        text = stdin === process.stdin ? readFileSync(0, 'utf8') : await new Response(stdin).text();
+      } else {
+        if (rest.length < 2 && !key) throw new CliError('send <id> <text>', 2);
+        text = rest.slice(1).join(' ');
+      }
+      await input(pane, text + key); // text first, then the key: `send 3 root --key enter`
       return 0;
     }
     case 'run': {
@@ -1362,6 +1365,11 @@ export async function main(argv, {
       if (rest.length < 2) throw new CliError('run <id> <command>', 2);
       const line = rest.slice(1).join(' ');
       if (/[\r\n]/.test(line)) throw new CliError('run submits one line; use send for multi-line text', 2);
+      // The terminal echoes the line, so such a TEXT would match at once, before the command did anything.
+      if (flags.expect && line.includes(flags.expect)) {
+        throw new CliError('Nothing was submitted: the command itself contains ' + JSON.stringify(flags.expect) + ', so its echo would match before it ends.'
+          + ' Use a TEXT that only the output has, such as BUILD_rc with: make; printf "BUILD_%s\\n" "rc$?"', 2);
+      }
       // Who to wake is settled before anything is typed: a refusal submits nothing.
       let wake = null;
       if (flags.notify) {

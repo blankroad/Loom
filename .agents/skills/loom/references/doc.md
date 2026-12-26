@@ -17,7 +17,7 @@ A `doc` pane shows a Markdown or HTML file read-only in Loom: a build summary, a
 ## Open a report
 
 ```sh
-export LOOM_AGENT=builder
+export LOOM_AGENT=NAME   # your own name (SKILL.md, section 1)
 mkdir -p reports
 # 1. Write the report: a temporary file in the same folder, then rename it over the report.
 printf '# fw build\n\n| step | result |\n|---|---|\n| compile | pass |\n| unit test | FAIL (2) |\n' > reports/.test-report.md.tmp

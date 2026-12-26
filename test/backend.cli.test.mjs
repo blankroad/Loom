@@ -174,6 +174,19 @@ test('agent flow: open, take, send without Enter, run once, read plain, release,
   assert.equal(runs, 1, 'run submitted exactly once');
   assert.equal((await cli(['run', String(id), 'a\nb'], env)).code, 2);
 
+  // Text and a key in one send: the text is not dropped, and it goes first.
+  const keyed = await cli(['send', String(id), windows ? "Write-Output ('KEYED_' + 'DONE')" : "printf 'KEYED_%s\\n' DONE", '--key', 'enter'], env);
+  assert.equal(keyed.code, 0, keyed.err);
+  await loom.waitFor(id, 'KEYED_DONE');
+
+  // A marker that the line itself contains would match its own echo: refused, and nothing is typed.
+  const before = (await cli(['read', String(id), '--cursor', 'end'], env)).err;
+  const echoed = await cli(['run', String(id), 'rc=$?; printf "ECHO_rc%s" $rc', '--expect', 'ECHO_rc'], env);
+  assert.equal(echoed.code, 2);
+  assert.match(echoed.err, /Nothing was submitted: the command itself contains "ECHO_rc"/);
+  await pause(300);
+  assert.equal((await cli(['read', String(id), '--cursor', 'end'], env)).err, before);
+
   const raw = await cli(['read', String(id), '--raw'], env);
   assert.ok(raw.out.includes('\x1b'), '--raw keeps control sequences');
   const head = await cli(['read', String(id), '--cursor', 'end'], env);
